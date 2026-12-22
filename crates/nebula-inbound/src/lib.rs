@@ -1,12 +1,13 @@
-//! Inbound protocol listeners for Nebula (Mixed, SOCKS5, HTTP, Tunnel, DNS).
+//! Inbound protocol listeners for Nebula (Mixed, SOCKS5, HTTP, Tunnel, DNS, TProxy, Redirect).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod dns_in;
 pub mod handler;
 pub mod http;
 pub mod mixed;
 pub mod socks5;
+pub mod tproxy;
 pub mod tunnel;
 
 pub use dns_in::DnsInbound;
@@ -14,6 +15,7 @@ pub use handler::SessionHandler;
 pub use http::{HttpInbound, handle_http_stream};
 pub use mixed::MixedInbound;
 pub use socks5::{Socks5Inbound, handle_socks5_stream};
+pub use tproxy::{RedirectInbound, TproxyInbound, generate_tproxy_nftables};
 pub use tunnel::TunnelInbound;
 
 #[cfg(test)]
@@ -106,5 +108,14 @@ mod tests {
         assert_eq!(hout, b"DST=rust-lang.org:443|ok");
 
         cancel.cancel();
+    }
+
+    #[test]
+    fn tproxy_nftables_generator_contains_expected_rules() {
+        let nft = generate_tproxy_nftables(7893, 255, 100);
+        assert!(nft.contains("tproxy ip to 127.0.0.1:7893"));
+        assert!(nft.contains("198.18.0.0/15"));
+        assert!(nft.contains("meta mark 0xff return"));
+        assert!(nft.contains("table 100"));
     }
 }

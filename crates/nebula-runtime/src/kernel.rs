@@ -23,18 +23,22 @@ use nebula_core::{
 use nebula_dns::{DnsServer, NebulaDnsResolver};
 use nebula_group::{ProxyGroup, build_groups};
 use nebula_inbound::{
-    DnsInbound, HttpInbound, MixedInbound, SessionHandler, Socks5Inbound, TunnelInbound,
+    DnsInbound, HttpInbound, MixedInbound, RedirectInbound, SessionHandler, Socks5Inbound,
+    TproxyInbound, TunnelInbound,
 };
 use nebula_outbound::OutboundRegistry;
+use nebula_provider::{load_proxy_provider, load_rule_provider};
 use nebula_router::{
     CompiledRouter, CompiledRuleSet, ExplainQuery, GeoIpDb, GeoSiteDb, RouteDecision, RuleSetKind,
     decode_nrs, lookup_process, parse_text_ruleset,
 };
 use nebula_sniffer::Sniffer;
+use nebula_tun::TunInbound;
+use regex::Regex;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::log_bus::LogBus;
 
@@ -259,10 +263,38 @@ impl NebulaKernel {
                         let _ = nebula_core::Inbound::start(&inbound, c).await;
                     });
                 }
-                InboundKind::Tproxy { .. }
-                | InboundKind::Redirect { .. }
-                | InboundKind::Tun { .. } => {
-                    warn!(tag = %tag, "transparent/TUN inbound scheduled for Phase 4");
+                InboundKind::Tproxy { listen, udp } => {
+                    let inbound = TproxyInbound::new(tag, *listen, *udp, Arc::clone(&handler));
+                    tokio::spawn(async move {
+                        let _ = nebula_core::Inbound::start(&inbound, c).await;
+                    });
+                }
+                InboundKind::Redirect { listen } => {
+                    let inbound = RedirectInbound::new(tag, *listen, Arc::clone(&handler));
+                    tokio::spawn(async move {
+                        let _ = nebula_core::Inbound::start(&inbound, c).await;
+                    });
+                }
+                InboundKind::Tun {
+                    interface_name,
+                    ipv4_cidr,
+                    ipv6_cidr,
+                    mtu,
+                    auto_route,
+                    ..
+                } => {
+                    let inbound = TunInbound::new(
+                        tag,
+                        interface_name.clone(),
+                        *ipv4_cidr,
+                        *ipv6_cidr,
+                        *mtu,
+                        *auto_route,
+                        Arc::clone(&handler),
+                    );
+                    tokio::spawn(async move {
+                        let _ = nebula_core::Inbound::start(&inbound, c).await;
+                    });
                 }
             }
         }
@@ -676,6 +708,96 @@ impl ControlPlane for NebulaKernel {
     fn dns_flush(&self) {
         self.state().dns.flush_cache();
         self.log_bus.publish("INFO", "dns", "cache flushed");
+    }
+
+    async fn refresh_providers(&self) -> Result<serde_json::Value> {
+        let cur_cfg = self.state().config.clone();
+        let dns_trait: Arc<dyn DnsResolver> = self.state().dns.clone();
+
+        let mut extra_outbounds = cur_cfg.outbounds.clone();
+        let mut provider_members: HashMap<String, Vec<String>> = HashMap::new();
+        let mut proxy_loaded = 0usize;
+        for prov in &cur_cfg.providers.proxies {
+            match load_proxy_provider(prov).await {
+                Ok(list) => {
+                    let tags: Vec<String> = list.iter().map(|o| o.tag.clone()).collect();
+                    proxy_loaded += tags.len();
+                    provider_members.insert(prov.tag.clone(), tags);
+                    extra_outbounds.extend(list);
+                }
+                Err(e) => {
+                    self.log_bus.publish(
+                        "WARN",
+                        "provider",
+                        format!("proxy provider '{}' failed: {e}", prov.tag),
+                    );
+                }
+            }
+        }
+
+        let mut groups_cfg = cur_cfg.groups.clone();
+        for g in &mut groups_cfg {
+            let filter = g.filter_regex.as_deref().and_then(|p| Regex::new(p).ok());
+            for ptag in &g.providers {
+                if let Some(names) = provider_members.get(ptag) {
+                    for name in names {
+                        let keep = filter.as_ref().is_none_or(|re| re.is_match(name));
+                        if keep && !g.members.contains(name) {
+                            g.members.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rule_sets = load_local_rule_sets(&cur_cfg)?;
+        let mut rules_loaded = 0usize;
+        for prov in &cur_cfg.providers.rules {
+            match load_rule_provider(prov).await {
+                Ok(compiled) => {
+                    rule_sets.insert(prov.tag.clone(), Arc::new(compiled));
+                    rules_loaded += 1;
+                }
+                Err(e) => {
+                    self.log_bus.publish(
+                        "WARN",
+                        "provider",
+                        format!("rule provider '{}' failed: {e}", prov.tag),
+                    );
+                }
+            }
+        }
+
+        let mut out_registry = OutboundRegistry::build(
+            &extra_outbounds,
+            Arc::clone(&dns_trait),
+            cur_cfg.kernel.tcp_concurrent,
+        )?;
+        let groups = build_groups(&groups_cfg, out_registry.as_map_mut())?;
+        let outbounds = out_registry.into_map();
+        let (geoip, geosite) = load_geodata(&cur_cfg);
+        let router = CompiledRouter::compile(&cur_cfg, rule_sets, geoip, geosite)?;
+
+        let next = RuntimeState {
+            config: cur_cfg,
+            dns: Arc::clone(&self.state().dns),
+            sniffer: Sniffer::new(self.state().config.sniffer.clone()),
+            router,
+            outbounds,
+            groups,
+        };
+        self.state.store(Arc::new(next));
+        self.log_bus.publish(
+            "INFO",
+            "provider",
+            format!("providers refreshed (proxies={proxy_loaded}, rules={rules_loaded})"),
+        );
+
+        Ok(serde_json::json!({
+            "refreshed": true,
+            "proxies_loaded": proxy_loaded,
+            "rule_sets_loaded": rules_loaded,
+        }))
     }
 
     fn tracker(&self) -> Arc<ConnTracker> {

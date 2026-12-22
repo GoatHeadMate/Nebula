@@ -4,17 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Mixed, SOCKS5, HTTP CONNECT/Forward, Tunnel, and DNS inbound listeners for Nebula"
+description = "Mixed, SOCKS5, HTTP CONNECT/Forward, Tunnel, DNS, TProxy, and Redirect inbound listeners for Nebula"
 
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
+libc.workspace = true
 nebula-config.workspace = true
 nebula-core.workspace = true
 nebula-dns.workspace = true
 nebula-sniffer.workspace = true
 nebula-transport.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

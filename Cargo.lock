@@ -1591,8 +1591,11 @@ dependencies = [
  "data-encoding",
  "nebula-config",
  "nebula-core",
+ "nebula-inbound",
  "nebula-router",
  "nebula-runtime",
+ "nebula-sniffer",
+ "nebula-transport",
  "rand 0.8.8",
  "tokio",
  "tracing",
@@ -1682,11 +1685,13 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "libc",
  "nebula-config",
  "nebula-core",
  "nebula-dns",
  "nebula-sniffer",
  "nebula-transport",
+ "socket2",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1734,6 +1739,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "nebula-provider"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nebula-config",
+ "nebula-core",
+ "nebula-dns",
+ "nebula-router",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+]
+
+[[package]]
 name = "nebula-router"
 version = "0.1.0"
 dependencies = [
@@ -1769,9 +1798,12 @@ dependencies = [
  "nebula-group",
  "nebula-inbound",
  "nebula-outbound",
+ "nebula-provider",
  "nebula-router",
  "nebula-sniffer",
+ "nebula-tun",
  "parking_lot",
+ "regex",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.26.2",
@@ -1821,6 +1853,23 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "webpki-roots 0.26.11",
  "x25519-dalek",
+]
+
+[[package]]
+name = "nebula-tun"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "ipnet",
+ "libc",
+ "nebula-config",
+ "nebula-core",
+ "nebula-inbound",
+ "smoltcp",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

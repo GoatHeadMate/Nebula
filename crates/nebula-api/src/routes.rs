@@ -282,3 +282,14 @@ pub async fn dns_flush(State(state): State<ApiState>) -> impl IntoResponse {
     state.control.dns_flush();
     Json(json!({ "flushed": true }))
 }
+
+pub async fn refresh_providers(State(state): State<ApiState>) -> Response {
+    match state.control.refresh_providers().await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}

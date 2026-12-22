@@ -1,0 +1,237 @@
+//! ETag-aware HTTP/HTTPS and local-file provider fetcher with atomic disk cache fallback.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Request, StatusCode, Uri, header};
+use http_body_util::{BodyExt, Empty};
+use hyper_util::rt::TokioIo;
+use nebula_config::{
+    OutboundConfig, ProxyProviderConfig, RuleProviderConfig, RuleSetBehavior, RuleSetFormat,
+};
+use nebula_core::{NebulaError, Result};
+use nebula_dns::build_tls_client_config;
+use nebula_router::{CompiledRuleSet, RuleSetKind, decode_nrs, parse_text_ruleset};
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+
+use crate::parser::parse_proxy_subscription;
+
+/// Fetch result indicating whether fresh data arrived, HTTP 304 kept cache, or offline fallback ran.
+#[derive(Debug, Clone)]
+pub struct FetchedContent {
+    /// Raw bytes loaded.
+    pub bytes: Vec<u8>,
+    /// ETag returned by remote server, if any.
+    pub etag: Option<String>,
+    /// Whether bytes came from cache due to `304 Not Modified`.
+    pub not_modified: bool,
+}
+
+/// Fetches remote HTTP/HTTPS resources with `If-None-Match` ETag support and local disk cache.
+pub async fn fetch_source(
+    source: &str,
+    cache_path: Option<&Path>,
+    etag: Option<&str>,
+    insecure_tls: bool,
+    wait: Duration,
+) -> Result<FetchedContent> {
+    if !source.starts_with("http://") && !source.starts_with("https://") {
+        let path = Path::new(source);
+        let bytes = std::fs::read(path)?;
+        return Ok(FetchedContent {
+            bytes,
+            etag: None,
+            not_modified: false,
+        });
+    }
+
+    match timeout(wait, http_get(source, etag, insecure_tls)).await {
+        Ok(Ok((StatusCode::NOT_MODIFIED, _, _))) => {
+            if let Some(cp) = cache_path
+                && cp.exists()
+            {
+                let bytes = std::fs::read(cp)?;
+                return Ok(FetchedContent {
+                    bytes,
+                    etag: etag.map(String::from),
+                    not_modified: true,
+                });
+            }
+            Err(NebulaError::Config(format!(
+                "304 Not Modified for '{source}' without cache"
+            )))
+        }
+        Ok(Ok((status, new_etag, body))) if status.is_success() => {
+            if let Some(cp) = cache_path {
+                atomic_write(cp, &body)?;
+            }
+            Ok(FetchedContent {
+                bytes: body,
+                etag: new_etag,
+                not_modified: false,
+            })
+        }
+        Ok(Ok((status, _, _))) => fallback_from_cache(
+            cache_path,
+            NebulaError::Config(format!("provider HTTP {status} for '{source}'")),
+        ),
+        Ok(Err(e)) => fallback_from_cache(cache_path, e),
+        Err(_) => fallback_from_cache(
+            cache_path,
+            NebulaError::Timeout(format!("provider fetch timeout for '{source}'")),
+        ),
+    }
+}
+
+fn fallback_from_cache(cache_path: Option<&Path>, err: NebulaError) -> Result<FetchedContent> {
+    if let Some(cp) = cache_path
+        && cp.exists()
+    {
+        let bytes = std::fs::read(cp)?;
+        return Ok(FetchedContent {
+            bytes,
+            etag: None,
+            not_modified: true,
+        });
+    }
+    Err(err)
+}
+
+fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+async fn http_get(
+    url: &str,
+    etag: Option<&str>,
+    insecure_tls: bool,
+) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| NebulaError::Config(format!("invalid provider URL '{url}': {e}")))?;
+    let is_https = uri.scheme_str() == Some("https");
+    let host = uri
+        .host()
+        .ok_or_else(|| NebulaError::Config(format!("provider URL missing host: {url}")))?
+        .to_string();
+    let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+    let authority = uri
+        .authority()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| host.clone());
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+
+    let tcp = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
+    let mut builder = Request::builder()
+        .method(http::Method::GET)
+        .uri(path_and_query)
+        .header(header::HOST, authority)
+        .header(header::USER_AGENT, "Nebula/0.1");
+    if let Some(tag) = etag {
+        builder = builder.header(header::IF_NONE_MATCH, tag);
+    }
+    let req = builder
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| NebulaError::Config(format!("provider request build: {e}")))?;
+
+    let resp = if is_https {
+        let tls_cfg = Arc::new(build_tls_client_config(
+            insecure_tls,
+            None,
+            vec![b"http/1.1".to_vec()],
+        )?);
+        let sni = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
+            .map_err(|_| NebulaError::Tls(format!("invalid provider SNI '{host}'")))?;
+        let tls = TlsConnector::from(tls_cfg)
+            .connect(sni, tcp)
+            .await
+            .map_err(|e| NebulaError::Tls(format!("provider TLS handshake failed: {e}")))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| NebulaError::Config(format!("provider HTTP handshake: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| NebulaError::Config(format!("provider HTTP handshake: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?
+    };
+
+    let status = resp.status();
+    let new_etag = resp
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| NebulaError::Config(format!("provider body read: {e}")))?
+        .to_bytes()
+        .to_vec();
+    Ok((status, new_etag, body))
+}
+
+/// Loads and parses a configured proxy provider.
+pub async fn load_proxy_provider(cfg: &ProxyProviderConfig) -> Result<Vec<OutboundConfig>> {
+    let fetched = fetch_source(
+        &cfg.source,
+        cfg.path.as_deref(),
+        None,
+        false,
+        Duration::from_secs(15),
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&fetched.bytes);
+    parse_proxy_subscription(&text)
+}
+
+/// Loads and compiles a configured rule-set provider.
+pub async fn load_rule_provider(cfg: &RuleProviderConfig) -> Result<CompiledRuleSet> {
+    let fetched = fetch_source(
+        &cfg.source,
+        cfg.path.as_deref(),
+        None,
+        false,
+        Duration::from_secs(15),
+    )
+    .await?;
+    match cfg.format {
+        RuleSetFormat::Nrs => decode_nrs(&fetched.bytes),
+        RuleSetFormat::Text => {
+            let kind = match cfg.behavior {
+                RuleSetBehavior::Domain => RuleSetKind::Domain,
+                RuleSetBehavior::IpCidr => RuleSetKind::IpCidr,
+                RuleSetBehavior::Mixed => RuleSetKind::Mixed,
+            };
+            let text = String::from_utf8_lossy(&fetched.bytes);
+            parse_text_ruleset(&text, kind)?.compile()
+        }
+    }
+}

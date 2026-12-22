@@ -118,6 +118,8 @@ pub trait ControlPlane: Send + Sync {
     async fn dns_query(&self, name: &str, rtype: &str) -> Result<Vec<String>>;
     /// Flushes the built-in DNS cache.
     fn dns_flush(&self);
+    /// Refreshes external proxy and rule-set providers.
+    async fn refresh_providers(&self) -> Result<serde_json::Value>;
     /// Returns the shared connection tracker for WebSocket streaming.
     fn tracker(&self) -> Arc<ConnTracker>;
     /// Subscribes to live kernel log entries.

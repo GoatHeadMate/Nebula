@@ -10,6 +10,8 @@ members = [
     "crates/nebula-outbound",
     "crates/nebula-group",
     "crates/nebula-inbound",
+    "crates/nebula-tun",
+    "crates/nebula-provider",
     "crates/nebula-api",
     "crates/nebula-runtime",
     "crates/nebula-cli",
@@ -47,6 +49,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"]
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 ipnet = { version = "2", features = ["serde"] }
+libc = "0.2"
 aho-corasick = "1"
 regex = "1"
 maxminddb = "0.24"
@@ -93,6 +96,8 @@ nebula-transport = { path = "crates/nebula-transport" }
 nebula-outbound = { path = "crates/nebula-outbound" }
 nebula-group = { path = "crates/nebula-group" }
 nebula-inbound = { path = "crates/nebula-inbound" }
+nebula-tun = { path = "crates/nebula-tun" }
+nebula-provider = { path = "crates/nebula-provider" }
 nebula-api = { path = "crates/nebula-api" }
 nebula-runtime = { path = "crates/nebula-runtime" }
 

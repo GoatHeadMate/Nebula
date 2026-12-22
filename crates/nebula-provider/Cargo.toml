@@ -1,0 +1,32 @@
+[package]
+name = "nebula-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Multi-format proxy subscription parser and ETag-cached provider fetcher for Nebula"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+nebula-config.workspace = true
+nebula-core.workspace = true
+nebula-dns.workspace = true
+nebula-router.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

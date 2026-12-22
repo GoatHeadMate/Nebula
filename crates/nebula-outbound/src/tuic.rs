@@ -532,8 +532,12 @@ mod tests {
                     assert_eq!(auth[0], TUIC_VERSION);
                     assert_eq!(auth[1], CMD_AUTHENTICATE);
                     let mut expected_tok = [0u8; 32];
-                    conn.export_keying_material(&mut expected_tok, &uuid_bytes, password.as_bytes())
-                        .unwrap();
+                    conn.export_keying_material(
+                        &mut expected_tok,
+                        &uuid_bytes,
+                        password.as_bytes(),
+                    )
+                    .unwrap();
                     assert_eq!(&auth[2..18], &uuid_bytes);
                     assert_eq!(&auth[18..50], &expected_tok);
 

@@ -40,7 +40,8 @@ pub fn build_router(
         .route("/v1/rules", get(routes::list_rules))
         .route("/v1/rules/explain", post(routes::explain_rule))
         .route("/v1/dns/query", get(routes::dns_query))
-        .route("/v1/dns/flush", post(routes::dns_flush));
+        .route("/v1/dns/flush", post(routes::dns_flush))
+        .route("/v1/providers/refresh", post(routes::refresh_providers));
 
     if enable_ws {
         authed = authed
