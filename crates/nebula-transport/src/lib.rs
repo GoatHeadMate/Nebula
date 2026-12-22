@@ -132,6 +132,8 @@ mod tests {
             let mut buf = [0u8; 64];
             let n = tcp.read(&mut buf).await.unwrap();
             tcp.write_all(&buf[..n]).await.unwrap();
+            // Let the client finish reading before closing the mock socket.
+            let _ = tcp.read(&mut buf).await;
         });
 
         let dialer = DirectDialer::new(None, None, None, false, Duration::from_secs(3));

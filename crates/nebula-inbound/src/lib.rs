@@ -43,7 +43,8 @@ mod tests {
             let mut buf = [0u8; 64];
             let n = stream.read(&mut buf).await?;
             stream.write_all(&buf[..n]).await?;
-            let _ = stream.shutdown().await;
+            // Keep the mock peer open until the client has consumed the echo.
+            let _ = stream.read(&mut buf).await;
             Ok(())
         }
 
@@ -96,20 +97,13 @@ mod tests {
         h.write_all(b"CONNECT rust-lang.org:443 HTTP/1.1\r\nHost: rust-lang.org:443\r\n\r\n")
             .await
             .unwrap();
-        let mut resp_buf = [0u8; 64];
-        let n = h.read(&mut resp_buf).await.unwrap();
-        let header_end = resp_buf[..n]
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("HTTP 200 header end")
-            + 4;
-        assert!(
-            String::from_utf8_lossy(&resp_buf[..header_end]).contains("200 Connection Established")
-        );
-        let mut hout = resp_buf[header_end..n].to_vec();
+        let mut header = [0u8; b"HTTP/1.1 200 Connection Established\r\n\r\n".len()];
+        h.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header, b"HTTP/1.1 200 Connection Established\r\n\r\n");
         h.write_all(b"ok").await.unwrap();
-        h.read_to_end(&mut hout).await.unwrap();
-        assert_eq!(hout, b"DST=rust-lang.org:443|ok");
+        let mut hout = [0u8; b"DST=rust-lang.org:443|ok".len()];
+        h.read_exact(&mut hout).await.unwrap();
+        assert_eq!(&hout, b"DST=rust-lang.org:443|ok");
 
         cancel.cancel();
     }
@@ -183,5 +177,27 @@ mod tests {
         assert_eq!(sent[0].0, orig_dst);
         assert_eq!(sent[0].1, client_addr);
         assert_eq!(&sent[0].2[..], b"a");
+    }
+
+    #[tokio::test]
+    async fn fragmented_connect_preserves_pipelined_payload() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut header = b"CONNECT example.org:443 HTTP/1.1\r\nX-Pad: ".to_vec();
+        header.resize(1022, b'x');
+        header.extend_from_slice(b"\r\n\r\npayload");
+        client.write_all(&header).await.unwrap();
+        client.shutdown().await.unwrap();
+        handle_http_stream(
+            Box::new(server),
+            "127.0.0.1:1234".parse().unwrap(),
+            "http",
+            &[],
+            Arc::new(EchoTargetHandler),
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        assert!(buf.ends_with(b"\r\n\r\nDST=example.org:443|payload"));
     }
 }

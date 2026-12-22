@@ -615,8 +615,8 @@ impl ProxyGroup for LoadBalanceGroup {
 /// (bounded to depth 16).
 pub fn resolve_outbound_chain(start_tag: &str, groups: &[Arc<dyn ProxyGroup>]) -> Vec<String> {
     let mut chain = vec![start_tag.to_string()];
-    let mut current = start_tag.to_string();
     for _ in 0..16 {
+        let current = chain.last().expect("chain contains the starting tag");
         let Some(group) = groups.iter().find(|g| g.tag() == current) else {
             break;
         };
@@ -626,8 +626,7 @@ pub fn resolve_outbound_chain(start_tag: &str, groups: &[Arc<dyn ProxyGroup>]) -
         if chain.contains(&next_tag) {
             break;
         }
-        chain.push(next_tag.clone());
-        current = next_tag;
+        chain.push(next_tag);
     }
     chain
 }

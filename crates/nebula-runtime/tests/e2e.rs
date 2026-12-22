@@ -18,41 +18,34 @@ async fn http_request(
     bearer: Option<&str>,
     body: Option<&str>,
 ) -> (u16, String) {
-    let mut tcp = TcpStream::connect(addr).await.unwrap();
-    let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
-        method,
-        path,
-        addr.port()
-    );
-    if let Some(tok) = bearer {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::client::conn::http1;
+    use hyper_util::rt::TokioIo;
+
+    // Read a framed HTTP response instead of waiting for the socket to close.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut client, connection) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
+    tokio::spawn(connection);
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("Host", addr.to_string());
+    if let Some(token) = bearer {
+        request = request.header("Authorization", format!("Bearer {token}"));
     }
-    if let Some(b) = body {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            b.len()
-        ));
+    if body.is_some() {
+        request = request.header("Content-Type", "application/json");
     }
-    req.push_str("\r\n");
-    if let Some(b) = body {
-        req.push_str(b);
-    }
-    tcp.write_all(req.as_bytes()).await.unwrap();
-    let mut raw = Vec::new();
-    tcp.read_to_end(&mut raw).await.unwrap();
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("0")
-        .parse()
-        .unwrap_or(0);
-    (status, resp_body.to_string())
+    let request = request
+        .body(Full::new(Bytes::copy_from_slice(
+            body.unwrap_or_default().as_bytes(),
+        )))
+        .unwrap();
+    let response = client.send_request(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 fn build_dns_a_query(id: u16, domain: &str) -> Vec<u8> {

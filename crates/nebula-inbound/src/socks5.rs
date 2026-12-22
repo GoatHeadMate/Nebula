@@ -261,6 +261,7 @@ impl Socks5Inbound {
                 _ = cancel.cancelled() => break,
                 res = listener.accept() => {
                     let Ok((stream, peer)) = res else { continue };
+                    let _ = stream.set_nodelay(true);
                     let tag = self.tag.clone();
                     let users = self.users.clone();
                     let udp = self.udp;

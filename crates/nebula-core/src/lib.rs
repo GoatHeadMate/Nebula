@@ -182,4 +182,73 @@ mod tests {
             }
         ));
     }
+
+    #[tokio::test]
+    async fn scoped_tracking_cleans_up_aborted_relay() {
+        let tracker = Arc::new(ConnTracker::default());
+        let mut events = tracker.subscribe_events();
+        let owner = tracker.clone();
+        let relay = tokio::spawn(async move {
+            let _guard = owner.track(SessionMetadata::new(
+                "in",
+                "mixed",
+                Network::Udp,
+                "127.0.0.1:1234".parse().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+            ));
+            std::future::pending::<()>().await;
+        });
+        assert!(matches!(events.recv().await.unwrap(), ConnEvent::Opened(_)));
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.stats().snapshot().active_connections, 0);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ConnEvent::Closed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_blocked_write() {
+        let (mut c, a) = tokio::io::duplex(128);
+        let (b, mut u) = tokio::io::duplex(1);
+        let cancel = CancellationToken::new();
+        let relay = tokio::spawn(copy_bidirectional_counted(
+            a,
+            b,
+            Duration::from_secs(60),
+            Arc::default(),
+            Arc::default(),
+            None,
+            cancel.clone(),
+        ));
+        c.write_all(&[1; 128]).await.unwrap();
+        assert_eq!(u.read_u8().await.unwrap(), 1);
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(NebulaError::Closed(_))));
+    }
+
+    #[tokio::test]
+    async fn blocked_reads_still_time_out() {
+        let (_client, a) = tokio::io::duplex(8);
+        let (b, _server) = tokio::io::duplex(8);
+        let relay = copy_bidirectional_counted(
+            a,
+            b,
+            Duration::from_millis(20),
+            Arc::default(),
+            Arc::default(),
+            None,
+            CancellationToken::new(),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(NebulaError::Timeout(_))));
+    }
 }

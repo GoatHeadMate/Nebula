@@ -362,4 +362,82 @@ type = "direct"
             RuleAction::Reject
         );
     }
+
+    #[tokio::test]
+    async fn indexed_domain_runs_agree_with_linear_trace() {
+        use nebula_config::{FindProcessMode, KernelMode, NebulaConfig, parse_shorthand_rule};
+        use nebula_core::SessionMetadata;
+        let rule = |text: &str| parse_shorthand_rule(text).unwrap();
+        let mut config = NebulaConfig::default();
+        config.rules.push(rule("port:80 -> reject"));
+        config
+            .rules
+            .extend((0..32).map(|i| rule(&format!("domain_suffix:svc{i}.test -> direct"))));
+        config.rules.extend([
+            rule("domain_suffix:example.org -> reject"),
+            rule("domain:api.example.org -> direct"),
+            rule("domain_suffix:api.example.org -> direct"),
+            rule("domain_suffix:example.org -> direct"),
+            rule("domain:exact.test -> reject"),
+            rule("domain:exact.test -> direct"),
+            rule("network:udp -> direct"),
+            rule("match_all -> sub_rule:tail"),
+        ]);
+        let mut tail: Vec<_> = (0..32)
+            .map(|i| rule(&format!("domain:host{i}.test -> reject")))
+            .collect();
+        tail.push(rule("match_all -> direct"));
+        config.sub_rules.insert("tail".into(), tail);
+        let build =
+            |cfg: &NebulaConfig| CompiledRouter::compile(cfg, HashMap::new(), None, None).unwrap();
+        let router = build(&config);
+        assert!(!router.needs_process(FindProcessMode::Strict));
+        assert!(router.needs_process(FindProcessMode::Always));
+        for target in [
+            "Api.Example.ORG.:443",
+            "example.org:443",
+            "notexample.org:443",
+            "svc25.test:443",
+            "exact.test:443",
+            "host31.test:443",
+            "127.0.0.1:443",
+            "a.svc2.test:80",
+        ] {
+            let meta = SessionMetadata::new(
+                "in",
+                "mixed",
+                Network::Tcp,
+                "127.0.0.1:12000".parse().unwrap(),
+                target.parse().unwrap(),
+            );
+            let fast = router.match_session(&meta, None).await.unwrap();
+            let trace = router
+                .explain(&ExplainQuery::from_metadata(&meta), None)
+                .await
+                .unwrap();
+            assert_eq!(fast.action, trace.action, "{target}");
+            assert_eq!(
+                fast.matched_rule_index, trace.matched_rule_index,
+                "{target}"
+            );
+            assert_eq!(fast.sub_rule_chain, trace.sub_rule_chain);
+            if target == "example.org:443" {
+                assert_eq!(fast.action, RuleAction::Reject);
+                assert_eq!(trace.trace.len(), 34);
+            }
+            if target == "notexample.org:443" {
+                assert_eq!(fast.action, RuleAction::Direct);
+            }
+        }
+        config
+            .sub_rules
+            .get_mut("tail")
+            .unwrap()
+            .insert(0, rule("not(uid:1000) -> reject"));
+        let router = build(&config);
+        assert!(router.needs_process(FindProcessMode::Strict));
+        assert!(!router.needs_process(FindProcessMode::Off));
+        router.set_mode(KernelMode::Direct);
+        assert!(!router.needs_process(FindProcessMode::Strict));
+    }
 }

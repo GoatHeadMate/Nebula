@@ -50,13 +50,14 @@ impl MixedInbound {
                 _ = cancel.cancelled() => break,
                 res = listener.accept() => {
                     let Ok((stream, peer)) = res else { continue };
+                    let _ = stream.set_nodelay(true);
                     let tag = self.tag.clone();
                     let users = self.users.clone();
                     let udp = self.udp;
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
                         let mut peek = PeekStream::new(stream);
-                        let Ok(first) = peek.peek_bytes(1, Duration::from_secs(5)).await else {
+                        let Ok(first) = peek.peek_bytes(1024, Duration::from_secs(5)).await else {
                             return;
                         };
                         if first.is_empty() {

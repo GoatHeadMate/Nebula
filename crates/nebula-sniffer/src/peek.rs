@@ -51,19 +51,7 @@ impl<S: AsyncRead + Unpin> PeekStream<S> {
     ///
     /// Returns the total buffered slice available so far. On EOF, returns the bytes already read.
     pub async fn peek_bytes(&mut self, max_len: usize, wait: Duration) -> Result<&[u8]> {
-        if self.buffer.len() < max_len {
-            let remaining = max_len - self.buffer.len();
-            let mut tmp = vec![0u8; remaining.min(8192)];
-            match timeout(wait, self.inner.read(&mut tmp)).await {
-                Ok(Ok(n)) => {
-                    if n > 0 {
-                        self.buffer.extend_from_slice(&tmp[..n]);
-                    }
-                }
-                Ok(Err(e)) => return Err(NebulaError::Io(e)),
-                Err(_) => return Err(NebulaError::Timeout("sniffer peek timeout".into())),
-            }
-        }
+        self.peek_more(max_len, wait).await?;
         Ok(&self.buffer)
     }
 
@@ -73,16 +61,17 @@ impl<S: AsyncRead + Unpin> PeekStream<S> {
         if before >= max_len {
             return Ok(0);
         }
-        let mut tmp = vec![0u8; (max_len - before).min(8192)];
-        match timeout(wait, self.inner.read(&mut tmp)).await {
-            Ok(Ok(0)) => Ok(0),
-            Ok(Ok(n)) => {
-                self.buffer.extend_from_slice(&tmp[..n]);
-                Ok(n)
-            }
-            Ok(Err(e)) => Err(NebulaError::Io(e)),
-            Err(_) => Err(NebulaError::Timeout("sniffer peek timeout".into())),
-        }
+        let limit = (max_len - before).min(8192);
+        self.buffer.reserve(limit);
+        timeout(
+            wait,
+            (&mut self.inner)
+                .take(limit as u64)
+                .read_buf(&mut self.buffer),
+        )
+        .await
+        .map_err(|_| NebulaError::Timeout("sniffer peek timeout".into()))?
+        .map_err(NebulaError::Io)
     }
 }
 
@@ -95,7 +84,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for PeekStream<S> {
         if !self.buffer.is_empty() {
             let to_copy = buf.remaining().min(self.buffer.len());
             buf.put_slice(&self.buffer[..to_copy]);
-            self.buffer.advance(to_copy);
+            if to_copy == self.buffer.len() {
+                self.buffer = BytesMut::new();
+            } else {
+                self.buffer.advance(to_copy);
+            }
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)

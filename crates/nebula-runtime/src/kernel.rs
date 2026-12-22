@@ -13,8 +13,7 @@ use nebula_api::{
     RuleSummary, build_router_with_compat,
 };
 use nebula_config::{
-    ConfigFormat, FindProcessMode, InboundKind, KernelMode, NebulaConfig, RuleAction,
-    RuleSetFormat, load_from_str,
+    ConfigFormat, InboundKind, KernelMode, NebulaConfig, RuleAction, RuleSetFormat, load_from_str,
 };
 use nebula_core::{
     ConnId, ConnTracker, ConnectionSnapshot, DnsResolver, NebulaError, Network, Outbound,
@@ -547,7 +546,10 @@ impl SessionHandler for KernelSessionHandler {
         }
 
         // 2. Linux /proc process attribution
-        if !matches!(state.config.kernel.find_process_mode, FindProcessMode::Off) {
+        if state
+            .router
+            .needs_process(state.config.kernel.find_process_mode)
+        {
             meta.process = lookup_process(
                 Network::Tcp,
                 meta.src_addr,
@@ -572,25 +574,21 @@ impl SessionHandler for KernelSessionHandler {
         if let Some(ip) = decision.resolved_ips.first() {
             meta.resolved_ip = Some(*ip);
         }
-        meta.matched_rule = Some(decision.matched_rule_desc.clone());
+        meta.matched_rule = Some(decision.matched_rule_desc);
         let outbound = state.resolve_action_outbound(&decision.action)?;
         meta.outbound_chain = resolve_outbound_chain(outbound.tag(), &state.groups);
 
-        let dial_target = if let Some(dom) = meta.effective_domain() {
-            TargetAddr::from_domain(dom, meta.dst.port)
-        } else {
-            meta.effective_target()
-        };
+        let dial_target = meta.effective_target();
 
         debug!(
             conn_id = %meta.id,
             dst = %dial_target,
-            rule = %decision.matched_rule_desc,
+            rule = ?meta.matched_rule,
             outbound = %outbound.tag(),
             "routing TCP session"
         );
 
-        let tracked = self.kernel.tracker.register(meta.clone());
+        let tracked = self.kernel.tracker.track(meta);
         self.kernel.log_bus.publish(
             "INFO",
             "router",
@@ -602,28 +600,19 @@ impl SessionHandler for KernelSessionHandler {
             ),
         );
 
-        let result = async {
-            let upstream = outbound.dial_tcp(&dial_target, &meta).await?;
-            let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
-            copy_bidirectional_counted(
-                peeked,
-                upstream,
-                idle,
-                Arc::clone(&tracked.upload_bytes),
-                Arc::clone(&tracked.download_bytes),
-                Some(self.kernel.tracker.stats()),
-                tracked.cancel.clone(),
-            )
-            .await
-        }
-        .await;
-
-        self.kernel.tracker.unregister(tracked.id);
-        match result {
-            Ok(_) => Ok(()),
-            Err(NebulaError::Rejected(msg)) => Err(NebulaError::Rejected(msg)),
-            Err(e) => Err(e),
-        }
+        let upstream = outbound.dial_tcp(&dial_target, &tracked.metadata).await?;
+        let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
+        copy_bidirectional_counted(
+            peeked,
+            upstream,
+            idle,
+            Arc::clone(&tracked.upload_bytes),
+            Arc::clone(&tracked.download_bytes),
+            Some(self.kernel.tracker.stats()),
+            tracked.cancel.clone(),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn handle_udp(
@@ -638,7 +627,10 @@ impl SessionHandler for KernelSessionHandler {
         {
             return Err(NebulaError::Protocol("max_connections reached".into()));
         }
-        if !matches!(state.config.kernel.find_process_mode, FindProcessMode::Off) {
+        if state
+            .router
+            .needs_process(state.config.kernel.find_process_mode)
+        {
             meta.process = lookup_process(
                 Network::Udp,
                 meta.src_addr,
@@ -665,19 +657,23 @@ impl SessionHandler for KernelSessionHandler {
 
         let dns_ref: &dyn DnsResolver = state.dns.as_ref();
         let decision = state.router.match_session(&meta, Some(dns_ref)).await?;
-        meta.matched_rule = Some(decision.matched_rule_desc.clone());
+        meta.matched_rule = Some(decision.matched_rule_desc);
         let outbound = state.resolve_action_outbound(&decision.action)?;
         meta.outbound_chain = resolve_outbound_chain(outbound.tag(), &state.groups);
 
-        let tracked = self.kernel.tracker.register(meta.clone());
-        let remote = outbound.dial_udp(&meta.effective_target(), &meta).await?;
-
+        let tracked = self.kernel.tracker.track(meta);
         let mut fwd_pkt = first_pkt;
-        fwd_pkt.dst = meta.effective_target();
+        fwd_pkt.dst = tracked.metadata.effective_target();
+        let remote = outbound.dial_udp(&fwd_pkt.dst, &tracked.metadata).await?;
+        let first_len = fwd_pkt.payload.len() as u64;
         remote.send_packet(fwd_pkt).await?;
+        tracked
+            .upload_bytes
+            .fetch_add(first_len, std::sync::atomic::Ordering::Relaxed);
 
         let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
         let stats = self.kernel.tracker.stats();
+        stats.add_upload(first_len);
         let cancel = tracked.cancel.clone();
 
         loop {
@@ -717,7 +713,6 @@ impl SessionHandler for KernelSessionHandler {
             }
         }
 
-        self.kernel.tracker.unregister(tracked.id);
         let _ = remote.close().await;
         Ok(())
     }
@@ -1134,4 +1129,46 @@ fn read_linux_rss_bytes() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nebula_core::Packet;
+    use nebula_inbound::TproxyUdpPacketConn;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn rejected_udp_does_not_exhaust_connection_limit() {
+        let mut cfg = NebulaConfig::default();
+        cfg.dns.enabled = false;
+        cfg.kernel.max_connections = 1;
+        cfg.rules
+            .push(nebula_config::parse_shorthand_rule("match_all -> reject").unwrap());
+        let kernel = NebulaKernel::start(cfg).await.unwrap();
+        let handler = KernelSessionHandler {
+            kernel: kernel.clone(),
+        };
+        let src = "127.0.0.1:17000".parse().unwrap();
+        let dst: TargetAddr = "127.0.0.1:17001".parse().unwrap();
+        for _ in 0..2 {
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(Packet {
+                src: None,
+                dst: dst.clone(),
+                payload: bytes::Bytes::from_static(b"test"),
+            })
+            .await
+            .unwrap();
+            let client = TproxyUdpPacketConn::new(src, rx, Arc::new(|_, _, _| Ok(())));
+            let meta = SessionMetadata::new("in", "tproxy", Network::Udp, src, dst.clone());
+            let result = handler.handle_udp(Box::new(client), meta).await;
+            assert!(
+                matches!(result, Err(NebulaError::Rejected(_))),
+                "{result:?}"
+            );
+            assert_eq!(kernel.tracker.active_count(), 0);
+        }
+        kernel.shutdown();
+    }
 }

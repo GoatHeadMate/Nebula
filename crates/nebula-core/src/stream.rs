@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::time::timeout;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::{Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::address::TargetAddr;
@@ -156,77 +156,85 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut ar, mut aw) = tokio::io::split(a);
-    let (mut br, mut bw) = tokio::io::split(b);
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
 
-    let up_counter = Arc::clone(&upload_counter);
-    let up_stats = global_stats.clone();
-    let up_cancel = cancel_token.clone();
-    let up_fut = async move {
-        let mut buf = vec![0u8; 16 * 1024];
-        let mut total = 0u64;
-        loop {
-            let read_res = tokio::select! {
-                _ = up_cancel.cancelled() => {
-                    return Err(NebulaError::Closed("connection cancelled".into()));
-                }
-                res = timeout(idle_timeout, ar.read(&mut buf)) => {
-                    match res {
-                        Ok(inner) => inner.map_err(NebulaError::Io)?,
-                        Err(_) => return Err(NebulaError::Timeout("upload idle timeout".into())),
-                    }
-                }
-            };
-            if read_res == 0 {
-                let _ = bw.shutdown().await;
-                break;
-            }
-            bw.write_all(&buf[..read_res]).await?;
-            let delta = read_res as u64;
-            total += delta;
-            up_counter.fetch_add(delta, Ordering::Relaxed);
-            if let Some(stats) = &up_stats {
-                stats.add_upload(delta);
-            }
+    // Register one cancellation waiter for the entire relay, including blocked writes.
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => Err(NebulaError::Closed("connection cancelled".into())),
+        result = async {
+            let stats = global_stats.as_deref();
+            let (up, down) = tokio::join!(
+                relay_one(ar, bw, idle_timeout, &upload_counter, |n| {
+                    if let Some(s) = stats { s.add_upload(n); }
+                }, "upload"),
+                relay_one(br, aw, idle_timeout, &download_counter, |n| {
+                    if let Some(s) = stats { s.add_download(n); }
+                }, "download")
+            );
+            Ok((up?, down?))
+        } => result,
+    }
+}
+
+async fn relay_one(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    idle: Duration,
+    counter: &AtomicU64,
+    add_global: impl Fn(u64),
+    direction: &str,
+) -> Result<u64> {
+    // Idle tunnels and small requests stay small. Grow only the busy direction
+    // and only after a full read, so streaming transfers amortize I/O calls.
+    const MAX_BUFFER: usize = 32 * 1024;
+    let mut buf = vec![0; 4096];
+    let mut total = 0;
+    loop {
+        let n = read_with_idle_timeout(&mut reader, &mut buf, idle, direction).await?;
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(total);
         }
-        Ok::<u64, NebulaError>(total)
-    };
-
-    let down_counter = Arc::clone(&download_counter);
-    let down_stats = global_stats;
-    let down_cancel = cancel_token;
-    let down_fut = async move {
-        let mut buf = vec![0u8; 16 * 1024];
-        let mut total = 0u64;
-        loop {
-            let read_res = tokio::select! {
-                _ = down_cancel.cancelled() => {
-                    return Err(NebulaError::Closed("connection cancelled".into()));
-                }
-                res = timeout(idle_timeout, br.read(&mut buf)) => {
-                    match res {
-                        Ok(inner) => inner.map_err(NebulaError::Io)?,
-                        Err(_) => return Err(NebulaError::Timeout("download idle timeout".into())),
-                    }
-                }
-            };
-            if read_res == 0 {
-                let _ = aw.shutdown().await;
-                break;
-            }
-            aw.write_all(&buf[..read_res]).await?;
-            let delta = read_res as u64;
-            total += delta;
-            down_counter.fetch_add(delta, Ordering::Relaxed);
-            if let Some(stats) = &down_stats {
-                stats.add_download(delta);
-            }
+        writer.write_all(&buf[..n]).await?;
+        total += n as u64;
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+        add_global(n as u64);
+        if n == buf.len() && n < MAX_BUFFER {
+            buf.resize((n * 4).min(MAX_BUFFER), 0);
         }
-        Ok::<u64, NebulaError>(total)
-    };
+    }
+}
 
-    let (up_res, down_res) = tokio::join!(up_fut, down_fut);
-    let up = up_res?;
-    let down = down_res?;
-    Ok((up, down))
+/// Fast reads need neither a clock lookup nor a timer registration. Once
+/// blocked, retain the same deadline even if the other direction wakes us.
+async fn read_with_idle_timeout(
+    reader: &mut (impl AsyncRead + Unpin),
+    buf: &mut [u8],
+    idle: Duration,
+    direction: &str,
+) -> Result<usize> {
+    let mut timer = std::pin::pin!(None::<Sleep>);
+    std::future::poll_fn(|cx| {
+        let mut read_buf = ReadBuf::new(buf);
+        if Pin::new(&mut *reader)
+            .poll_read(cx, &mut read_buf)?
+            .is_ready()
+        {
+            return Poll::Ready(Ok(read_buf.filled().len()));
+        }
+        if timer.is_none() {
+            timer.as_mut().set(Some(sleep(idle)));
+        }
+        if let Some(deadline) = timer.as_mut().as_pin_mut()
+            && deadline.poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(NebulaError::Timeout(format!(
+                "{direction} idle timeout"
+            ))));
+        }
+        Poll::Pending
+    })
+    .await
 }

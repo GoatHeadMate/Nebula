@@ -5,7 +5,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use nebula_config::{KernelMode, NebulaConfig, PortSpec, RuleAction, RuleConfig, RuleMatcher};
+use nebula_config::{
+    FindProcessMode, KernelMode, NebulaConfig, PortSpec, RuleAction, RuleConfig, RuleMatcher,
+};
 use nebula_core::{
     DnsResolver, NebulaError, Network, ResolveStrategy, Result, SessionMetadata, SniffProtocol,
     TargetAddr, normalize_domain,
@@ -167,6 +169,15 @@ impl CompiledMatcher {
         })
     }
 
+    fn needs_process(&self) -> bool {
+        match self {
+            Self::ProcessName(_) | Self::ProcessPath(_) | Self::Uid(_) => true,
+            Self::And(items) | Self::Or(items) => items.iter().any(Self::needs_process),
+            Self::Not(inner) => inner.needs_process(),
+            _ => false,
+        }
+    }
+
     fn needs_ip(&self, rule_sets: &HashMap<String, Arc<CompiledRuleSet>>) -> bool {
         match self {
             Self::IpCidr(_) | Self::GeoIp(_) => true,
@@ -178,7 +189,35 @@ impl CompiledMatcher {
     }
 }
 
+// Only index contiguous runs of pure domain rules. Crossing an IP, process,
+// or logical rule could skip a higher-priority action or a lazy DNS lookup.
+#[derive(Default)]
+struct DomainRun {
+    end: usize,
+    exact: HashMap<String, usize>,
+    suffix: HashMap<String, usize>,
+}
+
+impl DomainRun {
+    fn first_match(&self, domain: &str) -> usize {
+        let mut first = self.exact.get(domain).copied().unwrap_or(self.end);
+        let mut rest = domain;
+        loop {
+            if let Some(&idx) = self.suffix.get(rest) {
+                first = first.min(idx);
+            }
+            let Some((_, next)) = rest.split_once('.') else {
+                break;
+            };
+            rest = next;
+        }
+        first
+    }
+}
+
 struct CompiledRule {
+    domain_run: Option<Box<DomainRun>>,
+    needs_ip: bool,
     matcher: CompiledMatcher,
     desc: String,
     action: RuleAction,
@@ -188,6 +227,7 @@ struct CompiledRule {
 /// Compiled routing table supporting lazy DNS, GeoIP/GeoSite, rule-sets, sub-rules, and tracing.
 pub struct CompiledRouter {
     mode: AtomicU8,
+    needs_process: bool,
     default_outbound: String,
     main_rules: Vec<CompiledRule>,
     sub_rules: HashMap<String, Vec<CompiledRule>>,
@@ -220,10 +260,10 @@ impl CompiledRouter {
         geoip: Option<Arc<GeoIpDb>>,
         geosite: Option<Arc<GeoSiteDb>>,
     ) -> Result<Self> {
-        let main_rules = compile_rule_list(&config.rules)?;
+        let main_rules = compile_rule_list(&config.rules, &rule_sets)?;
         let mut sub_rules = HashMap::new();
         for (name, list) in &config.sub_rules {
-            sub_rules.insert(name.clone(), compile_rule_list(list)?);
+            sub_rules.insert(name.clone(), compile_rule_list(list, &rule_sets)?);
         }
         let default_outbound = config
             .kernel
@@ -232,6 +272,10 @@ impl CompiledRouter {
             .unwrap_or_else(|| "direct".into());
 
         Ok(Self {
+            needs_process: main_rules
+                .iter()
+                .chain(sub_rules.values().flatten())
+                .any(|rule| rule.matcher.needs_process()),
             mode: AtomicU8::new(encode_mode(config.kernel.mode)),
             default_outbound,
             main_rules,
@@ -240,6 +284,15 @@ impl CompiledRouter {
             geoip,
             geosite,
         })
+    }
+
+    /// Skip expensive OS process scans in strict mode when no rule needs them.
+    pub fn needs_process(&self, mode: FindProcessMode) -> bool {
+        match mode {
+            FindProcessMode::Off => false,
+            FindProcessMode::Always => true,
+            FindProcessMode::Strict => self.needs_process && self.mode() == KernelMode::Rule,
+        }
     }
 
     /// Returns the active routing mode (`rule`, `global`, or `direct`).
@@ -307,18 +360,34 @@ impl CompiledRouter {
         let mut sub_rule_chain = Vec::new();
         let mut trace = Vec::new();
 
-        let mut current_chain_name = "main".to_string();
+        let mut current_chain_name = "main";
         let mut current_rules = &self.main_rules;
 
         for _depth in 0..MAX_SUB_RULE_DEPTH {
             let mut jumped = false;
 
-            for (idx, rule) in current_rules.iter().enumerate() {
+            let mut cursor = 0;
+            while let Some(rule) = current_rules.get(cursor) {
+                // Keep explain() linear so its trace includes every skipped rule.
+                // Bound repeated suffix hashing for oversized, non-DNS host strings.
+                if !record_trace
+                    && let Some(run) = &rule.domain_run
+                    && domain.as_ref().is_none_or(|d| d.len() <= 253)
+                {
+                    let idx = domain.as_deref().map_or(run.end, |d| run.first_match(d));
+                    if idx == run.end {
+                        cursor = run.end;
+                        continue;
+                    }
+                    cursor = idx;
+                }
+                let idx = cursor;
+                let rule = &current_rules[idx];
+                cursor += 1;
                 let mut note = None;
-                let needs_ip = rule.matcher.needs_ip(&self.rule_sets);
-                if needs_ip && known_ips.is_empty() {
+                if rule.needs_ip && known_ips.is_empty() {
                     if rule.no_resolve {
-                        note = Some("skipped DNS (no_resolve)".into());
+                        note = record_trace.then(|| "skipped DNS (no_resolve)".into());
                     } else if !dns_attempted
                         && let Some(dom) = domain.as_deref()
                         && let Some(dns) = resolver
@@ -326,11 +395,13 @@ impl CompiledRouter {
                         dns_attempted = true;
                         match dns.resolve_ips(dom, ResolveStrategy::PreferIpv4).await {
                             Ok(ips) => {
-                                note = Some(format!("lazy resolved {dom} -> {ips:?}"));
+                                note =
+                                    record_trace.then(|| format!("lazy resolved {dom} -> {ips:?}"));
                                 known_ips = ips;
                             }
                             Err(e) => {
-                                note = Some(format!("lazy DNS failed for {dom}: {e}"));
+                                note =
+                                    record_trace.then(|| format!("lazy DNS failed for {dom}: {e}"));
                             }
                         }
                     }
@@ -341,7 +412,7 @@ impl CompiledRouter {
 
                 if record_trace {
                     trace.push(ExplainStep {
-                        chain: current_chain_name.clone(),
+                        chain: current_chain_name.to_owned(),
                         index: idx,
                         rule: rule.desc.clone(),
                         matched,
@@ -356,7 +427,7 @@ impl CompiledRouter {
                             NebulaError::Route(format!("unknown sub_rule '{next_name}'"))
                         })?;
                         sub_rule_chain.push(next_name.clone());
-                        current_chain_name = next_name.clone();
+                        current_chain_name = next_name;
                         current_rules = next_rules;
                         jumped = true;
                         break;
@@ -401,9 +472,11 @@ impl CompiledRouter {
     ) -> bool {
         match matcher {
             CompiledMatcher::Domain(expected) => domain.is_some_and(|d| d == expected),
-            CompiledMatcher::DomainSuffix(suffix) => {
-                domain.is_some_and(|d| d == suffix || d.ends_with(&format!(".{suffix}")))
-            }
+            CompiledMatcher::DomainSuffix(suffix) => domain.is_some_and(|d| {
+                d == suffix
+                    || d.strip_suffix(suffix.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            }),
             CompiledMatcher::DomainKeyword(kw) => domain.is_some_and(|d| d.contains(kw)),
             CompiledMatcher::DomainRegex(re) => domain.is_some_and(|d| re.is_match(d)),
             CompiledMatcher::IpCidr(cidr) => known_ips.iter().any(|ip| cidr.contains(ip)),
@@ -454,16 +527,55 @@ impl CompiledRouter {
     }
 }
 
-fn compile_rule_list(rules: &[RuleConfig]) -> Result<Vec<CompiledRule>> {
-    rules
-        .iter()
-        .map(|r| {
-            Ok(CompiledRule {
-                matcher: CompiledMatcher::compile(&r.matcher)?,
-                desc: r.matcher.to_string(),
-                action: r.action.clone(),
-                no_resolve: r.no_resolve,
-            })
-        })
-        .collect()
+fn compile_rule_list(
+    rules: &[RuleConfig],
+    rule_sets: &HashMap<String, Arc<CompiledRuleSet>>,
+) -> Result<Vec<CompiledRule>> {
+    let mut compiled = Vec::with_capacity(rules.len());
+    for r in rules {
+        let matcher = CompiledMatcher::compile(&r.matcher)?;
+        compiled.push(CompiledRule {
+            needs_ip: matcher.needs_ip(rule_sets),
+            matcher,
+            desc: r.matcher.to_string(),
+            action: r.action.clone(),
+            no_resolve: r.no_resolve,
+            domain_run: None,
+        });
+    }
+
+    // Short runs are cheaper to scan. Leave the first rule on the linear
+    // path so a frequent first hit needs no hashing even in a long chain.
+    let mut start = 0;
+    while start < compiled.len() {
+        let mut end = start;
+        while end < compiled.len()
+            && matches!(
+                compiled[end].matcher,
+                CompiledMatcher::Domain(_) | CompiledMatcher::DomainSuffix(_)
+            )
+        {
+            end += 1;
+        }
+        if end - start >= 16 {
+            let mut run = DomainRun {
+                end,
+                ..Default::default()
+            };
+            for (idx, rule) in compiled.iter().enumerate().take(end).skip(start + 1) {
+                match &rule.matcher {
+                    CompiledMatcher::Domain(s) => {
+                        run.exact.entry(s.clone()).or_insert(idx);
+                    }
+                    CompiledMatcher::DomainSuffix(s) => {
+                        run.suffix.entry(s.clone()).or_insert(idx);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            compiled[start + 1].domain_run = Some(Box::new(run));
+        }
+        start = end + 1;
+    }
+    Ok(compiled)
 }

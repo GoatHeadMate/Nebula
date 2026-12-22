@@ -43,6 +43,10 @@ impl LogBus {
         if ring.len() >= self.capacity {
             ring.pop_front();
         }
+        if self.tx.receiver_count() == 0 {
+            ring.push_back(entry);
+            return;
+        }
         ring.push_back(entry.clone());
         drop(ring);
         let _ = self.tx.send(entry);

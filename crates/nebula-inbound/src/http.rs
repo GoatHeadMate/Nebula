@@ -26,25 +26,25 @@ pub async fn handle_http_stream(
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
     let mut buf = BytesMut::with_capacity(2048);
-    let mut tmp = [0u8; 1024];
+    let mut scan_from = 0;
     let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scan_from + pos + 4;
         }
         if buf.len() > 16 * 1024 {
             return Err(NebulaError::Protocol("HTTP proxy header too large".into()));
         }
-        let n = stream.read(&mut tmp).await?;
+        // Only the last three bytes can start a delimiter crossing a read.
+        scan_from = buf.len().saturating_sub(3);
+        let n = (&mut stream).take(1024).read_buf(&mut buf).await?;
         if n == 0 {
             return Err(NebulaError::Closed("EOF reading HTTP proxy header".into()));
         }
-        buf.extend_from_slice(&tmp[..n]);
     };
 
-    let head = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| NebulaError::Protocol("non-UTF8 HTTP proxy header".into()))?
-        .to_string();
-    let leftover = buf.split_off(header_end);
+    let (header, leftover) = buf.split_at(header_end);
+    let head = std::str::from_utf8(header)
+        .map_err(|_| NebulaError::Protocol("non-UTF8 HTTP proxy header".into()))?;
 
     let mut lines = head.split("\r\n");
     let request_line = lines
@@ -84,13 +84,17 @@ pub async fn handle_http_stream(
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
         stream.flush().await?;
-        let wrapped: ProxyStream = Box::new(PrefixedStream::new(stream, leftover));
+        let wrapped: ProxyStream = if leftover.is_empty() {
+            stream
+        } else {
+            Box::new(PrefixedStream::new(stream, buf.split_off(header_end)))
+        };
         let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
         return handler.handle_tcp(wrapped, meta).await;
     }
 
     // Plain HTTP forward proxy: rewrite absolute-form URI to origin-form.
-    let (dst, origin_path) = parse_forward_target(target_raw, &head)?;
+    let (dst, origin_path) = parse_forward_target(target_raw, head)?;
     let mut rewritten = BytesMut::with_capacity(head.len() + leftover.len());
     rewritten.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
     for line in head.split("\r\n").skip(1) {
@@ -107,7 +111,7 @@ pub async fn handle_http_stream(
         rewritten.extend_from_slice(b"\r\n");
     }
     rewritten.extend_from_slice(b"\r\n");
-    rewritten.extend_from_slice(&leftover);
+    rewritten.extend_from_slice(leftover);
 
     let wrapped: ProxyStream = Box::new(PrefixedStream::new(stream, rewritten));
     let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
@@ -199,6 +203,7 @@ impl HttpInbound {
                 _ = cancel.cancelled() => break,
                 res = listener.accept() => {
                     let Ok((stream, peer)) = res else { continue };
+                    let _ = stream.set_nodelay(true);
                     let tag = self.tag.clone();
                     let users = self.users.clone();
                     let handler = Arc::clone(&self.handler);

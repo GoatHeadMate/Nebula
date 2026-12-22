@@ -153,25 +153,39 @@ impl ConnTracker {
             .active_connections
             .fetch_add(1, Ordering::Relaxed);
         self.stats.total_connections.fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .events
-            .send(ConnEvent::Opened(Box::new(conn.snapshot())));
+        if self.events.receiver_count() != 0 {
+            let _ = self
+                .events
+                .send(ConnEvent::Opened(Box::new(conn.snapshot())));
+        }
         conn
     }
 
     /// Removes a connection and emits [`ConnEvent::Closed`], if present.
     pub fn unregister(&self, id: ConnId) -> Option<ConnectionSnapshot> {
+        self.remove(id).map(|conn| conn.snapshot())
+    }
+
+    /// Remove a session without copying metadata when the caller needs no snapshot.
+    fn remove(&self, id: ConnId) -> Option<Arc<TrackedConnection>> {
         let (_, conn) = self.connections.remove(&id)?;
-        let snapshot = conn.snapshot();
         self.stats
             .active_connections
             .fetch_sub(1, Ordering::Relaxed);
         let _ = self.events.send(ConnEvent::Closed {
             id,
-            upload_bytes: snapshot.upload_bytes,
-            download_bytes: snapshot.download_bytes,
+            upload_bytes: conn.upload_bytes.load(Ordering::Relaxed),
+            download_bytes: conn.download_bytes.load(Ordering::Relaxed),
         });
-        Some(snapshot)
+        Some(conn)
+    }
+
+    /// Register until the task completes, returns an error or is aborted.
+    pub fn track(&self, metadata: SessionMetadata) -> SessionGuard<'_> {
+        SessionGuard {
+            tracker: self,
+            conn: self.register(metadata),
+        }
     }
 
     /// Returns a snapshot of every currently active connection.
@@ -221,5 +235,25 @@ impl ConnTracker {
 impl Default for ConnTracker {
     fn default() -> Self {
         Self::new(256)
+    }
+}
+
+/// Owns a session registration for the lifetime of a relay future.
+pub struct SessionGuard<'a> {
+    tracker: &'a ConnTracker,
+    conn: Arc<TrackedConnection>,
+}
+
+impl std::ops::Deref for SessionGuard<'_> {
+    type Target = TrackedConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.tracker.remove(self.conn.id);
     }
 }
