@@ -1,0 +1,207 @@
+//! TCP/UDP socket dialers supporting `SO_MARK`, `SO_BINDTODEVICE`, happy-eyeballs racing,
+//! and outbound chaining via `dialer_proxy`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::future::select_all;
+use nebula_core::{
+    DnsResolver, NebulaError, Outbound, ProxyStream, ResolveStrategy, Result, SessionMetadata,
+    TargetAddr,
+};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::timeout;
+
+/// Abstraction for establishing the base byte stream to an upstream server.
+#[async_trait]
+pub trait Dialer: Send + Sync {
+    /// Connects a TCP-like stream to `dst`.
+    async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream>;
+}
+
+/// Direct OS socket dialer with optional Linux interface binding, routing mark, and DNS racing.
+#[derive(Clone)]
+pub struct DirectDialer {
+    resolver: Option<Arc<dyn DnsResolver>>,
+    interface: Option<String>,
+    routing_mark: Option<u32>,
+    tcp_concurrent: bool,
+    connect_timeout: Duration,
+}
+
+impl DirectDialer {
+    /// Creates a new direct dialer.
+    pub fn new(
+        resolver: Option<Arc<dyn DnsResolver>>,
+        interface: Option<String>,
+        routing_mark: Option<u32>,
+        tcp_concurrent: bool,
+        connect_timeout: Duration,
+    ) -> Self {
+        Self {
+            resolver,
+            interface,
+            routing_mark,
+            tcp_concurrent,
+            connect_timeout,
+        }
+    }
+
+    async fn resolve_target(&self, dst: &TargetAddr) -> Result<Vec<SocketAddr>> {
+        if let Some(ip) = dst.as_ip() {
+            return Ok(vec![SocketAddr::new(ip, dst.port)]);
+        }
+        let domain = dst
+            .as_domain()
+            .ok_or_else(|| NebulaError::Protocol("missing destination host".into()))?;
+        if let Some(resolver) = &self.resolver {
+            let ips = resolver
+                .resolve_ips(domain, ResolveStrategy::PreferIpv4)
+                .await?;
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, dst.port))
+                .collect());
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, dst.port)).await?.collect();
+        if addrs.is_empty() {
+            return Err(NebulaError::Dns(format!(
+                "no addresses resolved for {domain}"
+            )));
+        }
+        Ok(addrs)
+    }
+
+    async fn connect_one(&self, addr: SocketAddr) -> Result<TcpStream> {
+        let domain = if addr.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        let _ = sock.set_tcp_nodelay(true);
+        sock.set_nonblocking(true)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(mark) = self.routing_mark {
+                sock.set_mark(mark)?;
+            }
+            if let Some(iface) = &self.interface {
+                sock.bind_device(Some(iface.as_bytes()))?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self.routing_mark, &self.interface);
+        }
+
+        let connect_res = sock.connect(&addr.into());
+        match connect_res {
+            Ok(()) => {}
+            Err(e)
+                if e.raw_os_error() == Some(115) // EINPROGRESS on Linux
+                    || e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(NebulaError::Io(e)),
+        }
+
+        let std_stream: std::net::TcpStream = sock.into();
+        let stream = TcpStream::from_std(std_stream)?;
+        timeout(self.connect_timeout, stream.writable())
+            .await
+            .map_err(|_| NebulaError::Timeout(format!("TCP connect timeout to {addr}")))??;
+        if let Some(err) = stream.take_error()? {
+            return Err(NebulaError::Io(err));
+        }
+        Ok(stream)
+    }
+}
+
+#[async_trait]
+impl Dialer for DirectDialer {
+    async fn dial_tcp(&self, dst: &TargetAddr, _meta: &SessionMetadata) -> Result<ProxyStream> {
+        let addrs = self.resolve_target(dst).await?;
+        if !self.tcp_concurrent || addrs.len() == 1 {
+            let mut last_err = NebulaError::Io(std::io::Error::other("no addresses to connect"));
+            for addr in addrs {
+                match self.connect_one(addr).await {
+                    Ok(stream) => return Ok(Box::new(stream)),
+                    Err(e) => last_err = e,
+                }
+            }
+            return Err(last_err);
+        }
+
+        // Concurrent connect racing across resolved addresses.
+        let mut futs = addrs
+            .into_iter()
+            .map(|addr| Box::pin(self.connect_one(addr)))
+            .collect::<Vec<_>>();
+        let mut last_err = NebulaError::Io(std::io::Error::other("all connects failed"));
+        while !futs.is_empty() {
+            let (res, _idx, remaining) = select_all(futs).await;
+            futs = remaining;
+            match res {
+                Ok(stream) => return Ok(Box::new(stream)),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+}
+
+/// Dialer delegating connection establishment to another [`Outbound`] (`dialer_proxy`).
+pub struct OutboundDialer {
+    upstream: Arc<dyn Outbound>,
+}
+
+impl OutboundDialer {
+    /// Wraps an outbound to be used as an underlying transport dialer.
+    pub fn new(upstream: Arc<dyn Outbound>) -> Self {
+        Self { upstream }
+    }
+}
+
+#[async_trait]
+impl Dialer for OutboundDialer {
+    async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
+        self.upstream.dial_tcp(dst, meta).await
+    }
+}
+
+/// Binds a non-blocking UDP socket with optional Linux `SO_MARK` and `SO_BINDTODEVICE`.
+pub fn bind_udp_socket(
+    ipv6: bool,
+    routing_mark: Option<u32>,
+    interface: Option<&str>,
+) -> Result<UdpSocket> {
+    let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(mark) = routing_mark {
+            sock.set_mark(mark)?;
+        }
+        if let Some(iface) = interface {
+            sock.bind_device(Some(iface.as_bytes()))?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (routing_mark, interface);
+    }
+
+    let bind_addr: SocketAddr = if ipv6 {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    sock.bind(&bind_addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_sock)?)
+}

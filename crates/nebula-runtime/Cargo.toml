@@ -1,0 +1,37 @@
+[package]
+name = "nebula-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified Nebula kernel runtime orchestrating inbounds, sniffer, DNS, router, groups, hot-reload, and API"
+
+[dependencies]
+arc-swap.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+nebula-api.workspace = true
+nebula-config.workspace = true
+nebula-core.workspace = true
+nebula-dns.workspace = true
+nebula-group.workspace = true
+nebula-inbound.workspace = true
+nebula-outbound.workspace = true
+nebula-router.workspace = true
+nebula-sniffer.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

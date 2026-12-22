@@ -1,0 +1,229 @@
+//! HTTP CONNECT tunnel and HTTP/1.x forward proxy inbound.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use base64::Engine;
+use bytes::BytesMut;
+use nebula_config::UserCredential;
+use nebula_core::{
+    Inbound, NebulaError, Network, ProxyStream, Result, SessionMetadata, TargetAddr,
+};
+use nebula_transport::PrefixedStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+use crate::handler::SessionHandler;
+
+/// Handles a single accepted HTTP proxy client stream (CONNECT or plain forward proxy).
+pub async fn handle_http_stream(
+    mut stream: ProxyStream,
+    peer: SocketAddr,
+    tag: &str,
+    users: &[UserCredential],
+    handler: Arc<dyn SessionHandler>,
+) -> Result<()> {
+    let mut buf = BytesMut::with_capacity(2048);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            return Err(NebulaError::Protocol("HTTP proxy header too large".into()));
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(NebulaError::Closed("EOF reading HTTP proxy header".into()));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| NebulaError::Protocol("non-UTF8 HTTP proxy header".into()))?
+        .to_string();
+    let leftover = buf.split_off(header_end);
+
+    let mut lines = head.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| NebulaError::Protocol("empty HTTP proxy request".into()))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| NebulaError::Protocol("missing HTTP method".into()))?;
+    let target_raw = parts
+        .next()
+        .ok_or_else(|| NebulaError::Protocol("missing HTTP target".into()))?;
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    // Check optional Basic Proxy-Authorization
+    if !users.is_empty() {
+        let auth_val = lines
+            .clone()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("proxy-authorization"))
+            .map(|(_, v)| v.trim());
+        let authorized = auth_val.is_some_and(|val| verify_basic_auth(val, users));
+        if !authorized {
+            stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Nebula\"\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await?;
+            stream.flush().await?;
+            return Err(NebulaError::Auth("HTTP proxy authentication failed".into()));
+        }
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let dst: TargetAddr = target_raw.parse()?;
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        stream.flush().await?;
+        let wrapped: ProxyStream = Box::new(PrefixedStream::new(stream, leftover));
+        let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
+        return handler.handle_tcp(wrapped, meta).await;
+    }
+
+    // Plain HTTP forward proxy: rewrite absolute-form URI to origin-form.
+    let (dst, origin_path) = parse_forward_target(target_raw, &head)?;
+    let mut rewritten = BytesMut::with_capacity(head.len() + leftover.len());
+    rewritten.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, _)) = line.split_once(':')
+            && (k.trim().eq_ignore_ascii_case("proxy-connection")
+                || k.trim().eq_ignore_ascii_case("proxy-authorization"))
+        {
+            continue;
+        }
+        rewritten.extend_from_slice(line.as_bytes());
+        rewritten.extend_from_slice(b"\r\n");
+    }
+    rewritten.extend_from_slice(b"\r\n");
+    rewritten.extend_from_slice(&leftover);
+
+    let wrapped: ProxyStream = Box::new(PrefixedStream::new(stream, rewritten));
+    let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
+    handler.handle_tcp(wrapped, meta).await
+}
+
+fn verify_basic_auth(header_val: &str, users: &[UserCredential]) -> bool {
+    let Some(b64) = header_val
+        .strip_prefix("Basic ")
+        .or_else(|| header_val.strip_prefix("basic "))
+    else {
+        return false;
+    };
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return false;
+    };
+    let Ok(pair) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((user, pass)) = pair.split_once(':') else {
+        return false;
+    };
+    users
+        .iter()
+        .any(|c| c.username == user && c.password == pass)
+}
+
+fn parse_forward_target(target_raw: &str, head: &str) -> Result<(TargetAddr, String)> {
+    if let Some(rest) = target_raw
+        .strip_prefix("http://")
+        .or_else(|| target_raw.strip_prefix("HTTP://"))
+    {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let dst = if authority.contains(':') && !authority.ends_with(']') {
+            authority.parse::<TargetAddr>()?
+        } else {
+            TargetAddr::from_domain(authority.trim_matches(['[', ']']), 80)
+        };
+        return Ok((dst, path.to_string()));
+    }
+
+    // Fallback to Host header if client sent origin-form URI directly.
+    let host_val = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.trim())
+        .ok_or_else(|| NebulaError::Protocol("missing Host header in HTTP request".into()))?;
+    let dst = if host_val.contains(':') && !host_val.ends_with(']') {
+        host_val.parse::<TargetAddr>()?
+    } else {
+        TargetAddr::from_domain(host_val.trim_matches(['[', ']']), 80)
+    };
+    Ok((dst, target_raw.to_string()))
+}
+
+/// Standalone HTTP proxy inbound listener.
+pub struct HttpInbound {
+    tag: String,
+    listen: SocketAddr,
+    users: Vec<UserCredential>,
+    handler: Arc<dyn SessionHandler>,
+}
+
+impl HttpInbound {
+    /// Creates a new HTTP proxy inbound.
+    pub fn new(
+        tag: String,
+        listen: SocketAddr,
+        users: Vec<UserCredential>,
+        handler: Arc<dyn SessionHandler>,
+    ) -> Self {
+        Self {
+            tag,
+            listen,
+            users,
+            handler,
+        }
+    }
+
+    /// Serves HTTP proxy connections on an already-bound [`TcpListener`].
+    pub async fn serve(&self, listener: TcpListener, cancel: CancellationToken) -> Result<()> {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = listener.accept() => {
+                    let Ok((stream, peer)) = res else { continue };
+                    let tag = self.tag.clone();
+                    let users = self.users.clone();
+                    let handler = Arc::clone(&self.handler);
+                    tokio::spawn(async move {
+                        let _ = handle_http_stream(Box::new(stream), peer, &tag, &users, handler).await;
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Inbound for HttpInbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "http"
+    }
+
+    async fn start(&self, cancel: CancellationToken) -> Result<()> {
+        let listener = TcpListener::bind(self.listen).await?;
+        self.serve(listener, cancel).await
+    }
+}

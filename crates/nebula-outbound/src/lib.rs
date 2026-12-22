@@ -1,0 +1,171 @@
+//! Outbound protocol implementations and dependency-ordered registry for Nebula.
+
+#![forbid(unsafe_code)]
+
+pub mod direct;
+pub mod dns_out;
+pub mod http;
+pub mod registry;
+pub mod reject;
+pub mod socks5;
+
+pub use direct::DirectOutbound;
+pub use dns_out::DnsOutbound;
+pub use http::HttpOutbound;
+pub use registry::{OutboundRegistry, PlaceholderOutbound};
+pub use reject::RejectOutbound;
+pub use socks5::Socks5Outbound;
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use nebula_config::TlsConfig;
+    use nebula_core::{
+        DnsResolver, Network, Outbound, Packet, ResolveStrategy, Result, SessionMetadata,
+        TargetAddr,
+    };
+    use nebula_transport::DirectDialer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    use super::*;
+
+    struct DummyDns;
+    #[async_trait]
+    impl DnsResolver for DummyDns {
+        async fn resolve_ips(&self, _h: &str, _s: ResolveStrategy) -> Result<Vec<IpAddr>> {
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        }
+        async fn resolve_v4(&self, _h: &str) -> Result<Vec<Ipv4Addr>> {
+            Ok(vec![Ipv4Addr::LOCALHOST])
+        }
+        async fn resolve_v6(&self, _h: &str) -> Result<Vec<Ipv6Addr>> {
+            Ok(vec![])
+        }
+        fn lookup_fake_ip(&self, _ip: IpAddr) -> Option<String> {
+            None
+        }
+        fn is_fake_ip(&self, _ip: IpAddr) -> bool {
+            false
+        }
+        async fn exchange_raw(&self, query: &[u8]) -> Result<Vec<u8>> {
+            Ok(query.to_vec())
+        }
+    }
+
+    fn meta(dst: &TargetAddr) -> SessionMetadata {
+        SessionMetadata::new(
+            "t",
+            "t",
+            Network::Tcp,
+            "127.0.0.1:40000".parse().unwrap(),
+            dst.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn direct_tcp_udp_reject_and_dns_outbounds() {
+        // TCP echo
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            s.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let direct =
+            DirectOutbound::new("direct", Some(Arc::new(DummyDns)), None, None, true, true);
+        let target = TargetAddr::from_socket_addr(tcp_addr);
+        let mut s = direct.dial_tcp(&target, &meta(&target)).await.unwrap();
+        s.write_all(b"direct-tcp").await.unwrap();
+        let mut buf = [0u8; 10];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"direct-tcp");
+
+        // UDP echo
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_srv.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (n, peer) = udp_srv.recv_from(&mut buf).await.unwrap();
+            udp_srv.send_to(&buf[..n], peer).await.unwrap();
+        });
+        let udp_dst = TargetAddr::from_socket_addr(udp_addr);
+        let pc = direct.dial_udp(&udp_dst, &meta(&udp_dst)).await.unwrap();
+        pc.send_packet(Packet {
+            src: None,
+            dst: udp_dst,
+            payload: Bytes::from_static(b"direct-udp"),
+        })
+        .await
+        .unwrap();
+        let reply = pc.recv_packet().await.unwrap();
+        assert_eq!(&reply.payload[..], b"direct-udp");
+
+        // Reject
+        let rej = RejectOutbound::new("reject");
+        assert!(rej.dial_tcp(&target, &meta(&target)).await.is_err());
+
+        // Virtual DNS
+        let dns_out = DnsOutbound::new("dns", Arc::new(DummyDns));
+        let dns_pc = dns_out.dial_udp(&target, &meta(&target)).await.unwrap();
+        dns_pc
+            .send_packet(Packet {
+                src: None,
+                dst: target,
+                payload: Bytes::from_static(b"dns-wire"),
+            })
+            .await
+            .unwrap();
+        let dns_resp = dns_pc.recv_packet().await.unwrap();
+        assert_eq!(&dns_resp.payload[..], b"dns-wire");
+    }
+
+    #[tokio::test]
+    async fn http_connect_outbound() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let n = s.read(&mut req).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req[..n]);
+            assert!(req_str.starts_with("CONNECT example.com:443 HTTP/1.1"));
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut data = [0u8; 32];
+            let m = s.read(&mut data).await.unwrap();
+            s.write_all(&data[..m]).await.unwrap();
+        });
+
+        let dialer = Arc::new(DirectDialer::new(
+            None,
+            None,
+            None,
+            false,
+            Duration::from_secs(3),
+        ));
+        let http_out = HttpOutbound::new(
+            "http",
+            TargetAddr::from_socket_addr(proxy_addr),
+            Some("u".into()),
+            Some("p".into()),
+            TlsConfig::default(),
+            dialer,
+        );
+        let dst = TargetAddr::from_domain("example.com", 443);
+        let mut s = http_out.dial_tcp(&dst, &meta(&dst)).await.unwrap();
+        s.write_all(b"tunnel-ok").await.unwrap();
+        let mut buf = [0u8; 9];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"tunnel-ok");
+    }
+}

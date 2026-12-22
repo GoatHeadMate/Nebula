@@ -1,0 +1,30 @@
+[package]
+name = "nebula-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line interface for the Nebula pure-Rust proxy kernel"
+
+[[bin]]
+name = "nebula"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+nebula-config.workspace = true
+nebula-core.workspace = true
+nebula-router.workspace = true
+nebula-runtime.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
+
+[lints]
+workspace = true

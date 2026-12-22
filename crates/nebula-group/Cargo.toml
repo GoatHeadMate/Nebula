@@ -1,0 +1,20 @@
+[package]
+name = "nebula-group"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Proxy groups (Selector, UrlTest, Fallback, LoadBalance) and HTTP delay probing for Nebula"
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+http.workspace = true
+nebula-config.workspace = true
+nebula-core.workspace = true
+nebula-transport.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

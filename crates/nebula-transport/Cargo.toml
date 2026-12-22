@@ -1,0 +1,28 @@
+[package]
+name = "nebula-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Composable TCP/TLS/WS/HTTPUpgrade/gRPC dialers and stream transports for Nebula"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+h2.workspace = true
+http.workspace = true
+nebula-config.workspace = true
+nebula-core.workspace = true
+nebula-dns.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+webpki-roots.workspace = true
+
+[lints]
+workspace = true

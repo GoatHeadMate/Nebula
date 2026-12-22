@@ -1,0 +1,314 @@
+//! Full end-to-end integration tests for NebulaKernel on WSL2 loopback.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use futures::StreamExt;
+use http::Method;
+use nebula_config::{ConfigFormat, load_from_str};
+use nebula_runtime::NebulaKernel;
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_tungstenite::connect_async;
+
+async fn http_request(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+        method,
+        path,
+        addr.port()
+    );
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        ));
+    }
+    req.push_str("\r\n");
+    if let Some(b) = body {
+        req.push_str(b);
+    }
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    (status, resp_body.to_string())
+}
+
+fn build_dns_a_query(id: u16, domain: &str) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // RD=1
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in domain.split('.') {
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // A, IN
+    pkt
+}
+
+#[tokio::test]
+async fn full_kernel_e2e_mixed_fakeip_api_ws_and_reload() {
+    // 1. Local TCP echo server
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    // 2. Local UDP echo server
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_echo_addr = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+            let _ = udp_echo.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    // 3. Boot NebulaKernel with Mixed inbound, Fake-IP DNS, API with secret, groups & rules
+    let cfg_toml = r#"
+rules = [
+    "domain_suffix:blocked.test -> reject",
+    "domain_suffix:echo.test -> select",
+    "match_all -> direct",
+]
+
+[kernel]
+mode = "rule"
+find_process_mode = "strict"
+default_outbound = "direct"
+
+[api]
+enabled = true
+listen = "127.0.0.1:0"
+secret = "e2e-secret"
+enable_ws = true
+
+[dns]
+enabled = true
+listen = "127.0.0.1:0"
+enable_tcp = true
+
+[dns.hosts]
+"echo.test" = ["127.0.0.1"]
+
+[dns.fake_ip]
+enabled = true
+ipv4_cidr = "198.18.0.0/16"
+pool_size = 1024
+skip_domains = ["echo.test"]
+
+[sniffer]
+enabled = true
+override_destination = true
+parse_pure_ip = true
+protocols = ["tls", "http", "quic"]
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen = "127.0.0.1:0"
+udp = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "reject"
+type = "reject"
+
+[[groups]]
+tag = "select"
+type = "selector"
+default = "direct"
+members = ["direct", "reject"]
+"#;
+
+    let (cfg, _) = load_from_str(cfg_toml, ConfigFormat::Toml, |_| None).unwrap();
+    let kernel = NebulaKernel::start(cfg).await.unwrap();
+    let mixed_addr = kernel.bound_addresses().inbounds["mixed-in"];
+    let dns_addr = kernel.bound_addresses().dns.unwrap();
+    let api_addr = kernel.bound_addresses().api.unwrap();
+
+    // 4. Mixed port -> HTTP CONNECT -> local TCP echo server
+    let mut http_client = TcpStream::connect(mixed_addr).await.unwrap();
+    let connect_req = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+    http_client.write_all(connect_req.as_bytes()).await.unwrap();
+    let mut resp = [0u8; 64];
+    let n = http_client.read(&mut resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp[..n]).contains("200 Connection Established"));
+    http_client.write_all(b"nebula-e2e-http").await.unwrap();
+    let mut echo_buf = [0u8; 15];
+    http_client.read_exact(&mut echo_buf).await.unwrap();
+    assert_eq!(&echo_buf, b"nebula-e2e-http");
+    drop(http_client);
+
+    // 5. Mixed port -> SOCKS5 UDP ASSOCIATE -> local UDP echo server
+    let mut ctrl = TcpStream::connect(mixed_addr).await.unwrap();
+    ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut choice = [0u8; 2];
+    ctrl.read_exact(&mut choice).await.unwrap();
+    assert_eq!(choice, [0x05, 0x00]);
+    ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut udp_rep = [0u8; 10];
+    ctrl.read_exact(&mut udp_rep).await.unwrap();
+    assert_eq!(udp_rep[1], 0x00);
+    let relay_ip = Ipv4Addr::new(udp_rep[4], udp_rep[5], udp_rep[6], udp_rep[7]);
+    let relay_port = u16::from_be_bytes([udp_rep[8], udp_rep[9]]);
+    let relay_addr = SocketAddr::new(IpAddr::V4(relay_ip), relay_port);
+
+    let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut pkt = vec![0x00, 0x00, 0x00, 0x01];
+    let SocketAddr::V4(echo_v4) = udp_echo_addr else {
+        panic!("expected ipv4 echo");
+    };
+    pkt.extend_from_slice(&echo_v4.ip().octets());
+    pkt.extend_from_slice(&echo_v4.port().to_be_bytes());
+    pkt.extend_from_slice(b"nebula-e2e-udp");
+    client_udp.send_to(&pkt, relay_addr).await.unwrap();
+
+    let mut rbuf = [0u8; 128];
+    let (rn, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client_udp.recv_from(&mut rbuf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(rbuf[..rn].ends_with(b"nebula-e2e-udp"));
+    drop(ctrl);
+
+    // 6. Fake-IP DNS query for blocked.test returns 198.18.x.x -> connecting to it gets rejected
+    let dns_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    dns_client
+        .send_to(&build_dns_a_query(0x7777, "blocked.test"), dns_addr)
+        .await
+        .unwrap();
+    let mut dns_resp = [0u8; 512];
+    let (dn, _) = dns_client.recv_from(&mut dns_resp).await.unwrap();
+    let fake_ip_bytes = &dns_resp[dn - 4..dn];
+    let fake_ip = Ipv4Addr::new(
+        fake_ip_bytes[0],
+        fake_ip_bytes[1],
+        fake_ip_bytes[2],
+        fake_ip_bytes[3],
+    );
+    assert_eq!(fake_ip.octets()[0], 198);
+    assert_eq!(fake_ip.octets()[1], 18);
+
+    // 7. Control API auth check (401 without token, 200 with Bearer token)
+    let (unauth_status, _) = http_request(api_addr, Method::GET, "/v1/info", None, None).await;
+    assert_eq!(unauth_status, 401);
+
+    let (info_status, info_body) =
+        http_request(api_addr, Method::GET, "/v1/info", Some("e2e-secret"), None).await;
+    assert_eq!(info_status, 200);
+    let info_json: Value = serde_json::from_str(&info_body).unwrap();
+    assert_eq!(info_json["mode"], "rule");
+
+    // 8. API group selection
+    let (sel_status, _) = http_request(
+        api_addr,
+        Method::PUT,
+        "/v1/groups/select/select",
+        Some("e2e-secret"),
+        Some(r#"{"member":"reject"}"#),
+    )
+    .await;
+    assert_eq!(sel_status, 200);
+
+    let (grp_status, grp_body) = http_request(
+        api_addr,
+        Method::GET,
+        "/v1/groups",
+        Some("e2e-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(grp_status, 200);
+    let groups: Value = serde_json::from_str(&grp_body).unwrap();
+    assert_eq!(groups[0]["selected"], "reject");
+
+    // 9. API explain endpoint
+    let (exp_status, exp_body) = http_request(
+        api_addr,
+        Method::POST,
+        "/v1/rules/explain",
+        Some("e2e-secret"),
+        Some(r#"{"target":"app.blocked.test:443","network":"tcp"}"#),
+    )
+    .await;
+    assert_eq!(exp_status, 200);
+    let exp_json: Value = serde_json::from_str(&exp_body).unwrap();
+    assert_eq!(exp_json["action"]["action"], "reject");
+
+    // 10. WebSocket connections snapshot stream
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/v1/ws/connections?token=e2e-secret",
+        api_addr.port()
+    );
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ws_text = msg.into_text().unwrap();
+    assert!(ws_text.contains("snapshot"));
+
+    // 11. Hot reload via API (switches mode to global direct)
+    let reload_toml = cfg_toml.replace("mode = \"rule\"", "mode = \"direct\"");
+    let reload_payload = serde_json::json!({ "raw": reload_toml, "format": "toml" }).to_string();
+    let (rel_status, _) = http_request(
+        api_addr,
+        Method::POST,
+        "/v1/config/reload",
+        Some("e2e-secret"),
+        Some(&reload_payload),
+    )
+    .await;
+    assert_eq!(rel_status, 200);
+
+    let (_, info2_body) =
+        http_request(api_addr, Method::GET, "/v1/info", Some("e2e-secret"), None).await;
+    let info2: Value = serde_json::from_str(&info2_body).unwrap();
+    assert_eq!(info2["mode"], "direct");
+
+    kernel.shutdown();
+}

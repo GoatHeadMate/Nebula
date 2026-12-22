@@ -1,0 +1,751 @@
+//! Proxy selection, failover, URL-test, and load-balancing groups for Nebula.
+
+#![forbid(unsafe_code)]
+
+pub mod probe;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::future::join_all;
+use nebula_config::{GroupConfig, GroupKind, LoadBalanceStrategy};
+use nebula_core::{
+    NebulaError, Outbound, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
+};
+use parking_lot::RwLock;
+
+pub use probe::probe_outbound_http_delay;
+
+/// Extended outbound trait implemented by all proxy groups.
+#[async_trait]
+pub trait ProxyGroup: Outbound + Send + Sync {
+    /// Strategy name (`selector`, `url_test`, `fallback`, `load_balance`).
+    fn group_type(&self) -> &'static str;
+    /// Ordered list of member tags.
+    fn members(&self) -> Vec<String>;
+    /// Currently selected active member tag, if any.
+    fn selected(&self) -> Option<String>;
+    /// Manually selects a member (supported by `SelectorGroup`).
+    fn select(&self, member: &str) -> Result<()>;
+    /// Concurrently health-checks all members and updates cached latency state.
+    async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>>;
+    /// Returns the most recently observed per-member latency measurements.
+    fn last_delays(&self) -> HashMap<String, Option<u64>>;
+}
+
+struct MemberEntry {
+    tag: String,
+    outbound: Arc<dyn Outbound>,
+}
+
+/// Manually controlled proxy selector group.
+pub struct SelectorGroup {
+    tag: String,
+    members: Vec<MemberEntry>,
+    selected: RwLock<String>,
+    delays: RwLock<HashMap<String, Option<u64>>>,
+}
+
+impl SelectorGroup {
+    /// Creates a new selector group.
+    pub fn new(
+        tag: String,
+        members: Vec<(String, Arc<dyn Outbound>)>,
+        default: Option<String>,
+    ) -> Self {
+        let entries: Vec<MemberEntry> = members
+            .into_iter()
+            .map(|(tag, outbound)| MemberEntry { tag, outbound })
+            .collect();
+        let initial = default
+            .filter(|d| entries.iter().any(|m| &m.tag == d))
+            .or_else(|| entries.first().map(|m| m.tag.clone()))
+            .unwrap_or_default();
+        Self {
+            tag,
+            members: entries,
+            selected: RwLock::new(initial),
+            delays: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn current_outbound(&self) -> Result<Arc<dyn Outbound>> {
+        let active = self.selected.read().clone();
+        self.members
+            .iter()
+            .find(|m| m.tag == active)
+            .or_else(|| self.members.first())
+            .map(|m| Arc::clone(&m.outbound))
+            .ok_or_else(|| {
+                NebulaError::Route(format!("selector group '{}' has no members", self.tag))
+            })
+    }
+}
+
+#[async_trait]
+impl Outbound for SelectorGroup {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "selector"
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.current_outbound().is_ok_and(|o| o.supports_udp())
+    }
+
+    async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
+        self.current_outbound()?.dial_tcp(dst, meta).await
+    }
+
+    async fn dial_udp(
+        &self,
+        dst: &TargetAddr,
+        meta: &SessionMetadata,
+    ) -> Result<Box<dyn PacketConn>> {
+        self.current_outbound()?.dial_udp(dst, meta).await
+    }
+}
+
+#[async_trait]
+impl ProxyGroup for SelectorGroup {
+    fn group_type(&self) -> &'static str {
+        "selector"
+    }
+
+    fn members(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.tag.clone()).collect()
+    }
+
+    fn selected(&self) -> Option<String> {
+        let s = self.selected.read().clone();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn select(&self, member: &str) -> Result<()> {
+        if !self.members.iter().any(|m| m.tag == member) {
+            return Err(NebulaError::Validation(format!(
+                "group '{}' does not contain member '{member}'",
+                self.tag
+            )));
+        }
+        *self.selected.write() = member.to_string();
+        Ok(())
+    }
+
+    async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>> {
+        let target_url = url.unwrap_or("https://www.gstatic.com/generate_204");
+        let results = run_member_probes(&self.members, target_url, timeout).await;
+        *self.delays.write() = results.clone();
+        results
+    }
+
+    fn last_delays(&self) -> HashMap<String, Option<u64>> {
+        self.delays.read().clone()
+    }
+}
+
+/// Automatically selects the lowest-latency healthy member honoring hysteresis tolerance.
+pub struct UrlTestGroup {
+    tag: String,
+    members: Vec<MemberEntry>,
+    url: String,
+    tolerance_ms: u64,
+    selected: RwLock<String>,
+    delays: RwLock<HashMap<String, Option<u64>>>,
+}
+
+impl UrlTestGroup {
+    /// Creates a new URL-test group.
+    pub fn new(
+        tag: String,
+        members: Vec<(String, Arc<dyn Outbound>)>,
+        url: String,
+        tolerance_ms: u64,
+    ) -> Self {
+        let entries: Vec<MemberEntry> = members
+            .into_iter()
+            .map(|(tag, outbound)| MemberEntry { tag, outbound })
+            .collect();
+        let initial = entries.first().map(|m| m.tag.clone()).unwrap_or_default();
+        Self {
+            tag,
+            members: entries,
+            url,
+            tolerance_ms,
+            selected: RwLock::new(initial),
+            delays: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn current_outbound(&self) -> Result<Arc<dyn Outbound>> {
+        let active = self.selected.read().clone();
+        self.members
+            .iter()
+            .find(|m| m.tag == active)
+            .or_else(|| self.members.first())
+            .map(|m| Arc::clone(&m.outbound))
+            .ok_or_else(|| {
+                NebulaError::Route(format!("url_test group '{}' has no members", self.tag))
+            })
+    }
+
+    /// Updates latency state from external probe results (also used by deterministic tests).
+    pub fn apply_delays(&self, results: HashMap<String, Option<u64>>) {
+        let best = results
+            .iter()
+            .filter_map(|(tag, d)| d.map(|ms| (tag, ms)))
+            .min_by_key(|(_, ms)| *ms);
+
+        if let Some((best_tag, best_ms)) = best {
+            let is_initial = self.delays.read().is_empty();
+            let mut cur = self.selected.write();
+            let cur_ms = results.get(cur.as_str()).copied().flatten();
+            let should_switch = if is_initial {
+                true
+            } else {
+                match cur_ms {
+                    None => true,
+                    Some(ms) => best_ms.saturating_add(self.tolerance_ms) < ms,
+                }
+            };
+            if should_switch {
+                *cur = best_tag.clone();
+            }
+        }
+        *self.delays.write() = results;
+    }
+}
+
+#[async_trait]
+impl Outbound for UrlTestGroup {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "url_test"
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.current_outbound().is_ok_and(|o| o.supports_udp())
+    }
+
+    async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
+        self.current_outbound()?.dial_tcp(dst, meta).await
+    }
+
+    async fn dial_udp(
+        &self,
+        dst: &TargetAddr,
+        meta: &SessionMetadata,
+    ) -> Result<Box<dyn PacketConn>> {
+        self.current_outbound()?.dial_udp(dst, meta).await
+    }
+}
+
+#[async_trait]
+impl ProxyGroup for UrlTestGroup {
+    fn group_type(&self) -> &'static str {
+        "url_test"
+    }
+
+    fn members(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.tag.clone()).collect()
+    }
+
+    fn selected(&self) -> Option<String> {
+        let s = self.selected.read().clone();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn select(&self, _member: &str) -> Result<()> {
+        Err(NebulaError::Unsupported(
+            "url_test group is managed automatically".into(),
+        ))
+    }
+
+    async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>> {
+        let results = run_member_probes(&self.members, url.unwrap_or(&self.url), timeout).await;
+        self.apply_delays(results.clone());
+        results
+    }
+
+    fn last_delays(&self) -> HashMap<String, Option<u64>> {
+        self.delays.read().clone()
+    }
+}
+
+/// Picks the first healthy member in configured order.
+pub struct FallbackGroup {
+    tag: String,
+    members: Vec<MemberEntry>,
+    url: String,
+    selected: RwLock<String>,
+    delays: RwLock<HashMap<String, Option<u64>>>,
+}
+
+impl FallbackGroup {
+    /// Creates a new fallback group.
+    pub fn new(tag: String, members: Vec<(String, Arc<dyn Outbound>)>, url: String) -> Self {
+        let entries: Vec<MemberEntry> = members
+            .into_iter()
+            .map(|(tag, outbound)| MemberEntry { tag, outbound })
+            .collect();
+        let initial = entries.first().map(|m| m.tag.clone()).unwrap_or_default();
+        Self {
+            tag,
+            members: entries,
+            url,
+            selected: RwLock::new(initial),
+            delays: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Updates health state and picks the first healthy member.
+    pub fn apply_delays(&self, results: HashMap<String, Option<u64>>) {
+        for member in &self.members {
+            if results.get(&member.tag).copied().flatten().is_some() {
+                *self.selected.write() = member.tag.clone();
+                break;
+            }
+        }
+        *self.delays.write() = results;
+    }
+
+    fn current_outbound(&self) -> Result<Arc<dyn Outbound>> {
+        let active = self.selected.read().clone();
+        self.members
+            .iter()
+            .find(|m| m.tag == active)
+            .or_else(|| self.members.first())
+            .map(|m| Arc::clone(&m.outbound))
+            .ok_or_else(|| {
+                NebulaError::Route(format!("fallback group '{}' has no members", self.tag))
+            })
+    }
+}
+
+#[async_trait]
+impl Outbound for FallbackGroup {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "fallback"
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.current_outbound().is_ok_and(|o| o.supports_udp())
+    }
+
+    async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
+        self.current_outbound()?.dial_tcp(dst, meta).await
+    }
+
+    async fn dial_udp(
+        &self,
+        dst: &TargetAddr,
+        meta: &SessionMetadata,
+    ) -> Result<Box<dyn PacketConn>> {
+        self.current_outbound()?.dial_udp(dst, meta).await
+    }
+}
+
+#[async_trait]
+impl ProxyGroup for FallbackGroup {
+    fn group_type(&self) -> &'static str {
+        "fallback"
+    }
+
+    fn members(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.tag.clone()).collect()
+    }
+
+    fn selected(&self) -> Option<String> {
+        let s = self.selected.read().clone();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn select(&self, _member: &str) -> Result<()> {
+        Err(NebulaError::Unsupported(
+            "fallback group is managed automatically".into(),
+        ))
+    }
+
+    async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>> {
+        let results = run_member_probes(&self.members, url.unwrap_or(&self.url), timeout).await;
+        self.apply_delays(results.clone());
+        results
+    }
+
+    fn last_delays(&self) -> HashMap<String, Option<u64>> {
+        self.delays.read().clone()
+    }
+}
+
+/// Distributes connections across healthy members via Round-Robin or Consistent Hashing.
+pub struct LoadBalanceGroup {
+    tag: String,
+    members: Vec<MemberEntry>,
+    strategy: LoadBalanceStrategy,
+    url: String,
+    cursor: AtomicUsize,
+    delays: RwLock<HashMap<String, Option<u64>>>,
+}
+
+impl LoadBalanceGroup {
+    /// Creates a new load-balancing group.
+    pub fn new(
+        tag: String,
+        members: Vec<(String, Arc<dyn Outbound>)>,
+        strategy: LoadBalanceStrategy,
+        url: String,
+    ) -> Self {
+        let entries: Vec<MemberEntry> = members
+            .into_iter()
+            .map(|(tag, outbound)| MemberEntry { tag, outbound })
+            .collect();
+        Self {
+            tag,
+            members: entries,
+            strategy,
+            url,
+            cursor: AtomicUsize::new(0),
+            delays: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn pick_member(&self, meta: &SessionMetadata) -> Result<Arc<dyn Outbound>> {
+        let delays = self.delays.read();
+        let candidates: Vec<&MemberEntry> = if delays.is_empty() {
+            self.members.iter().collect()
+        } else {
+            let healthy: Vec<&MemberEntry> = self
+                .members
+                .iter()
+                .filter(|m| delays.get(&m.tag).copied().flatten().is_some())
+                .collect();
+            if healthy.is_empty() {
+                self.members.iter().collect()
+            } else {
+                healthy
+            }
+        };
+
+        if candidates.is_empty() {
+            return Err(NebulaError::Route(format!(
+                "load_balance group '{}' has no members",
+                self.tag
+            )));
+        }
+
+        let idx = match self.strategy {
+            LoadBalanceStrategy::RoundRobin => {
+                self.cursor.fetch_add(1, Ordering::Relaxed) % candidates.len()
+            }
+            LoadBalanceStrategy::ConsistentHash => {
+                let key = meta
+                    .effective_domain()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| meta.dst.host.to_string());
+                fnv1a_64(key.as_bytes()) as usize % candidates.len()
+            }
+        };
+        Ok(Arc::clone(&candidates[idx].outbound))
+    }
+}
+
+#[async_trait]
+impl Outbound for LoadBalanceGroup {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "load_balance"
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.members.iter().any(|m| m.outbound.supports_udp())
+    }
+
+    async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
+        self.pick_member(meta)?.dial_tcp(dst, meta).await
+    }
+
+    async fn dial_udp(
+        &self,
+        dst: &TargetAddr,
+        meta: &SessionMetadata,
+    ) -> Result<Box<dyn PacketConn>> {
+        self.pick_member(meta)?.dial_udp(dst, meta).await
+    }
+}
+
+#[async_trait]
+impl ProxyGroup for LoadBalanceGroup {
+    fn group_type(&self) -> &'static str {
+        "load_balance"
+    }
+
+    fn members(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.tag.clone()).collect()
+    }
+
+    fn selected(&self) -> Option<String> {
+        self.members.first().map(|m| m.tag.clone())
+    }
+
+    fn select(&self, _member: &str) -> Result<()> {
+        Err(NebulaError::Unsupported(
+            "load_balance group does not support manual select".into(),
+        ))
+    }
+
+    async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>> {
+        let results = run_member_probes(&self.members, url.unwrap_or(&self.url), timeout).await;
+        *self.delays.write() = results.clone();
+        results
+    }
+
+    fn last_delays(&self) -> HashMap<String, Option<u64>> {
+        self.delays.read().clone()
+    }
+}
+
+async fn run_member_probes(
+    members: &[MemberEntry],
+    url: &str,
+    timeout: Duration,
+) -> HashMap<String, Option<u64>> {
+    let futs = members.iter().map(|m| {
+        let tag = m.tag.clone();
+        let ob = Arc::clone(&m.outbound);
+        let url_owned = url.to_string();
+        async move {
+            let delay = probe_outbound_http_delay(&ob, &url_owned, timeout).await;
+            (tag, delay)
+        }
+    });
+    join_all(futs).await.into_iter().collect()
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Builds all configured proxy groups in topological dependency order and registers them
+/// into `outbounds`.
+pub fn build_groups(
+    configs: &[GroupConfig],
+    outbounds: &mut HashMap<String, Arc<dyn Outbound>>,
+) -> Result<Vec<Arc<dyn ProxyGroup>>> {
+    let by_tag: HashMap<&str, &GroupConfig> = configs.iter().map(|g| (g.tag.as_str(), g)).collect();
+    let mut built_groups: HashMap<String, Arc<dyn ProxyGroup>> = HashMap::new();
+    let mut visiting = HashSet::new();
+    let mut ordered = Vec::new();
+
+    for cfg in configs {
+        build_group_one(
+            cfg.tag.as_str(),
+            &by_tag,
+            outbounds,
+            &mut visiting,
+            &mut built_groups,
+            &mut ordered,
+        )?;
+    }
+    Ok(ordered)
+}
+
+fn build_group_one(
+    tag: &str,
+    configs: &HashMap<&str, &GroupConfig>,
+    outbounds: &mut HashMap<String, Arc<dyn Outbound>>,
+    visiting: &mut HashSet<String>,
+    built: &mut HashMap<String, Arc<dyn ProxyGroup>>,
+    ordered: &mut Vec<Arc<dyn ProxyGroup>>,
+) -> Result<Arc<dyn Outbound>> {
+    if let Some(existing) = outbounds.get(tag) {
+        return Ok(Arc::clone(existing));
+    }
+    let cfg = configs
+        .get(tag)
+        .ok_or_else(|| NebulaError::Config(format!("unknown proxy group or outbound '{tag}'")))?;
+    if !visiting.insert(tag.to_string()) {
+        return Err(NebulaError::Validation(format!(
+            "group cycle detected at '{tag}'"
+        )));
+    }
+
+    let mut members = Vec::with_capacity(cfg.members.len());
+    for member_tag in &cfg.members {
+        let member_ob = build_group_one(member_tag, configs, outbounds, visiting, built, ordered)?;
+        members.push((member_tag.clone(), member_ob));
+    }
+
+    let group: Arc<dyn ProxyGroup> = match &cfg.kind {
+        GroupKind::Selector { default } => Arc::new(SelectorGroup::new(
+            cfg.tag.clone(),
+            members,
+            default.clone(),
+        )),
+        GroupKind::UrlTest {
+            url, tolerance_ms, ..
+        } => Arc::new(UrlTestGroup::new(
+            cfg.tag.clone(),
+            members,
+            url.clone(),
+            *tolerance_ms,
+        )),
+        GroupKind::Fallback { url, .. } => {
+            Arc::new(FallbackGroup::new(cfg.tag.clone(), members, url.clone()))
+        }
+        GroupKind::LoadBalance { strategy, url, .. } => Arc::new(LoadBalanceGroup::new(
+            cfg.tag.clone(),
+            members,
+            *strategy,
+            url.clone(),
+        )),
+    };
+
+    let as_outbound: Arc<dyn Outbound> = group.clone();
+    visiting.remove(tag);
+    outbounds.insert(tag.to_string(), Arc::clone(&as_outbound));
+    built.insert(tag.to_string(), Arc::clone(&group));
+    ordered.push(group);
+    Ok(as_outbound)
+}
+
+#[cfg(test)]
+mod tests {
+    use nebula_core::Network;
+
+    use super::*;
+
+    struct TagOutbound(&'static str);
+
+    #[async_trait]
+    impl Outbound for TagOutbound {
+        fn tag(&self) -> &str {
+            self.0
+        }
+        fn kind(&self) -> &'static str {
+            "mock"
+        }
+        fn supports_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            _dst: &TargetAddr,
+            _meta: &SessionMetadata,
+        ) -> Result<ProxyStream> {
+            Err(NebulaError::Internal(self.0.into()))
+        }
+        async fn dial_udp(
+            &self,
+            _dst: &TargetAddr,
+            _meta: &SessionMetadata,
+        ) -> Result<Box<dyn PacketConn>> {
+            Err(NebulaError::Unsupported("no udp".into()))
+        }
+    }
+
+    fn mock_members() -> Vec<(String, Arc<dyn Outbound>)> {
+        vec![
+            ("a".into(), Arc::new(TagOutbound("a"))),
+            ("b".into(), Arc::new(TagOutbound("b"))),
+            ("c".into(), Arc::new(TagOutbound("c"))),
+        ]
+    }
+
+    fn sample_meta(domain: &str) -> SessionMetadata {
+        SessionMetadata::new(
+            "in",
+            "mixed",
+            Network::Tcp,
+            "127.0.0.1:40000".parse().unwrap(),
+            TargetAddr::from_domain(domain, 443),
+        )
+    }
+
+    #[tokio::test]
+    async fn selector_urltest_fallback_and_loadbalance() {
+        // Selector
+        let sel = SelectorGroup::new("sel".into(), mock_members(), Some("b".into()));
+        assert_eq!(sel.selected().as_deref(), Some("b"));
+        sel.select("c").unwrap();
+        assert_eq!(sel.selected().as_deref(), Some("c"));
+        assert!(sel.select("missing").is_err());
+
+        // UrlTest with hysteresis tolerance
+        let ut = UrlTestGroup::new("ut".into(), mock_members(), "http://127.0.0.1/".into(), 50);
+        let d1: HashMap<String, Option<u64>> = [
+            ("a".into(), Some(100)),
+            ("b".into(), Some(60)),
+            ("c".into(), None),
+        ]
+        .into_iter()
+        .collect();
+        ut.apply_delays(d1);
+        assert_eq!(ut.selected().as_deref(), Some("b"));
+
+        // Improvement of 20ms (< 50ms tolerance) should NOT switch
+        let d2: HashMap<String, Option<u64>> = [
+            ("a".into(), Some(40)),
+            ("b".into(), Some(60)),
+            ("c".into(), None),
+        ]
+        .into_iter()
+        .collect();
+        ut.apply_delays(d2);
+        assert_eq!(ut.selected().as_deref(), Some("b"));
+
+        // Fallback picks first healthy
+        let fb = FallbackGroup::new("fb".into(), mock_members(), "http://127.0.0.1/".into());
+        fb.apply_delays(
+            [
+                ("a".into(), None),
+                ("b".into(), Some(90)),
+                ("c".into(), Some(20)),
+            ]
+            .into(),
+        );
+        assert_eq!(fb.selected().as_deref(), Some("b"));
+
+        // LoadBalance round-robin and consistent hash stickiness
+        let rr = LoadBalanceGroup::new(
+            "rr".into(),
+            mock_members(),
+            LoadBalanceStrategy::RoundRobin,
+            "http://127.0.0.1/".into(),
+        );
+        let m = sample_meta("example.com");
+        let t1 = rr.dial_tcp(&m.dst, &m).await.err().unwrap().to_string();
+        let t2 = rr.dial_tcp(&m.dst, &m).await.err().unwrap().to_string();
+        assert_ne!(t1, t2);
+
+        let ch = LoadBalanceGroup::new(
+            "ch".into(),
+            mock_members(),
+            LoadBalanceStrategy::ConsistentHash,
+            "http://127.0.0.1/".into(),
+        );
+        let c1 = ch.dial_tcp(&m.dst, &m).await.err().unwrap().to_string();
+        let c2 = ch.dial_tcp(&m.dst, &m).await.err().unwrap().to_string();
+        assert_eq!(c1, c2);
+    }
+}
