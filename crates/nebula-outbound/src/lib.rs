@@ -7,14 +7,24 @@ pub mod dns_out;
 pub mod http;
 pub mod registry;
 pub mod reject;
+pub mod shadowsocks;
 pub mod socks5;
+pub mod trojan;
+pub mod vision;
+pub mod vless;
+pub mod vmess;
 
 pub use direct::DirectOutbound;
 pub use dns_out::DnsOutbound;
 pub use http::HttpOutbound;
 pub use registry::{OutboundRegistry, PlaceholderOutbound};
 pub use reject::RejectOutbound;
+pub use shadowsocks::{ShadowsocksOutbound, SsCipher, evp_bytes_to_key};
 pub use socks5::Socks5Outbound;
+pub use trojan::TrojanOutbound;
+pub use vision::VisionStream;
+pub use vless::VlessOutbound;
+pub use vmess::{VmessCipher, VmessOutbound, vmess_kdf};
 
 #[cfg(test)]
 mod tests {

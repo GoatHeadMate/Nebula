@@ -5,6 +5,7 @@
 pub mod dialer;
 pub mod grpc;
 pub mod httpupgrade;
+pub mod reality;
 pub mod tls;
 pub mod ws;
 
@@ -14,6 +15,9 @@ use nebula_core::{ProxyStream, Result, SessionMetadata, TargetAddr};
 pub use dialer::{Dialer, DirectDialer, OutboundDialer, bind_udp_socket};
 pub use grpc::{GrpcProxyStream, connect_grpc, encode_grpc_bytes_frame};
 pub use httpupgrade::{PrefixedStream, connect_httpupgrade};
+pub use reality::{
+    RealityClientConfig, RealityServerConfig, RealityStream, accept_reality, connect_reality,
+};
 pub use tls::{build_client_config, wrap_tls, wrap_tls_with_config};
 pub use ws::{WsProxyStream, connect_ws};
 
@@ -192,5 +196,54 @@ mod tests {
         let mut buf = [0u8; 19];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"grpc-stream-payload");
+    }
+
+    #[tokio::test]
+    async fn reality_handshake_data_and_reject_bad_credentials() {
+        let srv_secret_bytes = [7u8; 32];
+        let srv_secret = x25519_dalek::StaticSecret::from(srv_secret_bytes);
+        let srv_pub = x25519_dalek::PublicKey::from(&srv_secret);
+        let srv_cfg = RealityServerConfig {
+            private_key: srv_secret_bytes,
+            short_ids: vec![vec![0x01, 0x02, 0x03, 0x04]],
+            max_time_diff_secs: 120,
+        };
+
+        let (c_io, s_io) = tokio::io::duplex(65536);
+        let srv_cfg_ok = srv_cfg.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut s = accept_reality(Box::new(s_io), &srv_cfg_ok).await.unwrap();
+            let mut buf = vec![0u8; 40_000];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
+            s.flush().await.unwrap();
+        });
+
+        let cli_cfg = RealityClientConfig {
+            public_key: srv_pub.to_bytes(),
+            short_id: vec![0x01, 0x02, 0x03, 0x04],
+            server_name: "cdn.example.com".into(),
+        };
+        let mut c = connect_reality(Box::new(c_io), &cli_cfg).await.unwrap();
+        let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        c.write_all(&payload).await.unwrap();
+        c.flush().await.unwrap();
+        let mut echoed = vec![0u8; 40_000];
+        c.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        srv_task.await.unwrap();
+
+        // Reject wrong short_id
+        let (c2, s2) = tokio::io::duplex(4096);
+        let bad_srv = tokio::spawn(async move { accept_reality(Box::new(s2), &srv_cfg).await });
+        let bad_cli = RealityClientConfig {
+            public_key: srv_pub.to_bytes(),
+            short_id: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            server_name: "cdn.example.com".into(),
+        };
+        let bad_cli_task =
+            tokio::spawn(async move { connect_reality(Box::new(c2), &bad_cli).await });
+        assert!(bad_srv.await.unwrap().is_err());
+        let _ = bad_cli_task.await;
     }
 }

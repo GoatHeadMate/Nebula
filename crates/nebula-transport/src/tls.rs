@@ -32,7 +32,7 @@ pub fn build_client_config(cfg: &TlsConfig) -> Result<Arc<rustls::ClientConfig>>
     Ok(Arc::new(client_cfg))
 }
 
-/// Performs a TLS client handshake over `stream` when `cfg.enabled` is true.
+/// Performs a TLS or REALITY client handshake over `stream` when `cfg.enabled` is true.
 pub async fn wrap_tls(
     stream: ProxyStream,
     cfg: &TlsConfig,
@@ -41,13 +41,14 @@ pub async fn wrap_tls(
     if !cfg.enabled {
         return Ok(stream);
     }
+    let sni = cfg.server_name.as_deref().unwrap_or(fallback_sni);
+    if let Some(reality_cfg) = &cfg.reality {
+        let parsed =
+            crate::reality::RealityClientConfig::from_config(reality_cfg, sni.to_string())?;
+        return crate::reality::connect_reality(stream, &parsed).await;
+    }
     let client_cfg = build_client_config(cfg)?;
-    wrap_tls_with_config(
-        stream,
-        client_cfg,
-        cfg.server_name.as_deref().unwrap_or(fallback_sni),
-    )
-    .await
+    wrap_tls_with_config(stream, client_cfg, sni).await
 }
 
 /// Performs a TLS client handshake using a prebuilt `rustls::ClientConfig`.

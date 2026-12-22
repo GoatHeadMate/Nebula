@@ -16,7 +16,11 @@ use crate::direct::DirectOutbound;
 use crate::dns_out::DnsOutbound;
 use crate::http::HttpOutbound;
 use crate::reject::RejectOutbound;
+use crate::shadowsocks::ShadowsocksOutbound;
 use crate::socks5::Socks5Outbound;
+use crate::trojan::TrojanOutbound;
+use crate::vless::VlessOutbound;
+use crate::vmess::VmessOutbound;
 
 /// Registry mapping outbound tags to runtime [`Outbound`] instances.
 #[derive(Default)]
@@ -178,26 +182,80 @@ fn build_one(
                 dialer,
             ))
         }
-        OutboundKind::Shadowsocks { .. } => Arc::new(PlaceholderOutbound::new(
-            cfg.tag.clone(),
-            "shadowsocks",
-            "Phase 2",
-        )),
-        OutboundKind::Trojan { .. } => Arc::new(PlaceholderOutbound::new(
-            cfg.tag.clone(),
-            "trojan",
-            "Phase 2",
-        )),
-        OutboundKind::Vmess { .. } => Arc::new(PlaceholderOutbound::new(
-            cfg.tag.clone(),
-            "vmess",
-            "Phase 2",
-        )),
-        OutboundKind::Vless { .. } => Arc::new(PlaceholderOutbound::new(
-            cfg.tag.clone(),
-            "vless",
-            "Phase 2",
-        )),
+        OutboundKind::Shadowsocks {
+            server,
+            port,
+            method,
+            password,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(ShadowsocksOutbound::new(
+                cfg.tag.clone(),
+                target,
+                method,
+                password,
+                cfg.common.udp,
+                dialer,
+            )?)
+        }
+        OutboundKind::Trojan {
+            server,
+            port,
+            password,
+            tls,
+            transport,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(TrojanOutbound::new(
+                cfg.tag.clone(),
+                target,
+                password,
+                tls.clone(),
+                transport.clone(),
+                cfg.common.udp,
+                dialer,
+            ))
+        }
+        OutboundKind::Vmess {
+            server,
+            port,
+            uuid,
+            cipher,
+            tls,
+            transport,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(VmessOutbound::new(
+                cfg.tag.clone(),
+                target,
+                uuid,
+                cipher,
+                tls.clone(),
+                transport.clone(),
+                cfg.common.udp,
+                dialer,
+            )?)
+        }
+        OutboundKind::Vless {
+            server,
+            port,
+            uuid,
+            flow,
+            tls,
+            transport,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(VlessOutbound::new(
+                cfg.tag.clone(),
+                target,
+                uuid,
+                flow.clone(),
+                tls.clone(),
+                transport.clone(),
+                cfg.common.udp,
+                dialer,
+            )?)
+        }
         OutboundKind::Hysteria2 { .. } => Arc::new(PlaceholderOutbound::new(
             cfg.tag.clone(),
             "hysteria2",

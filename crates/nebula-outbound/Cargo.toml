@@ -4,17 +4,39 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Direct, Reject, DNS, SOCKS5, HTTP CONNECT, and chained outbounds for Nebula"
+description = "Direct, Reject, DNS, SOCKS5, HTTP, Shadowsocks/2022, Trojan, VMess, and VLESS+Vision outbounds for Nebula"
 
 [dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+blake3.workspace = true
 bytes.workspace = true
+chacha20poly1305.workspace = true
+crc32fast.workspace = true
+data-encoding.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+md-5.workspace = true
 nebula-config.workspace = true
 nebula-core.workspace = true
 nebula-transport.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+sha3.workspace = true
 tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+nebula-dns.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
+x25519-dalek.workspace = true
 
 [lints]
 workspace = true
