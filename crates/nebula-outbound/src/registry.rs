@@ -1,26 +1,28 @@
 //! Outbound registry resolving `dialer_proxy` chains in topological order.
+//!
+//! All 13 Nebula outbound protocol kinds are fully implemented with zero placeholders.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use nebula_config::{OutboundConfig, OutboundKind};
-use nebula_core::{
-    DnsResolver, NebulaError, Outbound, PacketConn, ProxyStream, Result, SessionMetadata,
-    TargetAddr,
-};
+use nebula_core::{DnsResolver, NebulaError, Outbound, Result, TargetAddr};
 use nebula_transport::{Dialer, DirectDialer, OutboundDialer};
 
 use crate::direct::DirectOutbound;
 use crate::dns_out::DnsOutbound;
 use crate::http::HttpOutbound;
+use crate::hysteria2::Hysteria2Outbound;
 use crate::reject::RejectOutbound;
 use crate::shadowsocks::ShadowsocksOutbound;
 use crate::socks5::Socks5Outbound;
+use crate::ssh::SshOutbound;
 use crate::trojan::TrojanOutbound;
+use crate::tuic::TuicOutbound;
 use crate::vless::VlessOutbound;
 use crate::vmess::VmessOutbound;
+use crate::wireguard::WireGuardOutbound;
 
 /// Registry mapping outbound tags to runtime [`Outbound`] instances.
 #[derive(Default)]
@@ -97,7 +99,7 @@ impl OutboundRegistry {
         self.outbounds
     }
 
-    /// Returns a cloned map reference suitable for group builders.
+    /// Returns a mutable reference to the inner map suitable for group builders.
     pub fn as_map_mut(&mut self) -> &mut HashMap<String, Arc<dyn Outbound>> {
         &mut self.outbounds
     }
@@ -256,72 +258,93 @@ fn build_one(
                 dialer,
             )?)
         }
-        OutboundKind::Hysteria2 { .. } => Arc::new(PlaceholderOutbound::new(
-            cfg.tag.clone(),
-            "hysteria2",
-            "Phase 3",
-        )),
-        OutboundKind::Tuic { .. } => {
-            Arc::new(PlaceholderOutbound::new(cfg.tag.clone(), "tuic", "Phase 3"))
+        OutboundKind::Hysteria2 {
+            server,
+            port,
+            password,
+            up_mbps,
+            down_mbps,
+            obfs_password,
+            tls,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(Hysteria2Outbound::new(
+                cfg.tag.clone(),
+                target,
+                password.clone(),
+                *up_mbps,
+                *down_mbps,
+                obfs_password.clone(),
+                tls.clone(),
+                cfg.common.udp,
+            ))
         }
-        OutboundKind::WireGuard { .. } => Arc::new(PlaceholderOutbound::new(
-            cfg.tag.clone(),
-            "wireguard",
-            "Phase 3",
-        )),
-        OutboundKind::Ssh { .. } => {
-            Arc::new(PlaceholderOutbound::new(cfg.tag.clone(), "ssh", "Phase 3"))
+        OutboundKind::Tuic {
+            server,
+            port,
+            uuid,
+            password,
+            udp_relay_mode,
+            congestion_control,
+            reduce_rtt,
+            tls,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(TuicOutbound::new(
+                cfg.tag.clone(),
+                target,
+                uuid,
+                password.clone(),
+                udp_relay_mode,
+                congestion_control.clone(),
+                *reduce_rtt,
+                tls.clone(),
+                cfg.common.udp,
+            )?)
+        }
+        OutboundKind::WireGuard {
+            server,
+            port,
+            private_key,
+            public_key,
+            preshared_key,
+            addresses,
+            mtu,
+            reserved,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(WireGuardOutbound::new(
+                cfg.tag.clone(),
+                target,
+                private_key,
+                public_key,
+                preshared_key.as_deref(),
+                addresses.clone(),
+                *mtu,
+                *reserved,
+                cfg.common.udp,
+            )?)
+        }
+        OutboundKind::Ssh {
+            server,
+            port,
+            user,
+            password,
+            private_key_path,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(SshOutbound::new(
+                cfg.tag.clone(),
+                target,
+                user.clone(),
+                password.clone(),
+                private_key_path.clone(),
+                dialer,
+            ))
         }
     };
 
     visiting.remove(tag);
     built.insert(tag.to_string(), Arc::clone(&outbound));
     Ok(outbound)
-}
-
-/// Forward-compatible placeholder for protocol outbounds scheduled in Phase 2/3.
-pub struct PlaceholderOutbound {
-    tag: String,
-    kind: &'static str,
-    phase: &'static str,
-}
-
-impl PlaceholderOutbound {
-    /// Creates a new placeholder outbound.
-    pub fn new(tag: String, kind: &'static str, phase: &'static str) -> Self {
-        Self { tag, kind, phase }
-    }
-}
-
-#[async_trait]
-impl Outbound for PlaceholderOutbound {
-    fn tag(&self) -> &str {
-        &self.tag
-    }
-
-    fn kind(&self) -> &'static str {
-        self.kind
-    }
-
-    fn supports_udp(&self) -> bool {
-        false
-    }
-
-    async fn dial_tcp(&self, _dst: &TargetAddr, _meta: &SessionMetadata) -> Result<ProxyStream> {
-        Err(NebulaError::Unsupported(format!(
-            "outbound protocol '{}' ({}) is scheduled for {}",
-            self.kind, self.tag, self.phase
-        )))
-    }
-
-    async fn dial_udp(
-        &self,
-        _dst: &TargetAddr,
-        _meta: &SessionMetadata,
-    ) -> Result<Box<dyn PacketConn>> {
-        Err(NebulaError::Unsupported(format!(
-            "outbound protocol '{}' ({}) is scheduled for {}",
-            self.kind, self.tag, self.phase
-        )))
-    }
 }

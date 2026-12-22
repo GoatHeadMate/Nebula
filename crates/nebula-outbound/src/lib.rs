@@ -5,26 +5,40 @@
 pub mod direct;
 pub mod dns_out;
 pub mod http;
+pub mod hysteria2;
 pub mod registry;
 pub mod reject;
 pub mod shadowsocks;
 pub mod socks5;
+pub mod ssh;
 pub mod trojan;
+pub mod tuic;
 pub mod vision;
 pub mod vless;
 pub mod vmess;
+pub mod wireguard;
 
 pub use direct::DirectOutbound;
 pub use dns_out::DnsOutbound;
 pub use http::HttpOutbound;
-pub use registry::{OutboundRegistry, PlaceholderOutbound};
+pub use hysteria2::{
+    BrutalConfig, BrutalController, Hysteria2Outbound, QuinnBiStream, SalamanderObfs,
+    SalamanderUdpSocket,
+};
+pub use registry::OutboundRegistry;
 pub use reject::RejectOutbound;
 pub use shadowsocks::{ShadowsocksOutbound, SsCipher, evp_bytes_to_key};
 pub use socks5::Socks5Outbound;
+pub use ssh::SshOutbound;
 pub use trojan::TrojanOutbound;
+pub use tuic::{TuicOutbound, TuicUdpMode};
 pub use vision::VisionStream;
 pub use vless::VlessOutbound;
 pub use vmess::{VmessCipher, VmessOutbound, vmess_kdf};
+pub use wireguard::{
+    ReplayWindow, VirtualIpDevice, WireGuardOutbound, WireGuardSession, consume_handshake_response,
+    create_handshake_initiation, respond_handshake,
+};
 
 #[cfg(test)]
 mod tests {

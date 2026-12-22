@@ -4,39 +4,46 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Direct, Reject, DNS, SOCKS5, HTTP, Shadowsocks/2022, Trojan, VMess, and VLESS+Vision outbounds for Nebula"
+description = "All 13 proxy outbound protocols for Nebula (Direct, Reject, DNS, SOCKS5, HTTP, SS/2022, Trojan, VMess, VLESS+Vision, Hysteria2, TUIC v5, WireGuard, SSH)"
 
 [dependencies]
 aes.workspace = true
 aes-gcm.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+blake2.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 crc32fast.workspace = true
 data-encoding.workspace = true
+futures.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+ipnet.workspace = true
 md-5.workspace = true
 nebula-config.workspace = true
 nebula-core.workspace = true
+nebula-dns.workspace = true
 nebula-transport.workspace = true
 parking_lot.workspace = true
+quinn.workspace = true
+quinn-proto.workspace = true
 rand.workspace = true
+russh.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 sha3.workspace = true
+smoltcp.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+x25519-dalek.workspace = true
 
 [dev-dependencies]
-nebula-dns.workspace = true
 rcgen.workspace = true
-rustls.workspace = true
-rustls-pki-types.workspace = true
 tokio-rustls.workspace = true
-x25519-dalek.workspace = true
 
 [lints]
 workspace = true
