@@ -21,6 +21,16 @@ pub struct CachedEntry {
     pub stale_until: Instant,
 }
 
+impl CachedEntry {
+    /// Returns remaining freshness TTL in whole seconds (minimum 1).
+    pub fn remaining_ttl_secs(&self) -> u32 {
+        self.expires_at
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .clamp(1, u64::from(u32::MAX)) as u32
+    }
+}
+
 /// Outcome of querying [`DnsCache`].
 #[derive(Debug, Clone)]
 pub enum CacheLookup {

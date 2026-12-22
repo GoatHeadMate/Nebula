@@ -21,6 +21,7 @@ nebula-outbound.workspace = true
 nebula-provider.workspace = true
 nebula-router.workspace = true
 nebula-sniffer.workspace = true
+nebula-transport.workspace = true
 nebula-tun.workspace = true
 parking_lot.workspace = true
 regex.workspace = true

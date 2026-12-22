@@ -34,6 +34,14 @@ pub trait ProxyGroup: Outbound + Send + Sync {
     async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>>;
     /// Returns the most recently observed per-member latency measurements.
     fn last_delays(&self) -> HashMap<String, Option<u64>>;
+    /// Returns the configured background probe interval in seconds, if automatic probing is enabled.
+    fn interval_secs(&self) -> Option<u64> {
+        None
+    }
+    /// Returns the currently active member tag and outbound (used to build full `outbound_chain`).
+    fn active_member_outbound(&self) -> Option<(String, Arc<dyn Outbound>)> {
+        None
+    }
 }
 
 struct MemberEntry {
@@ -148,6 +156,15 @@ impl ProxyGroup for SelectorGroup {
     fn last_delays(&self) -> HashMap<String, Option<u64>> {
         self.delays.read().clone()
     }
+
+    fn active_member_outbound(&self) -> Option<(String, Arc<dyn Outbound>)> {
+        let active = self.selected.read().clone();
+        self.members
+            .iter()
+            .find(|m| m.tag == active)
+            .or_else(|| self.members.first())
+            .map(|m| (m.tag.clone(), Arc::clone(&m.outbound)))
+    }
 }
 
 /// Automatically selects the lowest-latency healthy member honoring hysteresis tolerance.
@@ -155,6 +172,7 @@ pub struct UrlTestGroup {
     tag: String,
     members: Vec<MemberEntry>,
     url: String,
+    interval_secs: u64,
     tolerance_ms: u64,
     selected: RwLock<String>,
     delays: RwLock<HashMap<String, Option<u64>>>,
@@ -168,6 +186,17 @@ impl UrlTestGroup {
         url: String,
         tolerance_ms: u64,
     ) -> Self {
+        Self::with_interval(tag, members, url, 0, tolerance_ms)
+    }
+
+    /// Creates a new URL-test group with a periodic probe interval in seconds.
+    pub fn with_interval(
+        tag: String,
+        members: Vec<(String, Arc<dyn Outbound>)>,
+        url: String,
+        interval_secs: u64,
+        tolerance_ms: u64,
+    ) -> Self {
         let entries: Vec<MemberEntry> = members
             .into_iter()
             .map(|(tag, outbound)| MemberEntry { tag, outbound })
@@ -177,6 +206,7 @@ impl UrlTestGroup {
             tag,
             members: entries,
             url,
+            interval_secs,
             tolerance_ms,
             selected: RwLock::new(initial),
             delays: RwLock::new(HashMap::new()),
@@ -279,6 +309,19 @@ impl ProxyGroup for UrlTestGroup {
     fn last_delays(&self) -> HashMap<String, Option<u64>> {
         self.delays.read().clone()
     }
+
+    fn interval_secs(&self) -> Option<u64> {
+        (self.interval_secs > 0).then_some(self.interval_secs)
+    }
+
+    fn active_member_outbound(&self) -> Option<(String, Arc<dyn Outbound>)> {
+        let active = self.selected.read().clone();
+        self.members
+            .iter()
+            .find(|m| m.tag == active)
+            .or_else(|| self.members.first())
+            .map(|m| (m.tag.clone(), Arc::clone(&m.outbound)))
+    }
 }
 
 /// Picks the first healthy member in configured order.
@@ -286,6 +329,7 @@ pub struct FallbackGroup {
     tag: String,
     members: Vec<MemberEntry>,
     url: String,
+    interval_secs: u64,
     selected: RwLock<String>,
     delays: RwLock<HashMap<String, Option<u64>>>,
 }
@@ -293,6 +337,16 @@ pub struct FallbackGroup {
 impl FallbackGroup {
     /// Creates a new fallback group.
     pub fn new(tag: String, members: Vec<(String, Arc<dyn Outbound>)>, url: String) -> Self {
+        Self::with_interval(tag, members, url, 0)
+    }
+
+    /// Creates a new fallback group with a periodic probe interval in seconds.
+    pub fn with_interval(
+        tag: String,
+        members: Vec<(String, Arc<dyn Outbound>)>,
+        url: String,
+        interval_secs: u64,
+    ) -> Self {
         let entries: Vec<MemberEntry> = members
             .into_iter()
             .map(|(tag, outbound)| MemberEntry { tag, outbound })
@@ -302,6 +356,7 @@ impl FallbackGroup {
             tag,
             members: entries,
             url,
+            interval_secs,
             selected: RwLock::new(initial),
             delays: RwLock::new(HashMap::new()),
         }
@@ -388,6 +443,19 @@ impl ProxyGroup for FallbackGroup {
     fn last_delays(&self) -> HashMap<String, Option<u64>> {
         self.delays.read().clone()
     }
+
+    fn interval_secs(&self) -> Option<u64> {
+        (self.interval_secs > 0).then_some(self.interval_secs)
+    }
+
+    fn active_member_outbound(&self) -> Option<(String, Arc<dyn Outbound>)> {
+        let active = self.selected.read().clone();
+        self.members
+            .iter()
+            .find(|m| m.tag == active)
+            .or_else(|| self.members.first())
+            .map(|m| (m.tag.clone(), Arc::clone(&m.outbound)))
+    }
 }
 
 /// Distributes connections across healthy members via Round-Robin or Consistent Hashing.
@@ -396,6 +464,7 @@ pub struct LoadBalanceGroup {
     members: Vec<MemberEntry>,
     strategy: LoadBalanceStrategy,
     url: String,
+    interval_secs: u64,
     cursor: AtomicUsize,
     delays: RwLock<HashMap<String, Option<u64>>>,
 }
@@ -408,6 +477,17 @@ impl LoadBalanceGroup {
         strategy: LoadBalanceStrategy,
         url: String,
     ) -> Self {
+        Self::with_interval(tag, members, strategy, url, 0)
+    }
+
+    /// Creates a new load-balancing group with a periodic probe interval in seconds.
+    pub fn with_interval(
+        tag: String,
+        members: Vec<(String, Arc<dyn Outbound>)>,
+        strategy: LoadBalanceStrategy,
+        url: String,
+        interval_secs: u64,
+    ) -> Self {
         let entries: Vec<MemberEntry> = members
             .into_iter()
             .map(|(tag, outbound)| MemberEntry { tag, outbound })
@@ -417,6 +497,7 @@ impl LoadBalanceGroup {
             members: entries,
             strategy,
             url,
+            interval_secs,
             cursor: AtomicUsize::new(0),
             delays: RwLock::new(HashMap::new()),
         }
@@ -518,6 +599,37 @@ impl ProxyGroup for LoadBalanceGroup {
     fn last_delays(&self) -> HashMap<String, Option<u64>> {
         self.delays.read().clone()
     }
+
+    fn interval_secs(&self) -> Option<u64> {
+        (self.interval_secs > 0).then_some(self.interval_secs)
+    }
+
+    fn active_member_outbound(&self) -> Option<(String, Arc<dyn Outbound>)> {
+        self.members
+            .first()
+            .map(|m| (m.tag.clone(), Arc::clone(&m.outbound)))
+    }
+}
+
+/// Walks nested proxy groups starting from `start_tag` to produce the full active outbound chain
+/// (bounded to depth 16).
+pub fn resolve_outbound_chain(start_tag: &str, groups: &[Arc<dyn ProxyGroup>]) -> Vec<String> {
+    let mut chain = vec![start_tag.to_string()];
+    let mut current = start_tag.to_string();
+    for _ in 0..16 {
+        let Some(group) = groups.iter().find(|g| g.tag() == current) else {
+            break;
+        };
+        let Some((next_tag, _)) = group.active_member_outbound() else {
+            break;
+        };
+        if chain.contains(&next_tag) {
+            break;
+        }
+        chain.push(next_tag.clone());
+        current = next_tag;
+    }
+    chain
 }
 
 async fn run_member_probes(
@@ -603,21 +715,32 @@ fn build_group_one(
             default.clone(),
         )),
         GroupKind::UrlTest {
-            url, tolerance_ms, ..
-        } => Arc::new(UrlTestGroup::new(
+            url,
+            interval_secs,
+            tolerance_ms,
+        } => Arc::new(UrlTestGroup::with_interval(
             cfg.tag.clone(),
             members,
             url.clone(),
+            *interval_secs,
             *tolerance_ms,
         )),
-        GroupKind::Fallback { url, .. } => {
-            Arc::new(FallbackGroup::new(cfg.tag.clone(), members, url.clone()))
-        }
-        GroupKind::LoadBalance { strategy, url, .. } => Arc::new(LoadBalanceGroup::new(
+        GroupKind::Fallback { url, interval_secs } => Arc::new(FallbackGroup::with_interval(
+            cfg.tag.clone(),
+            members,
+            url.clone(),
+            *interval_secs,
+        )),
+        GroupKind::LoadBalance {
+            strategy,
+            url,
+            interval_secs,
+        } => Arc::new(LoadBalanceGroup::with_interval(
             cfg.tag.clone(),
             members,
             *strategy,
             url.clone(),
+            *interval_secs,
         )),
     };
 

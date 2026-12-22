@@ -21,7 +21,7 @@ use ipnet::IpNet;
 use nebula_core::{
     NebulaError, Outbound, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
 };
-use nebula_transport::bind_udp_socket;
+use nebula_transport::DirectDialer;
 use parking_lot::Mutex;
 use rand::RngCore;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
@@ -517,6 +517,7 @@ pub struct WireGuardOutbound {
     mtu: u16,
     reserved: [u8; 3],
     udp: bool,
+    dialer: DirectDialer,
     runtime: tokio::sync::Mutex<Option<Arc<WireGuardRuntime>>>,
 }
 
@@ -533,6 +534,7 @@ impl WireGuardOutbound {
         mtu: u16,
         reserved: [u8; 3],
         udp: bool,
+        dialer: DirectDialer,
     ) -> Result<Self> {
         let private_key = decode_key32(private_key_b64, "private_key")?;
         let public_key = decode_key32(public_key_b64, "public_key")?;
@@ -550,6 +552,7 @@ impl WireGuardOutbound {
             mtu,
             reserved,
             udp,
+            dialer,
             runtime: tokio::sync::Mutex::new(None),
         })
     }
@@ -560,8 +563,15 @@ impl WireGuardOutbound {
             return Ok(Arc::clone(rt));
         }
 
-        let peer_addr = resolve_socket_addr(&self.server).await?;
-        let sock = Arc::new(bind_udp_socket(peer_addr.is_ipv6(), None, None)?);
+        let peer_addr = self
+            .dialer
+            .resolve_target(&self.server)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NebulaError::Dns(format!("no address for {}", self.server)))?;
+        let std_sock = self.dialer.bind_std_udp(peer_addr.is_ipv4())?;
+        let sock = Arc::new(UdpSocket::from_std(std_sock)?);
         sock.connect(peer_addr).await?;
 
         let (init_msg, init_state) = create_handshake_initiation(
@@ -928,19 +938,6 @@ fn decode_key32(b64: &str, name: &str) -> Result<[u8; 32]> {
         .map_err(|_| NebulaError::Config(format!("WireGuard {name} must decode to 32 bytes")))
 }
 
-async fn resolve_socket_addr(target: &TargetAddr) -> Result<SocketAddr> {
-    if let Some(ip) = target.as_ip() {
-        return Ok(SocketAddr::new(ip, target.port));
-    }
-    let dom = target
-        .as_domain()
-        .ok_or_else(|| NebulaError::Protocol("missing WireGuard server host".into()))?;
-    tokio::net::lookup_host((dom, target.port))
-        .await?
-        .next()
-        .ok_or_else(|| NebulaError::Dns(format!("no IP for WireGuard server {dom}")))
-}
-
 #[cfg(test)]
 mod tests {
     use nebula_core::Network;
@@ -1051,6 +1048,7 @@ mod tests {
             1420,
             reserved,
             true,
+            DirectDialer::new(None, None, None, false, Duration::from_secs(3)),
         )
         .unwrap();
         let _ = cli_pub;

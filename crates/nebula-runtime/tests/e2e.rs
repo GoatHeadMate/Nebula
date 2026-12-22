@@ -292,7 +292,7 @@ members = ["direct", "reject"]
     let ws_text = msg.into_text().unwrap();
     assert!(ws_text.contains("snapshot"));
 
-    // 11. Hot reload via API (switches mode to global direct)
+    // 11. Hot reload via API (switches mode to global direct) — selector choice must persist!
     let reload_toml = cfg_toml.replace("mode = \"rule\"", "mode = \"direct\"");
     let reload_payload = serde_json::json!({ "raw": reload_toml, "format": "toml" }).to_string();
     let (rel_status, _) = http_request(
@@ -310,5 +310,148 @@ members = ["direct", "reject"]
     let info2: Value = serde_json::from_str(&info2_body).unwrap();
     assert_eq!(info2["mode"], "direct");
 
+    let (_, grp_after_body) = http_request(
+        api_addr,
+        Method::GET,
+        "/v1/groups",
+        Some("e2e-secret"),
+        None,
+    )
+    .await;
+    let grp_after: Value = serde_json::from_str(&grp_after_body).unwrap();
+    assert_eq!(grp_after[0]["selected"], "reject");
+
+    // 12. v1 /v1/mode + Mihomo/Clash-compatible API adapter endpoints
+    let (m_status, m_body) = http_request(
+        api_addr,
+        Method::PUT,
+        "/v1/mode",
+        Some("e2e-secret"),
+        Some(r#"{"mode":"global"}"#),
+    )
+    .await;
+    assert_eq!(m_status, 200);
+    assert!(m_body.contains("global"));
+
+    let (v_status, v_body) =
+        http_request(api_addr, Method::GET, "/version", Some("e2e-secret"), None).await;
+    assert_eq!(v_status, 200);
+    assert!(v_body.contains("Nebula"));
+    assert!(v_body.contains("\"meta\":true"));
+
+    let (px_status, px_body) =
+        http_request(api_addr, Method::GET, "/proxies", Some("e2e-secret"), None).await;
+    assert_eq!(px_status, 200);
+    let px_json: Value = serde_json::from_str(&px_body).unwrap();
+    assert_eq!(px_json["proxies"]["select"]["now"], "reject");
+
+    let (put_px_status, _) = http_request(
+        api_addr,
+        Method::PUT,
+        "/proxies/select",
+        Some("e2e-secret"),
+        Some(r#"{"name":"direct"}"#),
+    )
+    .await;
+    assert_eq!(put_px_status, 204);
+
+    let (patch_status, _) = http_request(
+        api_addr,
+        Method::PATCH,
+        "/configs",
+        Some("e2e-secret"),
+        Some(r#"{"mode":"rule"}"#),
+    )
+    .await;
+    assert_eq!(patch_status, 204);
+
+    let (cc_status, cc_body) = http_request(
+        api_addr,
+        Method::GET,
+        "/connections",
+        Some("e2e-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(cc_status, 200);
+    let cc_json: Value = serde_json::from_str(&cc_body).unwrap();
+    assert!(cc_json["connections"].is_array());
+
+    let (fk_status, _) = http_request(
+        api_addr,
+        Method::POST,
+        "/cache/fakeip/flush",
+        Some("e2e-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(fk_status, 204);
+
+    let (mem_status, mem_body) =
+        http_request(api_addr, Method::GET, "/memory", Some("e2e-secret"), None).await;
+    assert_eq!(mem_status, 200);
+    let mem_json: Value = serde_json::from_str(&mem_body).unwrap();
+    assert!(mem_json["inuse"].is_u64());
+
+    kernel.shutdown();
+}
+
+#[tokio::test]
+async fn max_connections_enforced() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = listener.accept().await {
+            held.push(s);
+        }
+    });
+
+    let cfg_toml = r#"
+rules = ["match_all -> direct"]
+
+[kernel]
+mode = "rule"
+max_connections = 1
+
+[sniffer]
+enabled = false
+
+[[inbounds]]
+tag = "mixed"
+type = "mixed"
+listen = "127.0.0.1:0"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+    let (cfg, _) = load_from_str(cfg_toml, ConfigFormat::Toml, |_| None).unwrap();
+    let kernel = NebulaKernel::start(cfg).await.unwrap();
+    let mixed = kernel.bound_addresses().inbounds["mixed"];
+
+    // Hold 1 active TCP tunnel open.
+    let mut c1 = TcpStream::connect(mixed).await.unwrap();
+    c1.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut r1 = [0u8; 64];
+    let n1 = c1.read(&mut r1).await.unwrap();
+    assert!(String::from_utf8_lossy(&r1[..n1]).contains("200"));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 2nd concurrent tunnel should be closed by max_connections=1 after CONNECT 200.
+    let mut c2 = TcpStream::connect(mixed).await.unwrap();
+    c2.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf2 = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), c2.read_to_end(&mut buf2))
+        .await
+        .unwrap();
+    // Connection should have been dropped without forwarding data.
+    assert!(kernel.bound_addresses().inbounds.contains_key("mixed"));
+
+    drop(c1);
     kernel.shutdown();
 }

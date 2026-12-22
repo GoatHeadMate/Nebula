@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -12,24 +13,35 @@ use hickory_proto::rr::{Name, RData, RecordType};
 use ipnet::IpNet;
 use nebula_config::{DnsConfig, DnsPolicyRule};
 use nebula_core::{DnsResolver, NebulaError, ResolveStrategy, Result, normalize_domain};
+use parking_lot::RwLock;
 use rustls::RootCertStore;
 
 use crate::cache::{CacheLookup, DnsCache};
 use crate::fakeip::FakeIpPool;
-use crate::upstream::{DnsUpstream, build_upstream};
+use crate::upstream::{
+    DnsUpstream, OutboundLookupFn, OutboundLookupSlot, build_upstream_with_dialer,
+};
+
+/// Callback returning the uppercased ISO country code (e.g., `"CN"`) for an IP address.
+pub type GeoIpLookupFn = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
 
 /// Full async DNS resolver implementing [`nebula_core::DnsResolver`].
 pub struct NebulaDnsResolver {
     strategy: ResolveStrategy,
+    ipv6_enabled: bool,
     hosts: HashMap<String, Vec<IpAddr>>,
     upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
     default_upstreams: Vec<String>,
     fallback_upstreams: Vec<String>,
+    fallback_geoip_countries: Vec<String>,
     fallback_ip_cidrs: Vec<IpNet>,
     fallback_domains: Vec<String>,
+    geoip_lookup: Option<GeoIpLookupFn>,
+    outbound_slot: OutboundLookupSlot,
     policies: Vec<DnsPolicyRule>,
     cache: Arc<DnsCache>,
     fake_ip: Arc<FakeIpPool>,
+    fake_ip_persistence_path: Option<PathBuf>,
 }
 
 impl NebulaDnsResolver {
@@ -38,18 +50,41 @@ impl NebulaDnsResolver {
         config: &DnsConfig,
         custom_roots: Option<RootCertStore>,
     ) -> Result<Arc<Self>> {
+        Self::from_config_with_options(config, custom_roots, None, true)
+    }
+
+    /// Builds a resolver with optional GeoIP fallback lookup and IPv6 toggle.
+    pub fn from_config_with_options(
+        config: &DnsConfig,
+        custom_roots: Option<RootCertStore>,
+        geoip_lookup: Option<GeoIpLookupFn>,
+        ipv6_enabled: bool,
+    ) -> Result<Arc<Self>> {
+        let outbound_slot: OutboundLookupSlot = Arc::new(RwLock::new(None));
         let mut upstreams = HashMap::new();
         for u in &config.upstreams {
-            let built = build_upstream(u, custom_roots.clone())?;
+            let built =
+                build_upstream_with_dialer(u, custom_roots.clone(), Arc::clone(&outbound_slot))?;
             upstreams.insert(u.tag.clone(), built);
         }
-        Self::with_upstreams(config, upstreams)
+        Self::with_upstreams_full(config, upstreams, geoip_lookup, outbound_slot, ipv6_enabled)
     }
 
     /// Builds a resolver with explicitly injected upstream implementations.
     pub fn with_upstreams(
         config: &DnsConfig,
         upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
+    ) -> Result<Arc<Self>> {
+        Self::with_upstreams_full(config, upstreams, None, Arc::new(RwLock::new(None)), true)
+    }
+
+    /// Builds a resolver with injected upstreams, GeoIP callback, outbound slot, and IPv6 toggle.
+    pub fn with_upstreams_full(
+        config: &DnsConfig,
+        upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
+        geoip_lookup: Option<GeoIpLookupFn>,
+        outbound_slot: OutboundLookupSlot,
+        ipv6_enabled: bool,
     ) -> Result<Arc<Self>> {
         let fake_ip = Arc::new(FakeIpPool::new(&config.fake_ip)?);
         if let Some(path) = &config.fake_ip.persistence_path
@@ -64,13 +99,19 @@ impl NebulaDnsResolver {
             .map(|(k, v)| (normalize_domain(k), v.clone()))
             .collect();
 
-        let (fallback_ip_cidrs, fallback_domains) = match &config.fallback_filter {
-            Some(filter) => (
-                filter.ip_cidrs.clone(),
-                filter.domains.iter().map(|d| normalize_domain(d)).collect(),
-            ),
-            None => (Vec::new(), Vec::new()),
-        };
+        let (fallback_geoip_countries, fallback_ip_cidrs, fallback_domains) =
+            match &config.fallback_filter {
+                Some(filter) => (
+                    filter
+                        .geoip_countries
+                        .iter()
+                        .map(|c| c.trim().to_ascii_uppercase())
+                        .collect(),
+                    filter.ip_cidrs.clone(),
+                    filter.domains.iter().map(|d| normalize_domain(d)).collect(),
+                ),
+                None => (Vec::new(), Vec::new(), Vec::new()),
+            };
 
         let default_upstreams = if !config.default_upstreams.is_empty() {
             config.default_upstreams.clone()
@@ -80,12 +121,16 @@ impl NebulaDnsResolver {
 
         Ok(Arc::new(Self {
             strategy: config.strategy,
+            ipv6_enabled,
             hosts,
             upstreams,
             default_upstreams,
             fallback_upstreams: config.fallback_upstreams.clone(),
+            fallback_geoip_countries,
             fallback_ip_cidrs,
             fallback_domains,
+            geoip_lookup,
+            outbound_slot,
             policies: config.policies.clone(),
             cache: Arc::new(DnsCache::new(
                 config.cache_size,
@@ -94,7 +139,18 @@ impl NebulaDnsResolver {
                 config.stale_while_revalidate_secs,
             )),
             fake_ip,
+            fake_ip_persistence_path: config.fake_ip.persistence_path.clone(),
         }))
+    }
+
+    /// Attaches an outbound/group lookup callback enabling `dialer_proxy` on DNS upstreams.
+    pub fn attach_outbounds(&self, lookup: OutboundLookupFn) {
+        *self.outbound_slot.write() = Some(lookup);
+    }
+
+    /// Returns whether IPv6 (`AAAA`) DNS resolution is enabled.
+    pub fn ipv6_enabled(&self) -> bool {
+        self.ipv6_enabled
     }
 
     /// Returns the shared Fake-IP pool.
@@ -112,9 +168,57 @@ impl NebulaDnsResolver {
         self.cache.flush();
     }
 
+    /// Clears the Fake-IP pool and persists the cleared state if persistence is configured.
+    pub fn flush_fake_ip(&self) {
+        self.fake_ip.clear();
+        let _ = self.save_fake_ip();
+    }
+
+    /// Persists the Fake-IP pool to disk if `fake_ip.persistence_path` is configured.
+    pub fn save_fake_ip(&self) -> Result<()> {
+        if let Some(path) = &self.fake_ip_persistence_path {
+            self.fake_ip.save_to_file(path)?;
+        }
+        Ok(())
+    }
+
     /// Looks up a static host override.
     pub fn lookup_host(&self, host: &str) -> Option<Vec<IpAddr>> {
         self.hosts.get(&normalize_domain(host)).cloned()
+    }
+
+    /// Resolves records returning `(ips, ttl_secs)` with real cached/upstream TTL.
+    pub async fn resolve_record_with_ttl(
+        self: &Arc<Self>,
+        host: &str,
+        rtype: RecordType,
+    ) -> Result<(Vec<IpAddr>, u32)> {
+        let norm = normalize_domain(host);
+        if let Ok(ip) = norm.parse::<IpAddr>() {
+            return Ok((vec![ip], 60));
+        }
+        if let Some(ips) = self.hosts.get(&norm) {
+            return Ok((filter_by_rtype(ips, rtype), 60));
+        }
+
+        let qtype_u16: u16 = rtype.into();
+        match self.cache.get(&norm, qtype_u16) {
+            CacheLookup::Hit(entry) => {
+                let ttl = entry.remaining_ttl_secs();
+                return Ok((entry.ips, ttl));
+            }
+            CacheLookup::Stale(entry) => {
+                let this = Arc::clone(self);
+                let host_owned = norm.clone();
+                tokio::spawn(async move {
+                    let _ = this.query_upstream_and_cache(&host_owned, rtype).await;
+                });
+                return Ok((entry.ips, 1));
+            }
+            CacheLookup::Miss => {}
+        }
+
+        self.query_upstream_and_cache_with_ttl(&norm, rtype).await
     }
 
     async fn resolve_record_type(
@@ -122,29 +226,7 @@ impl NebulaDnsResolver {
         host: &str,
         rtype: RecordType,
     ) -> Result<Vec<IpAddr>> {
-        let norm = normalize_domain(host);
-        if let Ok(ip) = norm.parse::<IpAddr>() {
-            return Ok(vec![ip]);
-        }
-        if let Some(ips) = self.hosts.get(&norm) {
-            return Ok(filter_by_rtype(ips, rtype));
-        }
-
-        let qtype_u16: u16 = rtype.into();
-        match self.cache.get(&norm, qtype_u16) {
-            CacheLookup::Hit(entry) => return Ok(entry.ips),
-            CacheLookup::Stale(entry) => {
-                let this = Arc::clone(self);
-                let host_owned = norm.clone();
-                tokio::spawn(async move {
-                    let _ = this.query_upstream_and_cache(&host_owned, rtype).await;
-                });
-                return Ok(entry.ips);
-            }
-            CacheLookup::Miss => {}
-        }
-
-        self.query_upstream_and_cache(&norm, rtype).await
+        Ok(self.resolve_record_with_ttl(host, rtype).await?.0)
     }
 
     async fn query_upstream_and_cache(
@@ -152,16 +234,39 @@ impl NebulaDnsResolver {
         domain: &str,
         rtype: RecordType,
     ) -> Result<Vec<IpAddr>> {
+        Ok(self
+            .query_upstream_and_cache_with_ttl(domain, rtype)
+            .await?
+            .0)
+    }
+
+    async fn query_upstream_and_cache_with_ttl(
+        &self,
+        domain: &str,
+        rtype: RecordType,
+    ) -> Result<(Vec<IpAddr>, u32)> {
         let query_bytes = build_query_wire(domain, rtype)?;
         let selected_tags = self.select_upstreams_for_domain(domain);
         let resp_bytes = self.race_upstreams(&selected_tags, &query_bytes).await?;
         let (mut ips, mut ttl) = parse_ips_and_ttl(&resp_bytes, rtype)?;
 
+        let geoip_triggers_fallback = if !self.fallback_geoip_countries.is_empty()
+            && let Some(geo) = &self.geoip_lookup
+        {
+            ips.is_empty()
+                || ips.iter().any(|ip| {
+                    geo(*ip).is_none_or(|cc| !self.fallback_geoip_countries.contains(&cc))
+                })
+        } else {
+            false
+        };
+
         let should_fallback = !self.fallback_upstreams.is_empty()
             && (matches_any_pattern(domain, &self.fallback_domains)
                 || ips
                     .iter()
-                    .any(|ip| self.fallback_ip_cidrs.iter().any(|c| c.contains(ip))));
+                    .any(|ip| self.fallback_ip_cidrs.iter().any(|c| c.contains(ip)))
+                || geoip_triggers_fallback);
 
         if should_fallback
             && let Ok(fb_bytes) = self
@@ -177,7 +282,7 @@ impl NebulaDnsResolver {
         if !ips.is_empty() {
             self.cache.insert(domain, rtype.into(), ips.clone(), ttl);
         }
-        Ok(ips)
+        Ok((ips, ttl.max(1)))
     }
 
     fn select_upstreams_for_domain(&self, domain: &str) -> Vec<String> {

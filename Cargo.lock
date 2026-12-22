@@ -1637,6 +1637,7 @@ dependencies = [
 name = "nebula-dns"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bytes",
  "futures",
@@ -1682,6 +1683,7 @@ dependencies = [
 name = "nebula-inbound"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "base64",
  "bytes",
@@ -1801,6 +1803,7 @@ dependencies = [
  "nebula-provider",
  "nebula-router",
  "nebula-sniffer",
+ "nebula-transport",
  "nebula-tun",
  "parking_lot",
  "regex",
@@ -1842,6 +1845,7 @@ dependencies = [
  "nebula-config",
  "nebula-core",
  "nebula-dns",
+ "parking_lot",
  "rand 0.8.8",
  "rustls",
  "rustls-pemfile",

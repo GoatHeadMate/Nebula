@@ -9,19 +9,20 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use nebula_api::{
-    ControlPlane, GroupInfo, KernelInfo, LogEntry, OutboundInfo, RuleSummary, build_router,
+    ControlPlane, GroupInfo, KernelInfo, LogEntry, MemoryInfo, OutboundInfo, ProviderInfo,
+    RuleSummary, build_router_with_compat,
 };
 use nebula_config::{
-    ConfigFormat, FindProcessMode, InboundKind, NebulaConfig, RuleAction, RuleSetFormat,
-    load_from_str,
+    ConfigFormat, FindProcessMode, InboundKind, KernelMode, NebulaConfig, RuleAction,
+    RuleSetFormat, load_from_str,
 };
 use nebula_core::{
     ConnId, ConnTracker, ConnectionSnapshot, DnsResolver, NebulaError, Network, Outbound,
     PacketConn, ProxyStream, ResolveStrategy, Result, SessionMetadata, TargetAddr,
     copy_bidirectional_counted,
 };
-use nebula_dns::{DnsServer, NebulaDnsResolver};
-use nebula_group::{ProxyGroup, build_groups};
+use nebula_dns::{DnsServer, GeoIpLookupFn, NebulaDnsResolver};
+use nebula_group::{ProxyGroup, build_groups, probe_outbound_http_delay, resolve_outbound_chain};
 use nebula_inbound::{
     DnsInbound, HttpInbound, MixedInbound, RedirectInbound, SessionHandler, Socks5Inbound,
     TproxyInbound, TunnelInbound,
@@ -33,7 +34,9 @@ use nebula_router::{
     decode_nrs, lookup_process, parse_text_ruleset,
 };
 use nebula_sniffer::Sniffer;
+use nebula_transport::OutboundMapSlot;
 use nebula_tun::TunInbound;
+use parking_lot::RwLock;
 use regex::Regex;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::broadcast;
@@ -61,19 +64,33 @@ pub struct RuntimeState {
 impl RuntimeState {
     /// Compiles a complete runtime snapshot from a validated [`NebulaConfig`].
     pub fn build(config: NebulaConfig) -> Result<Self> {
-        let dns = NebulaDnsResolver::from_config(&config.dns, None)?;
+        let (geoip, geosite) = load_geodata(&config);
+        let geoip_fn: Option<GeoIpLookupFn> = geoip.as_ref().map(|db| {
+            let db_c = Arc::clone(db);
+            Arc::new(move |ip| db_c.lookup_country(ip)) as GeoIpLookupFn
+        });
+        let dns = NebulaDnsResolver::from_config_with_options(
+            &config.dns,
+            None,
+            geoip_fn,
+            config.kernel.ipv6,
+        )?;
         let dns_trait: Arc<dyn DnsResolver> = dns.clone();
 
-        let mut out_registry = OutboundRegistry::build(
+        let late_slot: OutboundMapSlot = Arc::new(RwLock::new(None));
+        let mut out_registry = OutboundRegistry::build_with_late_slot(
             &config.outbounds,
             Arc::clone(&dns_trait),
             config.kernel.tcp_concurrent,
+            Arc::clone(&late_slot),
         )?;
         let groups = build_groups(&config.groups, out_registry.as_map_mut())?;
         let outbounds = out_registry.into_map();
+        let ob_arc = Arc::new(outbounds.clone());
+        *late_slot.write() = Some(Arc::clone(&ob_arc));
+        dns.attach_outbounds(Arc::new(move |tag: &str| ob_arc.get(tag).cloned()));
 
         let rule_sets = load_local_rule_sets(&config)?;
-        let (geoip, geosite) = load_geodata(&config);
         let router = CompiledRouter::compile(&config, rule_sets, geoip, geosite)?;
         let sniffer = Sniffer::new(config.sniffer.clone());
 
@@ -91,6 +108,7 @@ impl RuntimeState {
         let tag = match action {
             RuleAction::Direct => "direct",
             RuleAction::Reject => "reject",
+            RuleAction::RejectDrop => "reject_drop",
             RuleAction::Dns => "dns",
             RuleAction::Outbound(tag) => tag.as_str(),
             RuleAction::SubRule(name) => {
@@ -151,7 +169,12 @@ fn load_geodata(config: &NebulaConfig) -> (Option<Arc<GeoIpDb>>, Option<Arc<GeoS
     let geosite = if geosite_dir.is_dir() {
         GeoSiteDb::load_dir(&geosite_dir).ok().map(Arc::new)
     } else {
-        None
+        ["geosite.dat", "GeoSite.dat"]
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|p| p.exists())
+            .and_then(|p| GeoSiteDb::from_dat_file(&p).ok())
+            .map(Arc::new)
     };
     (geoip, geosite)
 }
@@ -170,6 +193,8 @@ pub struct BoundAddresses {
 /// Main Nebula proxy kernel runtime.
 pub struct NebulaKernel {
     state: Arc<ArcSwap<RuntimeState>>,
+    dns_slot: Arc<ArcSwap<NebulaDnsResolver>>,
+    provider_stats: Arc<RwLock<HashMap<String, (usize, u64)>>>,
     tracker: Arc<ConnTracker>,
     log_bus: Arc<LogBus>,
     started_at: Instant,
@@ -182,13 +207,25 @@ impl NebulaKernel {
     pub async fn start(config: NebulaConfig) -> Result<Arc<Self>> {
         config.validate()?;
         let initial_state = Arc::new(RuntimeState::build(config.clone())?);
+        if let Some(sel_path) = &config.kernel.store_selected
+            && sel_path.exists()
+            && let Ok(raw) = std::fs::read(sel_path)
+            && let Ok(saved) = serde_json::from_slice::<HashMap<String, String>>(&raw)
+        {
+            apply_saved_selections(&initial_state.groups, &saved);
+        }
+
         let shared_state = Arc::new(ArcSwap::from(Arc::clone(&initial_state)));
+        let dns_slot = Arc::new(ArcSwap::from(Arc::clone(&initial_state.dns)));
+        let provider_stats = Arc::new(RwLock::new(HashMap::new()));
         let tracker = Arc::new(ConnTracker::new(512));
         let log_bus = Arc::new(LogBus::new(config.logging.ring_buffer_size));
         let cancel = CancellationToken::new();
 
         let kernel = Arc::new(Self {
             state: Arc::clone(&shared_state),
+            dns_slot: Arc::clone(&dns_slot),
+            provider_stats: Arc::clone(&provider_stats),
             tracker: Arc::clone(&tracker),
             log_bus: Arc::clone(&log_bus),
             started_at: Instant::now(),
@@ -258,7 +295,7 @@ impl NebulaKernel {
                 }
                 InboundKind::Dns { listen, enable_tcp } => {
                     let inbound =
-                        DnsInbound::new(tag, Arc::clone(&initial_state.dns), *listen, *enable_tcp);
+                        DnsInbound::from_shared(tag, Arc::clone(&dns_slot), *listen, *enable_tcp);
                     tokio::spawn(async move {
                         let _ = nebula_core::Inbound::start(&inbound, c).await;
                     });
@@ -281,7 +318,7 @@ impl NebulaKernel {
                     ipv6_cidr,
                     mtu,
                     auto_route,
-                    ..
+                    strict_route,
                 } => {
                     let inbound = TunInbound::new(
                         tag,
@@ -290,6 +327,7 @@ impl NebulaKernel {
                         *ipv6_cidr,
                         *mtu,
                         *auto_route,
+                        *strict_route,
                         Arc::clone(&handler),
                     );
                     tokio::spawn(async move {
@@ -312,7 +350,7 @@ impl NebulaKernel {
             };
             bound.dns = Some(addr);
             let dns_srv =
-                DnsServer::new(Arc::clone(&initial_state.dns), addr, config.dns.enable_tcp);
+                DnsServer::from_shared(Arc::clone(&dns_slot), addr, config.dns.enable_tcp);
             let c = cancel.clone();
             tokio::spawn(async move {
                 let _ = dns_srv.serve_sockets(udp, tcp, c).await;
@@ -324,10 +362,11 @@ impl NebulaKernel {
             let listener = TcpListener::bind(config.api.listen).await?;
             let addr = listener.local_addr()?;
             bound.api = Some(addr);
-            let app = build_router(
+            let app = build_router_with_compat(
                 kernel.clone(),
                 config.api.secret.clone(),
                 config.api.enable_ws,
+                config.api.clash_compat,
             );
             let c = cancel.clone();
             tokio::spawn(async move {
@@ -345,12 +384,74 @@ impl NebulaKernel {
         // Return a fresh Arc carrying actual bound addresses while sharing the exact same ArcSwap/tracker/log_bus.
         let final_kernel = Arc::new(Self {
             state: Arc::clone(&shared_state),
+            dns_slot: Arc::clone(&dns_slot),
+            provider_stats: Arc::clone(&provider_stats),
             tracker: Arc::clone(&kernel.tracker),
             log_bus: Arc::clone(&kernel.log_bus),
             started_at: kernel.started_at,
             cancel: kernel.cancel.clone(),
             bound,
         });
+
+        // Spawn background group health-check scheduler.
+        {
+            let k = Arc::clone(&final_kernel);
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                let mut last_run: HashMap<String, Instant> = HashMap::new();
+                loop {
+                    tokio::select! {
+                        _ = c.cancelled() => break,
+                        _ = tick.tick() => {
+                            let groups = k.state().groups.clone();
+                            let now = Instant::now();
+                            for g in groups {
+                                let Some(interval) = g.interval_secs() else {
+                                    continue;
+                                };
+                                let due = last_run
+                                    .get(g.tag())
+                                    .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(interval));
+                                if due {
+                                    last_run.insert(g.tag().to_string(), now);
+                                    let _ = g.test_all(None, Duration::from_secs(5)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Spawn startup provider preload + periodic auto-refresh scheduler if configured.
+        if !config.providers.proxies.is_empty() || !config.providers.rules.is_empty() {
+            let k = Arc::clone(&final_kernel);
+            let c = cancel.clone();
+            let min_interval = config
+                .providers
+                .proxies
+                .iter()
+                .map(|p| p.interval_secs)
+                .chain(config.providers.rules.iter().map(|p| p.interval_secs))
+                .min()
+                .unwrap_or(3600)
+                .max(30);
+            tokio::spawn(async move {
+                let _ = k.refresh_providers().await;
+                let mut tick = tokio::time::interval(Duration::from_secs(min_interval));
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = c.cancelled() => break,
+                        _ = tick.tick() => {
+                            let _ = k.refresh_providers().await;
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(final_kernel)
     }
 
@@ -369,8 +470,14 @@ impl NebulaKernel {
     /// On any error, the previous active state stays completely untouched.
     pub fn reload(&self, new_config: NebulaConfig) -> Result<Vec<String>> {
         let report = new_config.validate()?;
+        let prev = self.state();
+        let saved_sel = collect_selections(&prev.groups);
         let next_state = RuntimeState::build(new_config)?;
+        apply_saved_selections(&next_state.groups, &saved_sel);
+        let _ = prev.dns.save_fake_ip();
+        let next_dns = Arc::clone(&next_state.dns);
         self.state.store(Arc::new(next_state));
+        self.dns_slot.store(next_dns);
         self.log_bus
             .publish("INFO", "nebula-runtime", "configuration reloaded");
         Ok(report.warnings)
@@ -378,6 +485,7 @@ impl NebulaKernel {
 
     /// Gracefully stops all listeners and cancels active connections.
     pub fn shutdown(&self) {
+        let _ = self.state().dns.save_fake_ip();
         self.cancel.cancel();
         let closed = self.tracker.close_all();
         self.log_bus.publish(
@@ -396,6 +504,12 @@ struct KernelSessionHandler {
 impl SessionHandler for KernelSessionHandler {
     async fn handle_tcp(&self, stream: ProxyStream, mut meta: SessionMetadata) -> Result<()> {
         let state = self.kernel.state();
+        if state.config.kernel.max_connections > 0
+            && self.kernel.tracker.stats().snapshot().active_connections
+                >= state.config.kernel.max_connections as u64
+        {
+            return Err(NebulaError::Protocol("max_connections reached".into()));
+        }
 
         // 1. Fake-IP reverse lookup
         if let Some(ip) = meta.dst.as_ip()
@@ -433,7 +547,7 @@ impl SessionHandler for KernelSessionHandler {
         }
         meta.matched_rule = Some(decision.matched_rule_desc.clone());
         let outbound = state.resolve_action_outbound(&decision.action)?;
-        meta.outbound_chain = vec![outbound.tag().to_string()];
+        meta.outbound_chain = resolve_outbound_chain(outbound.tag(), &state.groups);
 
         let dial_target = if let Some(dom) = meta.effective_domain() {
             TargetAddr::from_domain(dom, meta.dst.port)
@@ -491,6 +605,19 @@ impl SessionHandler for KernelSessionHandler {
         mut meta: SessionMetadata,
     ) -> Result<()> {
         let state = self.kernel.state();
+        if state.config.kernel.max_connections > 0
+            && self.kernel.tracker.stats().snapshot().active_connections
+                >= state.config.kernel.max_connections as u64
+        {
+            return Err(NebulaError::Protocol("max_connections reached".into()));
+        }
+        if !matches!(state.config.kernel.find_process_mode, FindProcessMode::Off) {
+            meta.process = lookup_process(
+                Network::Udp,
+                meta.src_addr,
+                state.config.kernel.find_process_mode,
+            );
+        }
         let first_pkt = client.recv_packet().await?;
 
         meta.dst = first_pkt.dst.clone();
@@ -513,7 +640,7 @@ impl SessionHandler for KernelSessionHandler {
         let decision = state.router.match_session(&meta, Some(dns_ref)).await?;
         meta.matched_rule = Some(decision.matched_rule_desc.clone());
         let outbound = state.resolve_action_outbound(&decision.action)?;
-        meta.outbound_chain = vec![outbound.tag().to_string()];
+        meta.outbound_chain = resolve_outbound_chain(outbound.tag(), &state.groups);
 
         let tracked = self.kernel.tracker.register(meta.clone());
         let remote = outbound.dial_udp(&meta.effective_target(), &meta).await?;
@@ -576,7 +703,7 @@ impl ControlPlane for NebulaKernel {
         let snap = self.tracker.stats().snapshot();
         KernelInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            mode: state.config.kernel.mode,
+            mode: state.router.mode(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             active_connections: snap.active_connections,
             upload_total: snap.upload_total,
@@ -635,6 +762,10 @@ impl ControlPlane for NebulaKernel {
             .find(|g| g.tag() == name)
             .ok_or_else(|| NebulaError::Validation(format!("group '{name}' not found")))?;
         group.select(member)?;
+        if let Some(sel_path) = &state.config.kernel.store_selected {
+            let map = collect_selections(&state.groups);
+            let _ = save_selections(sel_path, &map);
+        }
         self.log_bus.publish(
             "INFO",
             "group",
@@ -710,9 +841,79 @@ impl ControlPlane for NebulaKernel {
         self.log_bus.publish("INFO", "dns", "cache flushed");
     }
 
+    fn dns_flush_fakeip(&self) {
+        self.state().dns.flush_fake_ip();
+        self.log_bus.publish("INFO", "dns", "fake-ip pool flushed");
+    }
+
+    fn set_mode(&self, mode: KernelMode) {
+        self.state().router.set_mode(mode);
+        self.log_bus
+            .publish("INFO", "router", format!("mode switched to {mode:?}"));
+    }
+
+    async fn test_outbound(
+        &self,
+        tag: &str,
+        url: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Option<u64>> {
+        let state = self.state();
+        let ob = state
+            .outbounds
+            .get(tag)
+            .cloned()
+            .ok_or_else(|| NebulaError::Validation(format!("outbound '{tag}' not found")))?;
+        let target_url = url.unwrap_or("https://www.gstatic.com/generate_204");
+        Ok(
+            probe_outbound_http_delay(&ob, target_url, Duration::from_millis(timeout_ms.max(100)))
+                .await,
+        )
+    }
+
+    fn list_providers(&self) -> Vec<ProviderInfo> {
+        let cfg = &self.state().config;
+        let stats = self.provider_stats.read();
+        let mut out = Vec::new();
+        for p in &cfg.providers.proxies {
+            let (count, ts) = stats.get(&p.tag).copied().unwrap_or((0, 0));
+            out.push(ProviderInfo {
+                tag: p.tag.clone(),
+                kind: "proxy".into(),
+                source: p.source.clone(),
+                count,
+                last_updated_unix: (ts > 0).then_some(ts),
+            });
+        }
+        for p in &cfg.providers.rules {
+            let (count, ts) = stats.get(&p.tag).copied().unwrap_or((0, 0));
+            out.push(ProviderInfo {
+                tag: p.tag.clone(),
+                kind: "rule".into(),
+                source: p.source.clone(),
+                count,
+                last_updated_unix: (ts > 0).then_some(ts),
+            });
+        }
+        out
+    }
+
+    fn memory_info(&self) -> MemoryInfo {
+        let rss_bytes = read_linux_rss_bytes();
+        let active = self.tracker.stats().snapshot().active_connections as usize;
+        MemoryInfo {
+            rss_bytes,
+            active_connections: active,
+        }
+    }
+
     async fn refresh_providers(&self) -> Result<serde_json::Value> {
-        let cur_cfg = self.state().config.clone();
-        let dns_trait: Arc<dyn DnsResolver> = self.state().dns.clone();
+        let prev = self.state();
+        let cur_cfg = prev.config.clone();
+        let prev_mode = prev.router.mode();
+        let saved_sel = collect_selections(&prev.groups);
+        let dns_trait: Arc<dyn DnsResolver> = prev.dns.clone();
+        let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
 
         let mut extra_outbounds = cur_cfg.outbounds.clone();
         let mut provider_members: HashMap<String, Vec<String>> = HashMap::new();
@@ -721,7 +922,11 @@ impl ControlPlane for NebulaKernel {
             match load_proxy_provider(prov).await {
                 Ok(list) => {
                     let tags: Vec<String> = list.iter().map(|o| o.tag.clone()).collect();
-                    proxy_loaded += tags.len();
+                    let cnt = tags.len();
+                    proxy_loaded += cnt;
+                    self.provider_stats
+                        .write()
+                        .insert(prov.tag.clone(), (cnt, now_unix));
                     provider_members.insert(prov.tag.clone(), tags);
                     extra_outbounds.extend(list);
                 }
@@ -756,6 +961,9 @@ impl ControlPlane for NebulaKernel {
             match load_rule_provider(prov).await {
                 Ok(compiled) => {
                     rule_sets.insert(prov.tag.clone(), Arc::new(compiled));
+                    self.provider_stats
+                        .write()
+                        .insert(prov.tag.clone(), (1, now_unix));
                     rules_loaded += 1;
                 }
                 Err(e) => {
@@ -768,20 +976,28 @@ impl ControlPlane for NebulaKernel {
             }
         }
 
-        let mut out_registry = OutboundRegistry::build(
+        let late_slot: OutboundMapSlot = Arc::new(RwLock::new(None));
+        let mut out_registry = OutboundRegistry::build_with_late_slot(
             &extra_outbounds,
             Arc::clone(&dns_trait),
             cur_cfg.kernel.tcp_concurrent,
+            Arc::clone(&late_slot),
         )?;
         let groups = build_groups(&groups_cfg, out_registry.as_map_mut())?;
+        apply_saved_selections(&groups, &saved_sel);
         let outbounds = out_registry.into_map();
+        let ob_arc = Arc::new(outbounds.clone());
+        *late_slot.write() = Some(Arc::clone(&ob_arc));
+        prev.dns
+            .attach_outbounds(Arc::new(move |tag: &str| ob_arc.get(tag).cloned()));
         let (geoip, geosite) = load_geodata(&cur_cfg);
         let router = CompiledRouter::compile(&cur_cfg, rule_sets, geoip, geosite)?;
+        router.set_mode(prev_mode);
 
         let next = RuntimeState {
             config: cur_cfg,
-            dns: Arc::clone(&self.state().dns),
-            sniffer: Sniffer::new(self.state().config.sniffer.clone()),
+            dns: Arc::clone(&prev.dns),
+            sniffer: Sniffer::new(prev.config.sniffer.clone()),
             router,
             outbounds,
             groups,
@@ -807,4 +1023,57 @@ impl ControlPlane for NebulaKernel {
     fn subscribe_logs(&self) -> broadcast::Receiver<LogEntry> {
         self.log_bus.subscribe()
     }
+}
+
+fn collect_selections(groups: &[Arc<dyn ProxyGroup>]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for g in groups {
+        if g.group_type() == "selector"
+            && let Some(sel) = g.selected()
+        {
+            map.insert(g.tag().to_string(), sel);
+        }
+    }
+    map
+}
+
+fn apply_saved_selections(groups: &[Arc<dyn ProxyGroup>], saved: &HashMap<String, String>) {
+    for g in groups {
+        if g.group_type() == "selector"
+            && let Some(member) = saved.get(g.tag())
+        {
+            let _ = g.select(member);
+        }
+    }
+}
+
+fn save_selections(path: &std::path::Path, map: &HashMap<String, String>) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_vec(map)
+        .map_err(|e| NebulaError::Config(format!("failed to encode selector state: {e}")))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, payload)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_linux_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb_str) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb_str.parse::<u64>()
+                {
+                    return kb * 1024;
+                }
+            }
+        }
+    }
+    0
 }

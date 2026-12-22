@@ -17,6 +17,7 @@ max_connections = 16384
 idle_timeout_secs = 300
 find_process_mode = "strict"
 default_outbound = "auto"
+# store_selected = "/var/lib/nebula/selected.json"
 
 [logging]
 level = "info"
@@ -29,6 +30,7 @@ listen = "127.0.0.1:9090"
 secret = "${NEBULA_API_SECRET:-dev-secret}"
 cors_origins = ["*"]
 enable_ws = true
+clash_compat = true
 
 [dns]
 enabled = true
@@ -106,6 +108,10 @@ type = "direct"
 [[outbounds]]
 tag = "reject"
 type = "reject"
+
+[[outbounds]]
+tag = "reject_drop"
+type = "reject_drop"
 
 [[outbounds]]
 tag = "hk-vless"

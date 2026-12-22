@@ -9,12 +9,13 @@ pub mod server;
 pub mod upstream;
 
 pub use cache::{CacheLookup, CachedEntry, DnsCache};
-pub use engine::{NebulaDnsResolver, resolve_with_swr};
+pub use engine::{GeoIpLookupFn, NebulaDnsResolver, resolve_with_swr};
 pub use fakeip::FakeIpPool;
 pub use server::{DnsServer, handle_dns_query};
 pub use upstream::{
-    DnsUpstream, DohUpstream, DoqUpstream, DotUpstream, SystemUpstream, TcpUpstream, UdpUpstream,
-    build_tls_client_config, build_upstream, ensure_rustls_provider, ring_provider,
+    DnsUpstream, DohUpstream, DoqUpstream, DotUpstream, OutboundLookupFn, OutboundLookupSlot,
+    SystemUpstream, TcpUpstream, UdpUpstream, build_tls_client_config, build_upstream,
+    build_upstream_with_dialer, ensure_rustls_provider, ring_provider,
 };
 
 #[cfg(test)]
@@ -448,5 +449,264 @@ mod tests {
         // Cancel server cleanly
         cancel.cancel();
         let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn geoip_fallback_filter_ipv6_toggle_fakeip_flush_and_dialer_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use nebula_config::DnsFallbackFilter;
+        use nebula_core::{Outbound, Packet, PacketConn, ProxyStream, SessionMetadata, TargetAddr};
+
+        struct StaticUpstream {
+            tag: &'static str,
+            ip: IpAddr,
+            ttl: u32,
+        }
+
+        #[async_trait]
+        impl DnsUpstream for StaticUpstream {
+            fn tag(&self) -> &str {
+                self.tag
+            }
+            async fn exchange(&self, query_wire: &[u8]) -> nebula_core::Result<Vec<u8>> {
+                Ok(make_static_reply(query_wire, self.ip, self.ttl))
+            }
+        }
+
+        let cn_ip = IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114));
+        let non_cn_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let safe_fb_ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+        let mut upstreams: std::collections::HashMap<String, Arc<dyn DnsUpstream>> =
+            std::collections::HashMap::new();
+        upstreams.insert(
+            "primary".into(),
+            Arc::new(StaticUpstream {
+                tag: "primary",
+                ip: non_cn_ip,
+                ttl: 240,
+            }),
+        );
+        upstreams.insert(
+            "fallback".into(),
+            Arc::new(StaticUpstream {
+                tag: "fallback",
+                ip: safe_fb_ip,
+                ttl: 180,
+            }),
+        );
+
+        let cfg = DnsConfig {
+            enabled: true,
+            default_upstreams: vec!["primary".into()],
+            fallback_upstreams: vec!["fallback".into()],
+            fallback_filter: Some(DnsFallbackFilter {
+                geoip_countries: vec!["CN".into()],
+                ip_cidrs: vec![],
+                domains: vec![],
+            }),
+            fake_ip: FakeIpConfig {
+                enabled: true,
+                ipv4_cidr: "198.18.0.0/16".parse().unwrap(),
+                ipv6_cidr: Some("fc00::/112".parse().unwrap()),
+                pool_size: 16,
+                skip_domains: vec!["skip.test".into()],
+                persistence_path: None,
+            },
+            ..DnsConfig::default()
+        };
+
+        let geo: GeoIpLookupFn = Arc::new(move |ip| {
+            if ip == cn_ip {
+                Some("CN".into())
+            } else {
+                Some("US".into())
+            }
+        });
+
+        let resolver = NebulaDnsResolver::with_upstreams_full(
+            &cfg,
+            upstreams,
+            Some(geo),
+            Arc::new(parking_lot::RwLock::new(None)),
+            false,
+        )
+        .unwrap();
+
+        // Non-CN primary IP should trigger fallback upstream returning safe_fb_ip.
+        let ips = resolver
+            .resolve_ips("foreign.test", ResolveStrategy::Ipv4Only)
+            .await
+            .unwrap();
+        assert_eq!(ips, vec![safe_fb_ip]);
+
+        // ipv6_enabled = false returns empty NOERROR for AAAA queries.
+        let aaaa_reply = handle_dns_query(&resolver, &make_query("any.test", RecordType::AAAA))
+            .await
+            .unwrap();
+        let aaaa_msg = Message::from_vec(&aaaa_reply).unwrap();
+        assert_eq!(
+            aaaa_msg.response_code(),
+            hickory_proto::op::ResponseCode::NoError
+        );
+        assert!(aaaa_msg.answers().is_empty());
+
+        // Real TTL propagated on skipped A query.
+        let real_reply = handle_dns_query(&resolver, &make_query("skip.test", RecordType::A))
+            .await
+            .unwrap();
+        let real_msg = Message::from_vec(&real_reply).unwrap();
+        assert_eq!(real_msg.answers()[0].ttl(), 180);
+
+        // flush_fake_ip clears allocated entries.
+        let fake = resolver
+            .fake_ip_pool()
+            .allocate_v4("ephemeral.test")
+            .unwrap();
+        assert!(resolver.lookup_fake_ip(IpAddr::V4(fake)).is_some());
+        resolver.flush_fake_ip();
+        assert!(resolver.lookup_fake_ip(IpAddr::V4(fake)).is_none());
+
+        // DNS-over-dialer_proxy (TCP + UDP) invokes mock outbound.
+        let tcp_calls = Arc::new(AtomicUsize::new(0));
+        let udp_calls = Arc::new(AtomicUsize::new(0));
+
+        struct MockDnsOutbound {
+            tcp_calls: Arc<AtomicUsize>,
+            udp_calls: Arc<AtomicUsize>,
+            reply_ip: IpAddr,
+        }
+
+        #[async_trait]
+        impl Outbound for MockDnsOutbound {
+            fn tag(&self) -> &str {
+                "proxy-dns"
+            }
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+            fn supports_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(
+                &self,
+                _dst: &TargetAddr,
+                _meta: &SessionMetadata,
+            ) -> nebula_core::Result<ProxyStream> {
+                self.tcp_calls.fetch_add(1, Ordering::SeqCst);
+                let (client, mut server) = tokio::io::duplex(4096);
+                let ip = self.reply_ip;
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 2];
+                    if server.read_exact(&mut len_buf).await.is_ok() {
+                        let qlen = u16::from_be_bytes(len_buf) as usize;
+                        let mut q = vec![0u8; qlen];
+                        if server.read_exact(&mut q).await.is_ok() {
+                            let r = make_static_reply(&q, ip, 99);
+                            let _ = server.write_all(&(r.len() as u16).to_be_bytes()).await;
+                            let _ = server.write_all(&r).await;
+                        }
+                    }
+                });
+                Ok(Box::new(client))
+            }
+            async fn dial_udp(
+                &self,
+                _dst: &TargetAddr,
+                _meta: &SessionMetadata,
+            ) -> nebula_core::Result<Box<dyn PacketConn>> {
+                self.udp_calls.fetch_add(1, Ordering::SeqCst);
+                struct MockPc {
+                    reply_ip: IpAddr,
+                    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Packet>>,
+                    tx: tokio::sync::mpsc::Sender<Packet>,
+                }
+                #[async_trait]
+                impl PacketConn for MockPc {
+                    async fn recv_packet(&self) -> nebula_core::Result<Packet> {
+                        self.rx.lock().await.recv().await.ok_or_else(|| {
+                            nebula_core::NebulaError::Closed("mock pc closed".into())
+                        })
+                    }
+                    async fn send_packet(&self, packet: Packet) -> nebula_core::Result<()> {
+                        let r = make_static_reply(&packet.payload, self.reply_ip, 99);
+                        let _ = self
+                            .tx
+                            .send(Packet {
+                                src: Some(packet.dst.clone()),
+                                dst: packet.dst,
+                                payload: Bytes::from(r),
+                            })
+                            .await;
+                        Ok(())
+                    }
+                    fn local_addr(&self) -> Option<SocketAddr> {
+                        None
+                    }
+                    async fn close(&self) -> nebula_core::Result<()> {
+                        Ok(())
+                    }
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                Ok(Box::new(MockPc {
+                    reply_ip: self.reply_ip,
+                    rx: tokio::sync::Mutex::new(rx),
+                    tx,
+                }))
+            }
+        }
+
+        let mock_ob: Arc<dyn Outbound> = Arc::new(MockDnsOutbound {
+            tcp_calls: Arc::clone(&tcp_calls),
+            udp_calls: Arc::clone(&udp_calls),
+            reply_ip: cn_ip,
+        });
+        let p_cfg = DnsConfig {
+            enabled: true,
+            default_upstreams: vec!["tcp-proxied".into()],
+            upstreams: vec![
+                DnsUpstreamConfig {
+                    tag: "tcp-proxied".into(),
+                    kind: DnsUpstreamKind::Tcp {
+                        address: "192.0.2.53:53".parse().unwrap(),
+                    },
+                    dialer_proxy: Some("proxy-dns".into()),
+                    timeout_ms: 2000,
+                },
+                DnsUpstreamConfig {
+                    tag: "udp-proxied".into(),
+                    kind: DnsUpstreamKind::Udp {
+                        address: "192.0.2.53:53".parse().unwrap(),
+                    },
+                    dialer_proxy: Some("proxy-dns".into()),
+                    timeout_ms: 2000,
+                },
+            ],
+            ..DnsConfig::default()
+        };
+        let p_res = NebulaDnsResolver::from_config(&p_cfg, None).unwrap();
+        let ob_for_lookup = Arc::clone(&mock_ob);
+        p_res.attach_outbounds(Arc::new(move |tag| {
+            (tag == "proxy-dns").then(|| Arc::clone(&ob_for_lookup))
+        }));
+        let _ = p_res
+            .resolve_ips("via-proxy.test", ResolveStrategy::Ipv4Only)
+            .await
+            .unwrap();
+        assert_eq!(tcp_calls.load(Ordering::SeqCst), 1);
+
+        let slot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(move |tag: &str| {
+            (tag == "proxy-dns").then(|| Arc::clone(&mock_ob))
+        })
+            as OutboundLookupFn)));
+        let udp_up = build_upstream_with_dialer(&p_cfg.upstreams[1], None, slot).unwrap();
+        let udp_resp = udp_up
+            .exchange(&make_query("via-udp-proxy.test", RecordType::A))
+            .await
+            .unwrap();
+        assert_eq!(Message::from_vec(&udp_resp).unwrap().id(), 0x1234);
+        assert_eq!(udp_calls.load(Ordering::SeqCst), 1);
     }
 }

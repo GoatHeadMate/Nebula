@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use nebula_core::{Inbound, Result};
 use nebula_dns::{DnsServer, NebulaDnsResolver};
@@ -22,9 +23,19 @@ impl DnsInbound {
         listen: SocketAddr,
         enable_tcp: bool,
     ) -> Self {
+        Self::from_shared(tag, Arc::new(ArcSwap::from(resolver)), listen, enable_tcp)
+    }
+
+    /// Creates a hot-reloadable DNS inbound sharing an [`ArcSwap<NebulaDnsResolver>`].
+    pub fn from_shared(
+        tag: String,
+        resolver: Arc<ArcSwap<NebulaDnsResolver>>,
+        listen: SocketAddr,
+        enable_tcp: bool,
+    ) -> Self {
         Self {
             tag,
-            server: DnsServer::new(resolver, listen, enable_tcp),
+            server: DnsServer::from_shared(resolver, listen, enable_tcp),
         }
     }
 }

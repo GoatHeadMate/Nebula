@@ -275,28 +275,53 @@ pub fn decode_nrs(bytes: &[u8]) -> Result<CompiledRuleSet> {
     source.compile()
 }
 
-/// Parses a plain-text rule-set file supporting comments (`#`), `DOMAIN,`, `DOMAIN-SUFFIX,`,
-/// `DOMAIN-KEYWORD,`, `DOMAIN-REGEX,`, `+.domain`, `*.domain`, bare domains, and IP/CIDRs.
+/// Parses a plain-text or Clash/mihomo YAML `payload:` rule-set supporting comments (`#`),
+/// `DOMAIN,`, `DOMAIN-SUFFIX,`, `DOMAIN-KEYWORD,`, `DOMAIN-REGEX,`, `IP-CIDR,`, `IP-CIDR6,`,
+/// `+.domain`, `*.domain`, bare domains, and IP/CIDRs.
 pub fn parse_text_ruleset(text: &str, kind: RuleSetKind) -> Result<RuleSetSource> {
     let mut src = RuleSetSource::new(kind);
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+        let mut line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("//")
+            || line.eq_ignore_ascii_case("payload:")
+        {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("DOMAIN,") {
-            src.exact_domains.push(normalize_domain(rest));
-        } else if let Some(rest) = line.strip_prefix("DOMAIN-SUFFIX,") {
-            src.suffix_domains.push(normalize_domain(rest));
-        } else if let Some(rest) = line.strip_prefix("DOMAIN-KEYWORD,") {
-            src.keywords.push(rest.trim().to_ascii_lowercase());
-        } else if let Some(rest) = line.strip_prefix("DOMAIN-REGEX,") {
-            src.regexes.push(rest.trim().to_string());
-        } else if let Some(rest) = line
-            .strip_prefix("IP-CIDR,")
-            .or_else(|| line.strip_prefix("IP-CIDR6,"))
+        if let Some(after_dash) = line.strip_prefix("- ") {
+            line = after_dash.trim();
+        }
+        if (line.starts_with('\'') && line.ends_with('\'') && line.len() >= 2)
+            || (line.starts_with('"') && line.ends_with('"') && line.len() >= 2)
         {
+            line = line[1..line.len() - 1].trim();
+        }
+        if let Some(stripped) = line.strip_suffix(",no-resolve") {
+            line = stripped.trim();
+        } else if let Some(stripped) = line.strip_suffix(",no_resolve") {
+            line = stripped.trim();
+        }
+        if line.is_empty() {
+            continue;
+        }
+
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("DOMAIN,") {
+            src.exact_domains.push(normalize_domain(&line[7..]));
+        } else if upper.starts_with("DOMAIN-SUFFIX,") {
+            src.suffix_domains.push(normalize_domain(&line[14..]));
+        } else if upper.starts_with("DOMAIN-KEYWORD,") {
+            src.keywords.push(line[15..].trim().to_ascii_lowercase());
+        } else if upper.starts_with("DOMAIN-REGEX,") {
+            src.regexes.push(line[13..].trim().to_string());
+        } else if upper.starts_with("IP-CIDR,") {
+            let rest = &line[8..];
+            let cidr_str = rest.split(',').next().unwrap_or(rest).trim();
+            push_ipnet(&mut src, cidr_str)?;
+        } else if upper.starts_with("IP-CIDR6,") {
+            let rest = &line[9..];
             let cidr_str = rest.split(',').next().unwrap_or(rest).trim();
             push_ipnet(&mut src, cidr_str)?;
         } else if let Ok(net) = line.parse::<IpNet>() {

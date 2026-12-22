@@ -3,6 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
@@ -11,11 +12,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{NebulaDnsResolver, resolve_with_swr};
+use crate::engine::NebulaDnsResolver;
 
 /// Built-in DNS server answering `A`/`AAAA` (with optional Fake-IP) and forwarding other qtypes.
 pub struct DnsServer {
-    resolver: Arc<NebulaDnsResolver>,
+    resolver: Arc<ArcSwap<NebulaDnsResolver>>,
     listen: SocketAddr,
     enable_tcp: bool,
 }
@@ -23,6 +24,15 @@ pub struct DnsServer {
 impl DnsServer {
     /// Creates a new DNS server bound to `listen`.
     pub fn new(resolver: Arc<NebulaDnsResolver>, listen: SocketAddr, enable_tcp: bool) -> Self {
+        Self::from_shared(Arc::new(ArcSwap::from(resolver)), listen, enable_tcp)
+    }
+
+    /// Creates a hot-reloadable DNS server sharing an [`ArcSwap<NebulaDnsResolver>`].
+    pub fn from_shared(
+        resolver: Arc<ArcSwap<NebulaDnsResolver>>,
+        listen: SocketAddr,
+        enable_tcp: bool,
+    ) -> Self {
         Self {
             resolver,
             listen,
@@ -58,7 +68,7 @@ impl DnsServer {
                     res = udp.recv_from(&mut buf) => {
                         let Ok((n, peer)) = res else { continue };
                         let query = buf[..n].to_vec();
-                        let resolver = Arc::clone(&resolver_udp);
+                        let resolver = resolver_udp.load_full();
                         let sock = Arc::clone(&udp);
                         tokio::spawn(async move {
                             if let Ok(reply) = handle_dns_query(&resolver, &query).await {
@@ -79,7 +89,7 @@ impl DnsServer {
                         _ = cancel_tcp.cancelled() => break,
                         res = listener.accept() => {
                             let Ok((stream, _)) = res else { continue };
-                            let resolver = Arc::clone(&resolver_tcp);
+                            let resolver = resolver_tcp.load_full();
                             tokio::spawn(async move {
                                 let _ = handle_tcp_conn(resolver, stream).await;
                             });
@@ -138,6 +148,14 @@ pub async fn handle_dns_query(
     resp.set_recursion_available(true);
     resp.add_query(question.clone());
 
+    // 0. Respect global ipv6 = false for AAAA queries.
+    if qtype == RecordType::AAAA && !resolver.ipv6_enabled() {
+        resp.set_response_code(ResponseCode::NoError);
+        return resp
+            .to_vec()
+            .map_err(|e| NebulaError::Dns(format!("encode empty AAAA reply: {e}")));
+    }
+
     // 1. Static hosts always win.
     if let Some(host_ips) = resolver.lookup_host(&domain) {
         for ip in host_ips {
@@ -164,11 +182,11 @@ pub async fn handle_dns_query(
         }
     }
 
-    // 3. Normal upstream resolution with caching and SWR.
-    match resolve_with_swr(resolver, &domain, qtype).await {
-        Ok(ips) => {
+    // 3. Normal upstream resolution with caching, SWR, and real TTL.
+    match resolver.resolve_record_with_ttl(&domain, qtype).await {
+        Ok((ips, ttl)) => {
             for ip in ips {
-                push_ip_answer(&mut resp, question.name().clone(), ip, 60, qtype);
+                push_ip_answer(&mut resp, question.name().clone(), ip, ttl, qtype);
             }
             resp.set_response_code(ResponseCode::NoError);
         }

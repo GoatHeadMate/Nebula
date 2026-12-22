@@ -231,6 +231,21 @@ impl FakeIpPool {
         }
     }
 
+    /// Clears all allocated Fake-IP mappings and resets allocation cursors.
+    pub fn clear(&self) {
+        {
+            let mut s = self.v4_state.lock();
+            s.domain_to_ip.clear();
+            s.ip_to_domain.clear();
+            s.next_cursor = s.start;
+        }
+        if let Some(s) = self.v6_state.lock().as_mut() {
+            s.domain_to_ip.clear();
+            s.ip_to_domain.clear();
+            s.next_cursor = s.start;
+        }
+    }
+
     /// Atomically persists current mappings as JSON via temporary file and rename.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         let v4: Vec<(String, Ipv4Addr)> = self

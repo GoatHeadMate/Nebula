@@ -86,6 +86,8 @@ pub struct KernelConfig {
     pub geodata_dir: Option<PathBuf>,
     /// Default outbound or group tag for `global` mode and fallback.
     pub default_outbound: Option<String>,
+    /// Optional JSON file path persisting manual selector group choices across restarts/reloads.
+    pub store_selected: Option<PathBuf>,
 }
 
 impl Default for KernelConfig {
@@ -100,6 +102,7 @@ impl Default for KernelConfig {
             find_process_mode: FindProcessMode::Strict,
             geodata_dir: None,
             default_outbound: None,
+            store_selected: None,
         }
     }
 }
@@ -151,6 +154,9 @@ pub struct ApiConfig {
     pub cors_origins: Vec<String>,
     /// Enable WebSocket streaming endpoints.
     pub enable_ws: bool,
+    /// Enable Mihomo/Clash-compatible REST+WS adapter routes (MetaCubeXD / Yacd / Zashboard).
+    #[serde(default = "default_true")]
+    pub clash_compat: bool,
 }
 
 impl Default for ApiConfig {
@@ -161,6 +167,7 @@ impl Default for ApiConfig {
             secret: None,
             cors_origins: vec!["*".into()],
             enable_ws: true,
+            clash_compat: true,
         }
     }
 }
@@ -617,6 +624,8 @@ pub enum OutboundKind {
     Direct,
     /// Reject connection immediately.
     Reject,
+    /// Silently drop connection/packets (useful for QUIC/HTTP3 blocking).
+    RejectDrop,
     /// Route to built-in DNS engine.
     Dns,
     /// SOCKS5 upstream proxy.
@@ -795,6 +804,36 @@ pub enum OutboundKind {
         #[serde(default)]
         private_key_path: Option<PathBuf>,
     },
+    /// AnyTLS multiplexed padded TLS outbound.
+    #[serde(rename = "anytls")]
+    AnyTls {
+        /// Server hostname or IP.
+        server: String,
+        /// Server port.
+        port: u16,
+        /// Shared password (hashed with SHA-256 on wire).
+        password: String,
+        /// Interval in seconds to check idle pooled sessions.
+        #[serde(default = "default_anytls_idle_check")]
+        idle_session_check_interval_secs: u64,
+        /// Idle session timeout in seconds.
+        #[serde(default = "default_anytls_idle_timeout")]
+        idle_session_timeout_secs: u64,
+        /// Minimum idle pooled sessions to keep warm.
+        #[serde(default)]
+        min_idle_session: usize,
+        /// TLS settings.
+        #[serde(default)]
+        tls: TlsConfig,
+    },
+}
+
+fn default_anytls_idle_check() -> u64 {
+    30
+}
+
+fn default_anytls_idle_timeout() -> u64 {
+    30
 }
 
 fn default_vmess_cipher() -> String {

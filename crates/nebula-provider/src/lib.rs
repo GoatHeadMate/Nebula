@@ -38,18 +38,20 @@ mod tests {
             "trojan://pass@sg.example.com:443?sni=sg.example.com&type=ws&path=/tr#sg-trojan".into(),
             "hysteria2://hy2pw@us.example.com:8443?sni=us.example.com&obfs=salamander&obfs-password=obfs#us-hy2".into(),
             "tuic://11111111-2222-4333-8444-555555555555:tuicpw@de.example.com:9443?sni=de.example.com&alpn=h3&congestion_control=bbr#de-tuic".into(),
+            "anytls://atpw@uk.example.com:443?sni=uk.example.com&insecure=1#uk-anytls".into(),
         ]
         .join("\n");
 
         let sub_b64 = base64::engine::general_purpose::STANDARD.encode(lines.as_bytes());
         let parsed = parse_proxy_subscription(&sub_b64).unwrap();
-        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed.len(), 7);
         assert!(matches!(parsed[0].kind, OutboundKind::Shadowsocks { .. }));
         assert!(matches!(parsed[1].kind, OutboundKind::Vmess { .. }));
         assert!(matches!(parsed[2].kind, OutboundKind::Vless { .. }));
         assert!(matches!(parsed[3].kind, OutboundKind::Trojan { .. }));
         assert!(matches!(parsed[4].kind, OutboundKind::Hysteria2 { .. }));
         assert!(matches!(parsed[5].kind, OutboundKind::Tuic { .. }));
+        assert!(matches!(parsed[6].kind, OutboundKind::AnyTls { .. }));
     }
 
     #[test]
@@ -68,11 +70,20 @@ proxies:
     port: 443
     password: secret
     sni: hy2.example.com
+  - name: "Node-AnyTLS"
+    type: anytls
+    server: at.example.com
+    port: 443
+    password: secret
+    sni: at.example.com
+    skip-cert-verify: true
 "#;
         let out = parse_proxy_subscription(yaml).unwrap();
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 3);
         assert_eq!(out[0].tag, "Node-SS");
         assert_eq!(out[1].tag, "Node-Hy2");
+        assert_eq!(out[2].tag, "Node-AnyTLS");
+        assert!(matches!(out[2].kind, OutboundKind::AnyTls { .. }));
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! TCP/UDP socket dialers supporting `SO_MARK`, `SO_BINDTODEVICE`, happy-eyeballs racing,
 //! and outbound chaining via `dialer_proxy`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use nebula_core::{
     DnsResolver, NebulaError, Outbound, ProxyStream, ResolveStrategy, Result, SessionMetadata,
     TargetAddr,
 };
+use parking_lot::RwLock;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -50,7 +52,8 @@ impl DirectDialer {
         }
     }
 
-    async fn resolve_target(&self, dst: &TargetAddr) -> Result<Vec<SocketAddr>> {
+    /// Resolves `dst` into socket addresses using the configured Nebula DNS resolver or OS fallback.
+    pub async fn resolve_target(&self, dst: &TargetAddr) -> Result<Vec<SocketAddr>> {
         if let Some(ip) = dst.as_ip() {
             return Ok(vec![SocketAddr::new(ip, dst.port)]);
         }
@@ -118,6 +121,33 @@ impl DirectDialer {
         }
         Ok(stream)
     }
+
+    /// Binds a non-blocking `std::net::UdpSocket` applying Linux `SO_MARK` and `SO_BINDTODEVICE`.
+    pub fn bind_std_udp(&self, ipv4: bool) -> Result<std::net::UdpSocket> {
+        let domain = if ipv4 { Domain::IPV4 } else { Domain::IPV6 };
+        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_nonblocking(true)?;
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(mark) = self.routing_mark {
+                sock.set_mark(mark)?;
+            }
+            if let Some(iface) = &self.interface {
+                sock.bind_device(Some(iface.as_bytes()))?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self.routing_mark, &self.interface);
+        }
+        let bind_addr: SocketAddr = if ipv4 {
+            "0.0.0.0:0".parse().unwrap()
+        } else {
+            "[::]:0".parse().unwrap()
+        };
+        sock.bind(&bind_addr.into())?;
+        Ok(sock.into())
+    }
 }
 
 #[async_trait]
@@ -169,6 +199,38 @@ impl OutboundDialer {
 impl Dialer for OutboundDialer {
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
         self.upstream.dial_tcp(dst, meta).await
+    }
+}
+
+/// Shared late-bound map storing both static outbounds and built proxy groups.
+pub type OutboundMapSlot = Arc<RwLock<Option<Arc<HashMap<String, Arc<dyn Outbound>>>>>>;
+
+/// Dialer resolving a `dialer_proxy` tag lazily at dial time so outbounds can tunnel
+/// through proxy groups (`selector`, `url_test`, `fallback`, `load_balance`).
+pub struct LateOutboundDialer {
+    tag: String,
+    lookup: OutboundMapSlot,
+}
+
+impl LateOutboundDialer {
+    /// Creates a new late-binding outbound dialer referencing `tag`.
+    pub fn new(tag: String, lookup: OutboundMapSlot) -> Self {
+        Self { tag, lookup }
+    }
+}
+
+#[async_trait]
+impl Dialer for LateOutboundDialer {
+    async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
+        let upstream = self
+            .lookup
+            .read()
+            .as_ref()
+            .and_then(|map| map.get(&self.tag).cloned())
+            .ok_or_else(|| {
+                NebulaError::Route(format!("dialer_proxy target '{}' not resolved", self.tag))
+            })?;
+        upstream.dial_tcp(dst, meta).await
     }
 }
 

@@ -178,6 +178,22 @@ impl NebulaConfig {
         }
         detect_cycles(&group_edges, "group")?;
 
+        // 6b. Combined cycle detection across `outbound -> dialer_proxy` and `group -> members`.
+        let mut combined_graph: HashMap<String, Vec<String>> = HashMap::new();
+        for (src, dst) in &dialer_edges {
+            combined_graph
+                .entry(src.clone())
+                .or_default()
+                .push(dst.clone());
+        }
+        for group in &self.groups {
+            let entry = combined_graph.entry(group.tag.clone()).or_default();
+            for member in &group.members {
+                entry.push(member.clone());
+            }
+        }
+        detect_cycles(&combined_graph, "outbound/group")?;
+
         // 7. Rules and sub-rules validation & cycle detection.
         let mut sub_rule_edges: HashMap<String, Vec<String>> = HashMap::new();
         for rule in &self.rules {
@@ -251,7 +267,7 @@ fn validate_rule(
                 edges.push(name.clone());
             }
         }
-        RuleAction::Direct | RuleAction::Reject | RuleAction::Dns => {}
+        RuleAction::Direct | RuleAction::Reject | RuleAction::RejectDrop | RuleAction::Dns => {}
     }
     Ok(())
 }

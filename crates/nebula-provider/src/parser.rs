@@ -81,6 +81,7 @@ fn contains_uri_scheme(s: &str) -> bool {
         "hysteria2://",
         "hy2://",
         "tuic://",
+        "anytls://",
     ]
     .iter()
     .any(|p| s.contains(p))
@@ -177,6 +178,9 @@ fn parse_proxy_uri(uri: &str, fallback_idx: usize) -> Result<OutboundConfig> {
     }
     if let Some(rest) = uri.strip_prefix("tuic://") {
         return parse_tuic_uri(rest, fallback_idx);
+    }
+    if let Some(rest) = uri.strip_prefix("anytls://") {
+        return parse_anytls_uri(rest, fallback_idx);
     }
     Err(NebulaError::Config(format!(
         "unsupported proxy URI scheme: {uri}"
@@ -467,6 +471,40 @@ fn parse_tuic_uri(rest: &str, idx: usize) -> Result<OutboundConfig> {
     })
 }
 
+fn parse_anytls_uri(rest: &str, idx: usize) -> Result<OutboundConfig> {
+    let (main, tag) = split_fragment(rest);
+    let (addr_part, query_str) = main.split_once('?').unwrap_or((main, ""));
+    let (password, hostport) = addr_part
+        .split_once('@')
+        .ok_or_else(|| NebulaError::Config("invalid anytls:// URI".into()))?;
+    let (server, port) = parse_host_port(hostport)?;
+    let q = parse_query_map(query_str);
+    let insecure = matches!(
+        q.get("insecure")
+            .or_else(|| q.get("allowinsecure"))
+            .map(String::as_str),
+        Some("1") | Some("true")
+    );
+    Ok(OutboundConfig {
+        tag: tag.unwrap_or_else(|| format!("anytls-{idx}")),
+        common: OutboundCommon::default(),
+        kind: OutboundKind::AnyTls {
+            server,
+            port,
+            password: percent_decode(password),
+            idle_session_check_interval_secs: 30,
+            idle_session_timeout_secs: 30,
+            min_idle_session: 0,
+            tls: TlsConfig {
+                enabled: true,
+                server_name: q.get("sni").cloned(),
+                insecure,
+                ..TlsConfig::default()
+            },
+        },
+    })
+}
+
 fn parse_clash_yaml(raw: &str) -> Result<Vec<OutboundConfig>> {
     let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw)
         .map_err(|e| NebulaError::Config(format!("invalid Clash YAML provider: {e}")))?;
@@ -623,6 +661,33 @@ fn parse_clash_yaml(raw: &str) -> Result<Vec<OutboundConfig>> {
                 username: p.get("username").and_then(|v| v.as_str()).map(String::from),
                 password: p.get("password").and_then(|v| v.as_str()).map(String::from),
                 tls: TlsConfig::default(),
+            },
+            "anytls" => OutboundKind::AnyTls {
+                server,
+                port,
+                password: p
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                idle_session_check_interval_secs: p
+                    .get("idle-session-check-interval")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30),
+                idle_session_timeout_secs: p
+                    .get("idle-session-timeout")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30),
+                min_idle_session: p
+                    .get("min-idle-session")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize,
+                tls: TlsConfig {
+                    enabled: true,
+                    server_name: sni,
+                    insecure,
+                    ..TlsConfig::default()
+                },
             },
             _ => continue,
         };

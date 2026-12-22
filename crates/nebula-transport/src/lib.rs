@@ -12,7 +12,9 @@ pub mod ws;
 use nebula_config::{TlsConfig, TransportConfig};
 use nebula_core::{ProxyStream, Result, SessionMetadata, TargetAddr};
 
-pub use dialer::{Dialer, DirectDialer, OutboundDialer, bind_udp_socket};
+pub use dialer::{
+    Dialer, DirectDialer, LateOutboundDialer, OutboundDialer, OutboundMapSlot, bind_udp_socket,
+};
 pub use grpc::{GrpcProxyStream, connect_grpc, encode_grpc_bytes_frame};
 pub use httpupgrade::{PrefixedStream, connect_httpupgrade};
 pub use reality::{

@@ -1,13 +1,19 @@
 //! Linux TProxy (TCP/UDP) and Redirect (TCP) transparent proxy inbounds, plus an
 //! `nftables` + policy-routing rule generator.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nebula_core::{Inbound, NebulaError, Network, Result, SessionMetadata, TargetAddr};
+use bytes::Bytes;
+use nebula_core::{
+    Inbound, NebulaError, Network, Packet, PacketConn, Result, SessionMetadata, TargetAddr,
+};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::TcpListener;
+use tokio::io::Interest;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::handler::SessionHandler;
@@ -105,7 +111,18 @@ impl Inbound for TproxyInbound {
             let listener = bind_transparent_tcp(self.listen)?;
             let tag = self.tag.clone();
             let handler = Arc::clone(&self.handler);
-            let _udp_enabled = self.udp;
+
+            let udp_task = if self.udp {
+                let udp_sock = Arc::new(bind_transparent_udp(self.listen)?);
+                let udp_tag = self.tag.clone();
+                let udp_handler = Arc::clone(&self.handler);
+                let udp_cancel = cancel.clone();
+                Some(tokio::spawn(async move {
+                    run_tproxy_udp_loop(udp_tag, udp_sock, udp_handler, udp_cancel).await;
+                }))
+            } else {
+                None
+            };
 
             loop {
                 tokio::select! {
@@ -123,6 +140,9 @@ impl Inbound for TproxyInbound {
                         });
                     }
                 }
+            }
+            if let Some(t) = udp_task {
+                let _ = t.await;
             }
             Ok(())
         }
@@ -198,6 +218,314 @@ impl Inbound for RedirectInbound {
             ))
         }
     }
+}
+
+/// Decodes a raw `sockaddr_in` payload from `IP_ORIGDSTADDR` ancillary data.
+pub fn parse_orig_dst_v4(bytes: &[u8]) -> Option<SocketAddr> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let ip = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+    Some(SocketAddr::new(ip.into(), port))
+}
+
+/// Decodes a raw `sockaddr_in6` payload from `IPV6_ORIGDSTADDR` ancillary data.
+pub fn parse_orig_dst_v6(bytes: &[u8]) -> Option<SocketAddr> {
+    if bytes.len() < 24 {
+        return None;
+    }
+    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let mut octets = [0u8; 16];
+    octets.copy_from_slice(&bytes[8..24]);
+    let ip = Ipv6Addr::from(octets);
+    Some(SocketAddr::new(ip.into(), port))
+}
+
+/// Reply sender callback invoked by [`TproxyUdpPacketConn::send_packet`].
+pub type TproxyUdpReplyFn =
+    Arc<dyn Fn(SocketAddr, SocketAddr, Bytes) -> std::io::Result<()> + Send + Sync>;
+
+/// Per-client UDP `PacketConn` for Linux TProxy, spoofing original destination IP on replies.
+pub struct TproxyUdpPacketConn {
+    client_addr: SocketAddr,
+    rx: Mutex<mpsc::Receiver<Packet>>,
+    reply_fn: TproxyUdpReplyFn,
+    closed: tokio::sync::Notify,
+}
+
+impl TproxyUdpPacketConn {
+    /// Creates a new TProxy UDP packet connection backed by `rx` and `reply_fn`.
+    pub fn new(
+        client_addr: SocketAddr,
+        rx: mpsc::Receiver<Packet>,
+        reply_fn: TproxyUdpReplyFn,
+    ) -> Self {
+        Self {
+            client_addr,
+            rx: Mutex::new(rx),
+            reply_fn,
+            closed: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl PacketConn for TproxyUdpPacketConn {
+    async fn recv_packet(&self) -> Result<Packet> {
+        let mut guard = self.rx.lock().await;
+        tokio::select! {
+            _ = self.closed.notified() => Err(NebulaError::Closed("TProxy UDP session closed".into())),
+            pkt = guard.recv() => pkt.ok_or_else(|| NebulaError::Closed("TProxy UDP session closed".into())),
+        }
+    }
+
+    async fn send_packet(&self, packet: Packet) -> Result<()> {
+        let orig_dst = packet
+            .src
+            .as_ref()
+            .and_then(|s| s.as_ip().map(|ip| SocketAddr::new(ip, s.port)))
+            .or_else(|| {
+                packet
+                    .dst
+                    .as_ip()
+                    .map(|ip| SocketAddr::new(ip, packet.dst.port))
+            })
+            .ok_or_else(|| NebulaError::Protocol("TProxy UDP reply missing source IP".into()))?;
+        (self.reply_fn)(orig_dst, self.client_addr, packet.payload)?;
+        Ok(())
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        Some(self.client_addr)
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.closed.notify_waiters();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_tproxy_udp_loop(
+    tag: String,
+    sock: Arc<UdpSocket>,
+    handler: Arc<dyn SessionHandler>,
+    cancel: CancellationToken,
+) {
+    let mut sessions: HashMap<SocketAddr, mpsc::Sender<Packet>> = HashMap::new();
+    let mut buf = vec![0u8; 65535];
+    let reply_fn: TproxyUdpReplyFn = Arc::new(|orig_dst, client, payload| {
+        send_transparent_udp_reply(orig_dst, client, &payload)
+    });
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = recv_from_with_orig_dst(&sock, &mut buf) => {
+                let Ok((n, peer, orig_dst)) = res else { continue };
+                let payload = Bytes::copy_from_slice(&buf[..n]);
+                sessions.retain(|_, tx| !tx.is_closed());
+                let tx = sessions.entry(peer).or_insert_with(|| {
+                    let (in_tx, in_rx) = mpsc::channel(64);
+                    let pc = Box::new(TproxyUdpPacketConn::new(peer, in_rx, Arc::clone(&reply_fn)));
+                    let meta = SessionMetadata::new(
+                        &tag,
+                        "tproxy",
+                        Network::Udp,
+                        peer,
+                        TargetAddr::from_socket_addr(orig_dst),
+                    );
+                    let h = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let _ = h.handle_udp(pc, meta).await;
+                    });
+                    in_tx
+                });
+                let _ = tx.try_send(Packet {
+                    src: Some(TargetAddr::from_socket_addr(peer)),
+                    dst: TargetAddr::from_socket_addr(orig_dst),
+                    payload,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn bind_transparent_udp(listen: SocketAddr) -> Result<UdpSocket> {
+    use std::os::unix::io::AsRawFd;
+
+    const IP_TRANSPARENT: libc::c_int = 19;
+    const IPV6_TRANSPARENT: libc::c_int = 75;
+    const IP_RECVORIGDSTADDR: libc::c_int = 20;
+    const IPV6_RECVORIGDSTADDR: libc::c_int = 74;
+
+    let domain = if listen.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    let _ = sock.set_reuse_port(true);
+    sock.set_nonblocking(true)?;
+
+    let fd = sock.as_raw_fd();
+    let val: libc::c_int = 1;
+    let (level, trans_opt, orig_opt) = if listen.is_ipv4() {
+        (libc::SOL_IP, IP_TRANSPARENT, IP_RECVORIGDSTADDR)
+    } else {
+        (libc::SOL_IPV6, IPV6_TRANSPARENT, IPV6_RECVORIGDSTADDR)
+    };
+    for opt in [trans_opt, orig_opt] {
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                opt,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(NebulaError::Io(std::io::Error::last_os_error()));
+        }
+    }
+
+    sock.bind(&listen.into())?;
+    let std_udp: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_udp)?)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+async fn recv_from_with_orig_dst(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, SocketAddr)> {
+    use std::os::unix::io::AsRawFd;
+
+    const IP_ORIGDSTADDR: libc::c_int = 20;
+    const IPV6_ORIGDSTADDR: libc::c_int = 74;
+
+    let local_fallback = sock.local_addr()?;
+    sock.async_io(Interest::READABLE, || {
+        let fd = sock.as_raw_fd();
+        let mut src_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut cmsg_buf = [0u8; 128];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = (&mut src_storage as *mut libc::sockaddr_storage).cast();
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_buf.len();
+
+        let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let peer = sockaddr_storage_to_socket_addr(&src_storage).unwrap_or(local_fallback);
+        let mut orig_dst = local_fallback;
+
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                let hdr = &*cmsg;
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let data_len = (hdr.cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                let data = std::slice::from_raw_parts(data_ptr, data_len);
+                if hdr.cmsg_level == libc::SOL_IP && hdr.cmsg_type == IP_ORIGDSTADDR {
+                    if let Some(addr) = parse_orig_dst_v4(data) {
+                        orig_dst = addr;
+                    }
+                } else if hdr.cmsg_level == libc::SOL_IPV6
+                    && hdr.cmsg_type == IPV6_ORIGDSTADDR
+                    && let Some(addr) = parse_orig_dst_v6(data)
+                {
+                    orig_dst = addr;
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        Ok((n as usize, peer, orig_dst))
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn sockaddr_storage_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            let addr =
+                unsafe { &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            let port = u16::from_be(addr.sin_port);
+            Some(SocketAddr::new(ip.into(), port))
+        }
+        libc::AF_INET6 => {
+            let addr = unsafe {
+                &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+            };
+            let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
+            let port = u16::from_be(addr.sin6_port);
+            Some(SocketAddr::new(ip.into(), port))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn send_transparent_udp_reply(
+    orig_dst: SocketAddr,
+    client: SocketAddr,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    const IP_TRANSPARENT: libc::c_int = 19;
+    const IPV6_TRANSPARENT: libc::c_int = 75;
+
+    let domain = if orig_dst.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    let _ = sock.set_reuse_port(true);
+
+    let fd = sock.as_raw_fd();
+    let val: libc::c_int = 1;
+    let (level, optname) = if orig_dst.is_ipv4() {
+        (libc::SOL_IP, IP_TRANSPARENT)
+    } else {
+        (libc::SOL_IPV6, IPV6_TRANSPARENT)
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            optname,
+            (&val as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    sock.bind(&orig_dst.into())?;
+    sock.send_to(payload, &client.into())?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

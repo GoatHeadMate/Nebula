@@ -61,12 +61,17 @@ impl PacketTransport for ChannelTunTransport {
 }
 
 /// Generates `ip` shell commands to configure the Linux TUN address, MTU, and optional routes.
+///
+/// When `auto_route` and `strict_route` are both true, split default routes
+/// (`0.0.0.0/1` + `128.0.0.0/1`, and `::/1` + `8000::/1` if IPv6 is configured)
+/// are installed so traffic captures cleanly ahead of the system default route.
 pub fn configure_interface_commands(
     name: &str,
     ipv4_cidr: Ipv4Net,
     ipv6_cidr: Option<Ipv6Net>,
     mtu: u16,
     auto_route: bool,
+    strict_route: bool,
 ) -> Vec<Vec<String>> {
     let mut cmds = vec![
         vec![
@@ -103,20 +108,37 @@ pub fn configure_interface_commands(
         );
     }
     if auto_route {
-        cmds.push(vec![
-            "ip".into(),
-            "route".into(),
-            "replace".into(),
-            "default".into(),
-            "dev".into(),
-            name.into(),
-            "metric".into(),
-            "1".into(),
-        ]);
-        if ipv6_cidr.is_some() {
+        if strict_route {
+            for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
+                cmds.push(vec![
+                    "ip".into(),
+                    "route".into(),
+                    "replace".into(),
+                    prefix.into(),
+                    "dev".into(),
+                    name.into(),
+                    "metric".into(),
+                    "1".into(),
+                ]);
+            }
+            if ipv6_cidr.is_some() {
+                for prefix in ["::/1", "8000::/1"] {
+                    cmds.push(vec![
+                        "ip".into(),
+                        "-6".into(),
+                        "route".into(),
+                        "replace".into(),
+                        prefix.into(),
+                        "dev".into(),
+                        name.into(),
+                        "metric".into(),
+                        "1".into(),
+                    ]);
+                }
+            }
+        } else {
             cmds.push(vec![
                 "ip".into(),
-                "-6".into(),
                 "route".into(),
                 "replace".into(),
                 "default".into(),
@@ -125,6 +147,77 @@ pub fn configure_interface_commands(
                 "metric".into(),
                 "1".into(),
             ]);
+            if ipv6_cidr.is_some() {
+                cmds.push(vec![
+                    "ip".into(),
+                    "-6".into(),
+                    "route".into(),
+                    "replace".into(),
+                    "default".into(),
+                    "dev".into(),
+                    name.into(),
+                    "metric".into(),
+                    "1".into(),
+                ]);
+            }
+        }
+    }
+    cmds
+}
+
+/// Generates best-effort `ip route del` commands to tear down routes installed by [`configure_interface_commands`].
+pub fn teardown_interface_commands(
+    name: &str,
+    ipv6_cidr: Option<Ipv6Net>,
+    auto_route: bool,
+    strict_route: bool,
+) -> Vec<Vec<String>> {
+    let mut cmds = Vec::new();
+    if auto_route {
+        if strict_route {
+            for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
+                cmds.push(vec![
+                    "ip".into(),
+                    "route".into(),
+                    "del".into(),
+                    prefix.into(),
+                    "dev".into(),
+                    name.into(),
+                ]);
+            }
+            if ipv6_cidr.is_some() {
+                for prefix in ["::/1", "8000::/1"] {
+                    cmds.push(vec![
+                        "ip".into(),
+                        "-6".into(),
+                        "route".into(),
+                        "del".into(),
+                        prefix.into(),
+                        "dev".into(),
+                        name.into(),
+                    ]);
+                }
+            }
+        } else {
+            cmds.push(vec![
+                "ip".into(),
+                "route".into(),
+                "del".into(),
+                "default".into(),
+                "dev".into(),
+                name.into(),
+            ]);
+            if ipv6_cidr.is_some() {
+                cmds.push(vec![
+                    "ip".into(),
+                    "-6".into(),
+                    "route".into(),
+                    "del".into(),
+                    "default".into(),
+                    "dev".into(),
+                    name.into(),
+                ]);
+            }
         }
     }
     cmds

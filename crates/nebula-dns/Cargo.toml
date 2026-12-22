@@ -7,6 +7,7 @@ license.workspace = true
 description = "Built-in UDP/TCP/DoT/DoH/DoQ DNS resolver, server, cache, and Fake-IP allocator for Nebula"
 
 [dependencies]
+arc-swap.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true

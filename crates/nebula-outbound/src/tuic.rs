@@ -16,6 +16,7 @@ use nebula_core::{
     TargetAddr,
 };
 use nebula_dns::build_tls_client_config;
+use nebula_transport::DirectDialer;
 use parking_lot::Mutex;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
@@ -61,6 +62,7 @@ pub struct TuicOutbound {
     reduce_rtt: bool,
     tls: TlsConfig,
     udp: bool,
+    dialer: DirectDialer,
     conn: tokio::sync::Mutex<Option<Connection>>,
     next_assoc_id: AtomicU16,
 }
@@ -78,6 +80,7 @@ impl TuicOutbound {
         reduce_rtt: bool,
         tls: TlsConfig,
         udp: bool,
+        dialer: DirectDialer,
     ) -> Result<Self> {
         let uuid = Uuid::parse_str(uuid_str.trim())
             .map_err(|e| NebulaError::Config(format!("invalid TUIC UUID '{uuid_str}': {e}")))?;
@@ -91,6 +94,7 @@ impl TuicOutbound {
             reduce_rtt,
             tls,
             udp,
+            dialer,
             conn: tokio::sync::Mutex::new(None),
             next_assoc_id: AtomicU16::new(1),
         })
@@ -104,7 +108,13 @@ impl TuicOutbound {
             return Ok(existing.clone());
         }
 
-        let server_addr = resolve_socket_addr(&self.server).await?;
+        let server_addr = self
+            .dialer
+            .resolve_target(&self.server)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NebulaError::Dns(format!("no address for {}", self.server)))?;
         let sni = self
             .tls
             .server_name
@@ -149,12 +159,13 @@ impl TuicOutbound {
         }
         client_cfg.transport_config(Arc::new(transport));
 
-        let bind_addr: SocketAddr = if server_addr.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
-        };
-        let mut endpoint = Endpoint::client(bind_addr)?;
+        let std_sock = self.dialer.bind_std_udp(server_addr.is_ipv4())?;
+        let mut endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            std_sock,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         endpoint.set_default_client_config(client_cfg);
 
         let conn = endpoint
@@ -477,19 +488,6 @@ pub fn decode_tuic_addr(buf: &[u8]) -> Result<(Option<TargetAddr>, usize)> {
     }
 }
 
-async fn resolve_socket_addr(target: &TargetAddr) -> Result<SocketAddr> {
-    if let Some(ip) = target.as_ip() {
-        return Ok(SocketAddr::new(ip, target.port));
-    }
-    let dom = target
-        .as_domain()
-        .ok_or_else(|| NebulaError::Protocol("missing TUIC server host".into()))?;
-    tokio::net::lookup_host((dom, target.port))
-        .await?
-        .next()
-        .ok_or_else(|| NebulaError::Dns(format!("no IP for TUIC server {dom}")))
-}
-
 #[cfg(test)]
 mod tests {
     use nebula_core::Network;
@@ -590,6 +588,7 @@ mod tests {
                     ..TlsConfig::default()
                 },
                 true,
+                DirectDialer::new(None, None, None, false, Duration::from_secs(3)),
             )
             .unwrap();
             let dst = TargetAddr::from_domain("example.com", 443);

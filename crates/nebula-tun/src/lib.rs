@@ -18,6 +18,7 @@ use tracing::info;
 pub use device::LinuxTunDevice;
 pub use device::{
     ChannelTunTransport, PacketTransport, configure_interface_commands, peek_packet_dst_ip,
+    teardown_interface_commands,
 };
 pub use stack::run_tun_stack;
 
@@ -29,11 +30,13 @@ pub struct TunInbound {
     ipv6_cidr: Option<Ipv6Net>,
     mtu: u16,
     auto_route: bool,
+    strict_route: bool,
     handler: Arc<dyn SessionHandler>,
 }
 
 impl TunInbound {
     /// Creates a new TUN inbound.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tag: String,
         interface_name: String,
@@ -41,6 +44,7 @@ impl TunInbound {
         ipv6_cidr: Option<Ipv6Net>,
         mtu: u16,
         auto_route: bool,
+        strict_route: bool,
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
         Self {
@@ -50,6 +54,7 @@ impl TunInbound {
             ipv6_cidr,
             mtu,
             auto_route,
+            strict_route,
             handler,
         }
     }
@@ -62,6 +67,17 @@ impl TunInbound {
             self.ipv6_cidr,
             self.mtu,
             self.auto_route,
+            self.strict_route,
+        )
+    }
+
+    /// Returns the best-effort shell commands to remove routes installed by [`Self::setup_commands`].
+    pub fn teardown_commands(&self) -> Vec<Vec<String>> {
+        teardown_interface_commands(
+            &self.interface_name,
+            self.ipv6_cidr,
+            self.auto_route,
+            self.strict_route,
         )
     }
 }
@@ -88,14 +104,22 @@ impl Inbound for TunInbound {
                     }
                 }
             }
-            run_tun_stack(
+            let res = run_tun_stack(
                 self.tag.clone(),
                 dev,
                 self.mtu,
                 Arc::clone(&self.handler),
                 cancel,
             )
-            .await
+            .await;
+            if self.auto_route {
+                for cmd in self.teardown_commands() {
+                    if let Some((bin, args)) = cmd.split_first() {
+                        let _ = std::process::Command::new(bin).args(args).status();
+                    }
+                }
+            }
+            res
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -277,5 +301,112 @@ mod tests {
         let _ = srv.await;
         assert_eq!(tcp_got, b"tun-tcp-any-ip");
         assert_eq!(udp_got, b"tun-udp-any-ip");
+    }
+
+    #[test]
+    fn tun_strict_route_and_teardown_commands() {
+        let up = configure_interface_commands(
+            "nebula0",
+            "198.19.0.1/30".parse().unwrap(),
+            Some("fd00::1/126".parse().unwrap()),
+            1500,
+            true,
+            true,
+        );
+        let flat: Vec<String> = up.iter().map(|c| c.join(" ")).collect();
+        assert!(flat.iter().any(|s| s.contains("0.0.0.0/1")));
+        assert!(flat.iter().any(|s| s.contains("128.0.0.0/1")));
+        assert!(flat.iter().any(|s| s.contains("::/1")));
+        assert!(flat.iter().any(|s| s.contains("8000::/1")));
+
+        let down = teardown_interface_commands(
+            "nebula0",
+            Some("fd00::1/126".parse().unwrap()),
+            true,
+            true,
+        );
+        let flat_down: Vec<String> = down.iter().map(|c| c.join(" ")).collect();
+        assert!(flat_down.iter().any(|s| s.contains("del 0.0.0.0/1")));
+        assert!(flat_down.iter().any(|s| s.contains("del 8000::/1")));
+    }
+
+    #[tokio::test]
+    async fn tun_stack_large_tcp_stream_backpressure() {
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(64);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let srv = tokio::spawn(run_tun_stack(
+            "tun-big".into(),
+            stack_dev,
+            1500,
+            Arc::new(EchoHandler),
+            c2,
+        ));
+
+        let mut dev = TestDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::now(),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut tcp = smol_tcp::Socket::new(
+            smol_tcp::SocketBuffer::new(vec![0u8; 65535]),
+            smol_tcp::SocketBuffer::new(vec![0u8; 65535]),
+        );
+        tcp.connect(
+            iface.context(),
+            (IpAddress::v4(93, 184, 216, 34), 80),
+            50010,
+        )
+        .unwrap();
+        let th = sockets.add(tcp);
+
+        let payload: Vec<u8> = (0..128 * 1024usize).map(|i| (i % 251) as u8).collect();
+        let mut sent = 0usize;
+        let mut got = Vec::with_capacity(payload.len());
+
+        for _ in 0..2000 {
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            let ts = sockets.get_mut::<smol_tcp::Socket>(th);
+            if ts.can_send() && sent < payload.len() {
+                if let Ok(n) = ts.send_slice(&payload[sent..]) {
+                    sent += n;
+                }
+            }
+            if ts.can_recv() {
+                let mut tmp = [0u8; 4096];
+                if let Ok(n) = ts.recv_slice(&mut tmp) {
+                    got.extend_from_slice(&tmp[..n]);
+                }
+            }
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            while let Some(pkt) = dev.tx.pop_front() {
+                client_dev.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(2), client_dev.recv_packet()).await
+            {
+                dev.rx.push_back(pkt);
+            }
+            if got.len() == payload.len() {
+                break;
+            }
+        }
+
+        cancel.cancel();
+        let _ = srv.await;
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got, payload);
     }
 }

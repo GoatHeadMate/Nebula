@@ -68,6 +68,46 @@ mod tests {
             parse_shorthand_rule("and(network:tcp, not(port:8000-9000)) -> sub_rule:alt").unwrap();
         assert!(matches!(r3.matcher, RuleMatcher::And(_)));
         assert_eq!(r3.action, RuleAction::SubRule("alt".into()));
+
+        let r4 = parse_shorthand_rule("and(network:udp, port:443) -> REJECT-DROP").unwrap();
+        assert_eq!(r4.action, RuleAction::RejectDrop);
+        assert_eq!(r4.action.to_string(), "reject_drop");
+    }
+
+    #[test]
+    fn anytls_and_combined_group_dialer_proxy_cycle() {
+        let anytls_toml = r#"
+[kernel]
+store_selected = "/tmp/nebula-selected.json"
+
+[api]
+clash_compat = true
+
+[[outbounds]]
+tag = "at1"
+type = "anytls"
+server = "example.com"
+port = 443
+password = "secret"
+"#;
+        let (cfg, _) = load_from_str(anytls_toml, ConfigFormat::Toml, empty_env).unwrap();
+        assert!(matches!(cfg.outbounds[0].kind, OutboundKind::AnyTls { .. }));
+        assert!(cfg.api.clash_compat);
+        assert!(cfg.kernel.store_selected.is_some());
+
+        let cross_cycle = r#"
+[[outbounds]]
+tag = "node"
+type = "direct"
+dialer_proxy = "g_outer"
+
+[[groups]]
+tag = "g_outer"
+type = "selector"
+members = ["node"]
+"#;
+        let err = load_from_str(cross_cycle, ConfigFormat::Toml, empty_env).unwrap_err();
+        assert!(err.to_string().contains("cycle"), "got: {err}");
     }
 
     #[test]

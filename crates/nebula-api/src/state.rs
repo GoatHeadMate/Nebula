@@ -80,6 +80,30 @@ pub struct RuleSummary {
     pub no_resolve: bool,
 }
 
+/// Provider metadata returned by `GET /v1/providers` and Clash `/providers/*`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    /// Unique provider tag.
+    pub tag: String,
+    /// Provider kind (`"proxy"` or `"rule"`).
+    pub kind: String,
+    /// Source URL or local file path.
+    pub source: String,
+    /// Number of loaded proxies or rule-set items (`1` if rule-set loaded).
+    pub count: usize,
+    /// Unix timestamp in seconds when last refreshed, if known.
+    pub last_updated_unix: Option<u64>,
+}
+
+/// Memory usage snapshot returned by `GET /v1/memory` and Clash `/memory`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryInfo {
+    /// Resident set size in bytes (from `/proc/self/status` on Linux).
+    pub rss_bytes: u64,
+    /// Number of active tracked connections.
+    pub active_connections: usize,
+}
+
 /// Decoupled control-plane interface implemented by `nebula-runtime::NebulaKernel`.
 #[async_trait]
 pub trait ControlPlane: Send + Sync {
@@ -118,8 +142,23 @@ pub trait ControlPlane: Send + Sync {
     async fn dns_query(&self, name: &str, rtype: &str) -> Result<Vec<String>>;
     /// Flushes the built-in DNS cache.
     fn dns_flush(&self);
+    /// Clears the Fake-IP pool mappings.
+    fn dns_flush_fakeip(&self);
+    /// Switches the active kernel routing mode (`rule`, `global`, `direct`) at runtime.
+    fn set_mode(&self, mode: KernelMode);
+    /// Tests delay of a single outbound or group tag.
+    async fn test_outbound(
+        &self,
+        tag: &str,
+        url: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Option<u64>>;
+    /// Lists configured proxy and rule providers with load status.
+    fn list_providers(&self) -> Vec<ProviderInfo>;
     /// Refreshes external proxy and rule-set providers.
     async fn refresh_providers(&self) -> Result<serde_json::Value>;
+    /// Returns current process memory usage snapshot.
+    fn memory_info(&self) -> MemoryInfo;
     /// Returns the shared connection tracker for WebSocket streaming.
     fn tracker(&self) -> Arc<ConnTracker>;
     /// Subscribes to live kernel log entries.

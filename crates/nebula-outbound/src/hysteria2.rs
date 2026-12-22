@@ -19,6 +19,7 @@ use nebula_core::{
     NebulaError, Outbound, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
 };
 use nebula_dns::build_tls_client_config;
+use nebula_transport::DirectDialer;
 use parking_lot::Mutex;
 use quinn::congestion::{Controller, ControllerFactory};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -281,6 +282,7 @@ pub struct Hysteria2Outbound {
     obfs_password: Option<String>,
     tls: TlsConfig,
     udp: bool,
+    dialer: DirectDialer,
     conn: tokio::sync::Mutex<Option<Connection>>,
     next_session_id: AtomicU32,
 }
@@ -297,6 +299,7 @@ impl Hysteria2Outbound {
         obfs_password: Option<String>,
         tls: TlsConfig,
         udp: bool,
+        dialer: DirectDialer,
     ) -> Self {
         Self {
             tag: tag.into(),
@@ -307,6 +310,7 @@ impl Hysteria2Outbound {
             obfs_password,
             tls,
             udp,
+            dialer,
             conn: tokio::sync::Mutex::new(None),
             next_session_id: AtomicU32::new(1),
         }
@@ -320,7 +324,13 @@ impl Hysteria2Outbound {
             return Ok(existing.clone());
         }
 
-        let server_addr = resolve_socket_addr(&self.server).await?;
+        let server_addr = self
+            .dialer
+            .resolve_target(&self.server)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NebulaError::Dns(format!("no address for {}", self.server)))?;
         let sni = self
             .tls
             .server_name
@@ -348,15 +358,9 @@ impl Hysteria2Outbound {
         }
         client_cfg.transport_config(Arc::new(transport));
 
-        let bind_addr: SocketAddr = if server_addr.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
-        };
-
+        let std_sock = self.dialer.bind_std_udp(server_addr.is_ipv4())?;
+        let runtime = Arc::new(TokioRuntime);
         let mut endpoint = if let Some(obfs_pw) = &self.obfs_password {
-            let std_sock = std::net::UdpSocket::bind(bind_addr)?;
-            let runtime = Arc::new(TokioRuntime);
             let inner_sock = runtime.wrap_udp_socket(std_sock)?;
             let obfs_sock = Arc::new(SalamanderUdpSocket::new(
                 inner_sock,
@@ -369,7 +373,7 @@ impl Hysteria2Outbound {
                 runtime,
             )?
         } else {
-            Endpoint::client(bind_addr)?
+            Endpoint::new(quinn::EndpointConfig::default(), None, std_sock, runtime)?
         };
         endpoint.set_default_client_config(client_cfg);
 
@@ -744,19 +748,6 @@ async fn read_quic_varint(recv: &mut RecvStream) -> Result<u64> {
     Ok(val)
 }
 
-async fn resolve_socket_addr(target: &TargetAddr) -> Result<SocketAddr> {
-    if let Some(ip) = target.as_ip() {
-        return Ok(SocketAddr::new(ip, target.port));
-    }
-    let dom = target
-        .as_domain()
-        .ok_or_else(|| NebulaError::Protocol("missing Hysteria2 server host".into()))?;
-    tokio::net::lookup_host((dom, target.port))
-        .await?
-        .next()
-        .ok_or_else(|| NebulaError::Dns(format!("no IP for Hysteria2 server {dom}")))
-}
-
 #[cfg(test)]
 mod tests {
     use nebula_core::Network;
@@ -875,6 +866,7 @@ mod tests {
                 ..TlsConfig::default()
             },
             true,
+            DirectDialer::new(None, None, None, false, Duration::from_secs(3)),
         );
         let dst = TargetAddr::from_domain("example.com", 443);
         let meta = SessionMetadata::new(

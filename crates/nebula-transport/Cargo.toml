@@ -20,6 +20,7 @@ http.workspace = true
 nebula-config.workspace = true
 nebula-core.workspace = true
 nebula-dns.workspace = true
+parking_lot.workspace = true
 rand.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true

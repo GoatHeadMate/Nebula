@@ -15,7 +15,10 @@ pub use handler::SessionHandler;
 pub use http::{HttpInbound, handle_http_stream};
 pub use mixed::MixedInbound;
 pub use socks5::{Socks5Inbound, handle_socks5_stream};
-pub use tproxy::{RedirectInbound, TproxyInbound, generate_tproxy_nftables};
+pub use tproxy::{
+    RedirectInbound, TproxyInbound, TproxyUdpPacketConn, TproxyUdpReplyFn,
+    generate_tproxy_nftables, parse_orig_dst_v4, parse_orig_dst_v6,
+};
 pub use tunnel::TunnelInbound;
 
 #[cfg(test)]
@@ -117,5 +120,67 @@ mod tests {
         assert!(nft.contains("198.18.0.0/15"));
         assert!(nft.contains("meta mark 0xff return"));
         assert!(nft.contains("table 100"));
+    }
+
+    #[tokio::test]
+    async fn tproxy_orig_dst_parsers_and_udp_packet_conn() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        use bytes::Bytes;
+        use nebula_core::{Packet, TargetAddr};
+
+        // IPv4 sockaddr_in layout: family(2), port BE(2), addr(4), zero(8)
+        let mut raw_v4 = [0u8; 16];
+        raw_v4[0..2].copy_from_slice(&2u16.to_ne_bytes());
+        raw_v4[2..4].copy_from_slice(&5353u16.to_be_bytes());
+        raw_v4[4..8].copy_from_slice(&[203, 0, 113, 9]);
+        assert_eq!(
+            parse_orig_dst_v4(&raw_v4),
+            Some(SocketAddr::new(Ipv4Addr::new(203, 0, 113, 9).into(), 5353))
+        );
+
+        // IPv6 sockaddr_in6 layout: family(2), port BE(2), flowinfo(4), addr(16), scope(4)
+        let mut raw_v6 = [0u8; 28];
+        raw_v6[0..2].copy_from_slice(&10u16.to_ne_bytes());
+        raw_v6[2..4].copy_from_slice(&443u16.to_be_bytes());
+        let v6_ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 42);
+        raw_v6[8..24].copy_from_slice(&v6_ip.octets());
+        assert_eq!(
+            parse_orig_dst_v6(&raw_v6),
+            Some(SocketAddr::new(v6_ip.into(), 443))
+        );
+
+        // TproxyUdpPacketConn bidirectional test without CAP_NET_ADMIN
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_cb = Arc::clone(&captured);
+        let reply_fn: TproxyUdpReplyFn = Arc::new(move |orig, cli, data| {
+            cap_cb.lock().unwrap().push((orig, cli, data));
+            Ok(())
+        });
+        let client_addr: SocketAddr = "198.19.0.2:40001".parse().unwrap();
+        let orig_dst: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let pc = TproxyUdpPacketConn::new(client_addr, rx, reply_fn);
+        tx.send(Packet {
+            src: Some(TargetAddr::from_socket_addr(client_addr)),
+            dst: TargetAddr::from_socket_addr(orig_dst),
+            payload: Bytes::from_static(b"q"),
+        })
+        .await
+        .unwrap();
+        let pkt = pc.recv_packet().await.unwrap();
+        assert_eq!(&pkt.payload[..], b"q");
+        pc.send_packet(Packet {
+            src: Some(TargetAddr::from_socket_addr(orig_dst)),
+            dst: TargetAddr::from_socket_addr(client_addr),
+            payload: Bytes::from_static(b"a"),
+        })
+        .await
+        .unwrap();
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, orig_dst);
+        assert_eq!(sent[0].1, client_addr);
+        assert_eq!(&sent[0].2[..], b"a");
     }
 }

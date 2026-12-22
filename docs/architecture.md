@@ -18,22 +18,23 @@ KernelSessionHandler (nebula-runtime)
   └── 6. Metered Bidirectional Relay (nebula-core::copy_bidirectional_counted)
         │
         ▼
-Outbound Protocol (Direct, Reject, DNS, SOCKS5, HTTP, SS/2022, Trojan, VMess,
-                   VLESS+Vision, Hysteria2, TUIC v5, WireGuard+smoltcp, SSH)
+Outbound Protocol (Direct, Reject, RejectDrop, DNS, SOCKS5, HTTP, SS/2022, Trojan, VMess,
+                   VLESS+Vision, Hysteria2, TUIC v5, WireGuard+smoltcp, SSH, AnyTLS)
         │
         ▼
-Transport Stack (nebula-transport: dialer_proxy -> TLS / REALITY -> WS / HTTPUpgrade / gRPC)
+Transport Stack (nebula-transport: dialer_proxy [outbound or group] -> TLS / REALITY -> WS / HTTPUpgrade / gRPC)
 ```
 
 ## Hot-Reload & Zero-Downtime State Swapping
 
-All mutable kernel configuration (`config`, `dns`, `sniffer`, `router`, `outbounds`, `groups`) is compiled into an immutable `RuntimeState` and stored inside an `Arc<ArcSwap<RuntimeState>>`.
+All mutable kernel configuration (`config`, `dns`, `sniffer`, `router`, `outbounds`, `groups`) is compiled into an immutable `RuntimeState` and stored inside an `Arc<ArcSwap<RuntimeState>>` (with a synchronized `Arc<ArcSwap<NebulaDnsResolver>>` shared by `DnsServer` and `DnsInbound`).
 
 When reloading via `POST /v1/config/reload` or `SIGHUP`:
-1. The candidate config is parsed, env-interpolated, and strictly validated (including 3-color DFS cycle detection across groups, `dialer_proxy` chains, and `sub_rules`).
-2. A brand-new `RuntimeState` is compiled completely out-of-band.
-3. On success, `ArcSwap::store` atomically publishes the new state for all subsequent sessions while in-flight sessions continue safely on their existing `Arc<RuntimeState>`.
-4. On any error, the previous active state remains completely untouched.
+1. The candidate config is parsed, env-interpolated, and strictly validated (including combined 3-color DFS cycle detection across groups, `dialer_proxy` chains, and `sub_rules`).
+2. A brand-new `RuntimeState` is compiled completely out-of-band (with GeoIP MMDB + `geosite.dat` protobuf loaded before DNS construction so GeoIP fallback filtering works immediately).
+3. Manual `selector` group selections are preserved across reloads and optionally persisted to `kernel.store_selected`, while Fake-IP mappings are saved to disk.
+4. On success, `ArcSwap::store` atomically publishes the new state for all subsequent sessions while in-flight sessions continue safely on their existing `Arc<RuntimeState>`.
+5. On any error, the previous active state remains completely untouched.
 
 ## Safety & Pure-Rust Design
 
@@ -41,4 +42,4 @@ When reloading via `POST /v1/config/reload` or `SIGHUP`:
 - `#![forbid(unsafe_code)]` across 12 of the 14 crates.
 - Strictly isolated minimal `unsafe` blocks only where Linux kernel syscalls require it:
   - `nebula-tun/src/device.rs`: `TUNSETIFF` ioctl & `O_NONBLOCK` fcntl on `/dev/net/tun`.
-  - `nebula-inbound/src/tproxy.rs`: `IP_TRANSPARENT` setsockopt & `SO_ORIGINAL_DST` getsockopt.
+  - `nebula-inbound/src/tproxy.rs`: `IP_TRANSPARENT`/`IPV6_TRANSPARENT`, `IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR`, `recvmsg` ancillary decoding, & `SO_ORIGINAL_DST` getsockopt.

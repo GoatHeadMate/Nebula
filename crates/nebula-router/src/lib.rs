@@ -226,4 +226,138 @@ tls_check = [
         assert!(info.name.is_some());
         assert!(info.path.is_some());
     }
+
+    fn pb_encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_encode_ld(field: u64, data: &[u8], out: &mut Vec<u8>) {
+        pb_encode_varint((field << 3) | 2, out);
+        pb_encode_varint(data.len() as u64, out);
+        out.extend_from_slice(data);
+    }
+
+    fn pb_encode_domain(dtype: u64, value: &str, attr: Option<&str>) -> Vec<u8> {
+        let mut msg = Vec::new();
+        pb_encode_varint(1 << 3, &mut msg);
+        pb_encode_varint(dtype, &mut msg);
+        pb_encode_ld(2, value.as_bytes(), &mut msg);
+        if let Some(a) = attr {
+            let mut ab = Vec::new();
+            pb_encode_ld(1, a.as_bytes(), &mut ab);
+            pb_encode_ld(3, &ab, &mut msg);
+        }
+        msg
+    }
+
+    #[test]
+    fn geosite_dat_protobuf_decode_with_attributes() {
+        let mut entry = Vec::new();
+        pb_encode_ld(1, b"GOOGLE", &mut entry);
+        pb_encode_ld(2, &pb_encode_domain(0, "googlevideo", None), &mut entry);
+        pb_encode_ld(
+            2,
+            &pb_encode_domain(1, r"^api-\d+\.g\.co$", None),
+            &mut entry,
+        );
+        pb_encode_ld(2, &pb_encode_domain(2, "google.com", None), &mut entry);
+        pb_encode_ld(
+            2,
+            &pb_encode_domain(3, "exact.google.cn", Some("cn")),
+            &mut entry,
+        );
+
+        let mut list = Vec::new();
+        pb_encode_ld(1, &entry, &mut list);
+
+        let db = GeoSiteDb::from_dat_bytes(&list).unwrap();
+        assert!(db.matches("google", "sub.googlevideo.com"));
+        assert!(db.matches("google", "api-7.g.co"));
+        assert!(db.matches("google", "mail.google.com"));
+        assert!(db.matches("google", "exact.google.cn"));
+        assert!(db.matches("google@cn", "exact.google.cn"));
+        assert!(!db.matches("google@cn", "mail.google.com"));
+    }
+
+    #[test]
+    fn clash_yaml_payload_ruleset_parsing() {
+        let yaml = r#"
+payload:
+  - '+.openai.com'
+  - "DOMAIN-SUFFIX,anthropic.com"
+  - 'domain-keyword,gemini'
+  - 'IP-CIDR,198.51.100.0/24,no-resolve'
+  - 'IP-CIDR6,2001:db8::/32,no-resolve'
+"#;
+        let compiled = parse_text_ruleset(yaml, RuleSetKind::Mixed)
+            .unwrap()
+            .compile()
+            .unwrap();
+        assert!(compiled.matches_domain("api.openai.com"));
+        assert!(compiled.matches_domain("claude.anthropic.com"));
+        assert!(compiled.matches_domain("my-gemini.dev"));
+        assert!(compiled.matches_ip("198.51.100.42".parse().unwrap()));
+        assert!(compiled.matches_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn router_live_mode_switching() {
+        use nebula_config::KernelMode;
+
+        let cfg_toml = r#"
+rules = ["match_all -> reject"]
+
+[kernel]
+mode = "rule"
+default_outbound = "proxy"
+
+[[outbounds]]
+tag = "proxy"
+type = "direct"
+"#;
+        let (cfg, _) = load_from_str(cfg_toml, ConfigFormat::Toml, |_| None).unwrap();
+        let router = CompiledRouter::compile(&cfg, HashMap::new(), None, None).unwrap();
+        let q = ExplainQuery {
+            host: TargetAddr::from_domain("example.com", 443),
+            network: Network::Tcp,
+            src_ip: None,
+            src_port: None,
+            inbound: None,
+            process_name: None,
+            process_path: None,
+            uid: None,
+            sniffed_protocol: None,
+        };
+        assert_eq!(
+            router.explain(&q, None).await.unwrap().action,
+            RuleAction::Reject
+        );
+        router.set_mode(KernelMode::Direct);
+        assert_eq!(router.mode(), KernelMode::Direct);
+        assert_eq!(
+            router.explain(&q, None).await.unwrap().action,
+            RuleAction::Direct
+        );
+        router.set_mode(KernelMode::Global);
+        assert_eq!(router.mode(), KernelMode::Global);
+        assert_eq!(
+            router.explain(&q, None).await.unwrap().action,
+            RuleAction::Outbound("proxy".into())
+        );
+        router.set_mode(KernelMode::Rule);
+        assert_eq!(
+            router.explain(&q, None).await.unwrap().action,
+            RuleAction::Reject
+        );
+    }
 }

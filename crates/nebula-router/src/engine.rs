@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use nebula_config::{KernelMode, NebulaConfig, PortSpec, RuleAction, RuleConfig, RuleMatcher};
 use nebula_core::{
@@ -186,13 +187,29 @@ struct CompiledRule {
 
 /// Compiled routing table supporting lazy DNS, GeoIP/GeoSite, rule-sets, sub-rules, and tracing.
 pub struct CompiledRouter {
-    mode: KernelMode,
+    mode: AtomicU8,
     default_outbound: String,
     main_rules: Vec<CompiledRule>,
     sub_rules: HashMap<String, Vec<CompiledRule>>,
     rule_sets: HashMap<String, Arc<CompiledRuleSet>>,
     geoip: Option<Arc<GeoIpDb>>,
     geosite: Option<Arc<GeoSiteDb>>,
+}
+
+fn encode_mode(mode: KernelMode) -> u8 {
+    match mode {
+        KernelMode::Rule => 0,
+        KernelMode::Global => 1,
+        KernelMode::Direct => 2,
+    }
+}
+
+fn decode_mode(val: u8) -> KernelMode {
+    match val {
+        1 => KernelMode::Global,
+        2 => KernelMode::Direct,
+        _ => KernelMode::Rule,
+    }
 }
 
 impl CompiledRouter {
@@ -215,7 +232,7 @@ impl CompiledRouter {
             .unwrap_or_else(|| "direct".into());
 
         Ok(Self {
-            mode: config.kernel.mode,
+            mode: AtomicU8::new(encode_mode(config.kernel.mode)),
             default_outbound,
             main_rules,
             sub_rules,
@@ -223,6 +240,16 @@ impl CompiledRouter {
             geoip,
             geosite,
         })
+    }
+
+    /// Returns the active routing mode (`rule`, `global`, or `direct`).
+    pub fn mode(&self) -> KernelMode {
+        decode_mode(self.mode.load(Ordering::Relaxed))
+    }
+
+    /// Atomically updates the active routing mode without rebuilding the routing table.
+    pub fn set_mode(&self, mode: KernelMode) {
+        self.mode.store(encode_mode(mode), Ordering::Relaxed);
     }
 
     /// Evaluates an active [`SessionMetadata`] returning the routing decision.
@@ -250,7 +277,7 @@ impl CompiledRouter {
         resolver: Option<&dyn DnsResolver>,
         record_trace: bool,
     ) -> Result<RouteDecision> {
-        match self.mode {
+        match self.mode() {
             KernelMode::Direct => {
                 return Ok(RouteDecision {
                     action: RuleAction::Direct,

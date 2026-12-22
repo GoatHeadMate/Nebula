@@ -1,12 +1,13 @@
 //! Userspace `smoltcp` `any_ip` L3-to-L4 TCP/UDP transparent proxy stack for TUN devices.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -125,19 +126,28 @@ pub async fn run_tun_stack(
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_bridges: Vec<AcceptedTcpBridge> = Vec::new();
     let mut active_tcp_flows: HashMap<(SocketAddr, SocketAddr), SocketHandle> = HashMap::new();
-    let mut udp_sessions: HashMap<SocketAddr, mpsc::Sender<Packet>> = HashMap::new();
+    let mut udp_sessions: HashMap<SocketAddr, (mpsc::Sender<Packet>, Instant)> = HashMap::new();
     let (udp_out_tx, mut udp_out_rx) = mpsc::channel::<(SocketAddr, Packet)>(256);
 
     let mut tick = tokio::time::interval(Duration::from_millis(5));
+    let mut udp_gc_tick = tokio::time::interval(Duration::from_secs(10));
+    const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tick.tick() => {}
+            _ = udp_gc_tick.tick() => {
+                let now = Instant::now();
+                udp_sessions.retain(|_, (tx, last_seen)| {
+                    !tx.is_closed() && now.duration_since(*last_seen) < UDP_IDLE_TIMEOUT
+                });
+            }
             pkt_res = transport.recv_packet() => {
                 let Ok(pkt) = pkt_res else { break };
                 if let Some((src, dst, payload)) = parse_udp_packet(&pkt) {
-                    let tx = udp_sessions.entry(src).or_insert_with(|| {
+                    let now = Instant::now();
+                    let entry = udp_sessions.entry(src).or_insert_with(|| {
                         let (in_tx, in_rx) = mpsc::channel(64);
                         let pc = Box::new(TunUdpPacketConn {
                             client_addr: src,
@@ -155,9 +165,10 @@ pub async fn run_tun_stack(
                         tokio::spawn(async move {
                             let _ = h.handle_udp(pc, meta).await;
                         });
-                        in_tx
+                        (in_tx, now)
                     });
-                    let _ = tx.try_send(Packet {
+                    entry.1 = now;
+                    let _ = entry.0.try_send(Packet {
                         src: Some(TargetAddr::from_socket_addr(src)),
                         dst: TargetAddr::from_socket_addr(dst),
                         payload: Bytes::from(payload),
@@ -189,6 +200,7 @@ pub async fn run_tun_stack(
                                 tx: app_tx,
                                 rx: app_rx,
                                 read_buf: BytesMut::new(),
+                                reserve_fut: std::sync::Mutex::new(None),
                             });
                             let meta = SessionMetadata::new(
                                 &tag,
@@ -301,10 +313,22 @@ impl PacketConn for TunUdpPacketConn {
     }
 }
 
+type PermitFuture = Pin<
+    Box<
+        dyn Future<
+                Output = std::result::Result<
+                    mpsc::OwnedPermit<Vec<u8>>,
+                    mpsc::error::SendError<()>,
+                >,
+            > + Send,
+    >,
+>;
+
 struct TunChannelStream {
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Vec<u8>>,
     read_buf: BytesMut,
+    reserve_fut: std::sync::Mutex<Option<PermitFuture>>,
 }
 
 impl AsyncRead for TunChannelStream {
@@ -337,14 +361,38 @@ impl AsyncRead for TunChannelStream {
 impl AsyncWrite for TunChannelStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.tx
-            .try_send(buf.to_vec())
-            .map(|()| buf.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "TUN tx queue full"))
-            .into()
+        let this = self.get_mut();
+        if let Ok(permit) = this.tx.clone().try_reserve_owned() {
+            permit.send(buf.to_vec());
+            return Poll::Ready(Ok(buf.len()));
+        }
+        if this.tx.is_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TUN tx channel closed",
+            )));
+        }
+        let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
+        let tx_clone = this.tx.clone();
+        let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                *guard = None;
+                permit.send(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+            Poll::Ready(Err(_)) => {
+                *guard = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "TUN tx channel closed",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

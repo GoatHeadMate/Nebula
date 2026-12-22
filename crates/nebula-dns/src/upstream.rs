@@ -10,7 +10,10 @@ use http::{Request, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use nebula_config::{DnsUpstreamConfig, DnsUpstreamKind};
-use nebula_core::{NebulaError, Result};
+use nebula_core::{
+    NebulaError, Network, Outbound, Packet, ProxyStream, Result, SessionMetadata, TargetAddr,
+};
+use parking_lot::RwLock;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -19,6 +22,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+
+/// Callback resolving a named outbound or proxy group tag for DNS-over-proxy queries.
+pub type OutboundLookupFn = Arc<dyn Fn(&str) -> Option<Arc<dyn Outbound>> + Send + Sync>;
+
+/// Shared late-bound slot storing an [`OutboundLookupFn`].
+pub type OutboundLookupSlot = Arc<RwLock<Option<OutboundLookupFn>>>;
 
 /// Async transport capable of exchanging a raw DNS wire query for a raw DNS wire response.
 #[async_trait]
@@ -118,17 +127,31 @@ pub fn build_upstream(
     cfg: &DnsUpstreamConfig,
     custom_roots: Option<RootCertStore>,
 ) -> Result<Arc<dyn DnsUpstream>> {
+    build_upstream_with_dialer(cfg, custom_roots, Arc::new(RwLock::new(None)))
+}
+
+/// Constructs a [`DnsUpstream`] instance wired to a late-bound outbound lookup slot
+/// so `dialer_proxy` works across TCP, UDP, DoT, and DoH upstreams.
+pub fn build_upstream_with_dialer(
+    cfg: &DnsUpstreamConfig,
+    custom_roots: Option<RootCertStore>,
+    outbounds: OutboundLookupSlot,
+) -> Result<Arc<dyn DnsUpstream>> {
     let wait = Duration::from_millis(cfg.timeout_ms.max(200));
     match &cfg.kind {
         DnsUpstreamKind::Udp { address } => Ok(Arc::new(UdpUpstream {
             tag: cfg.tag.clone(),
             address: *address,
             timeout: wait,
+            dialer_proxy: cfg.dialer_proxy.clone(),
+            outbounds,
         })),
         DnsUpstreamKind::Tcp { address } => Ok(Arc::new(TcpUpstream {
             tag: cfg.tag.clone(),
             address: *address,
             timeout: wait,
+            dialer_proxy: cfg.dialer_proxy.clone(),
+            outbounds,
         })),
         DnsUpstreamKind::DoT {
             address,
@@ -142,6 +165,8 @@ pub fn build_upstream(
                 server_name: server_name.clone(),
                 tls: Arc::new(tls),
                 timeout: wait,
+                dialer_proxy: cfg.dialer_proxy.clone(),
+                outbounds,
             }))
         }
         DnsUpstreamKind::DoH {
@@ -150,12 +175,14 @@ pub fn build_upstream(
             insecure,
         } => {
             let tls = build_tls_client_config(*insecure, custom_roots, vec![b"http/1.1".to_vec()])?;
-            Ok(Arc::new(DohUpstream::new(
+            Ok(Arc::new(DohUpstream::new_with_dialer(
                 cfg.tag.clone(),
                 url.clone(),
                 server_name.clone(),
                 Arc::new(tls),
                 wait,
+                cfg.dialer_proxy.clone(),
+                outbounds,
             )?))
         }
         DnsUpstreamKind::DoQ {
@@ -179,6 +206,51 @@ pub fn build_upstream(
     }
 }
 
+async fn dial_tcp_via_opt_proxy(
+    addr: SocketAddr,
+    dialer_proxy: Option<&str>,
+    outbounds: &OutboundLookupSlot,
+) -> Result<ProxyStream> {
+    if let Some(tag) = dialer_proxy {
+        let maybe_ob = outbounds.read().as_ref().and_then(|f| f(tag));
+        if let Some(ob) = maybe_ob {
+            let target = TargetAddr::from_socket_addr(addr);
+            let meta = SessionMetadata::new(
+                "dns",
+                "dns",
+                Network::Tcp,
+                "127.0.0.1:0".parse().unwrap(),
+                target.clone(),
+            );
+            return ob.dial_tcp(&target, &meta).await;
+        }
+    }
+    Ok(Box::new(TcpStream::connect(addr).await?))
+}
+
+async fn dial_tcp_host_via_opt_proxy(
+    host: &str,
+    port: u16,
+    dialer_proxy: Option<&str>,
+    outbounds: &OutboundLookupSlot,
+) -> Result<ProxyStream> {
+    if let Some(tag) = dialer_proxy {
+        let maybe_ob = outbounds.read().as_ref().and_then(|f| f(tag));
+        if let Some(ob) = maybe_ob {
+            let target = TargetAddr::from_domain(host, port);
+            let meta = SessionMetadata::new(
+                "dns",
+                "dns",
+                Network::Tcp,
+                "127.0.0.1:0".parse().unwrap(),
+                target.clone(),
+            );
+            return ob.dial_tcp(&target, &meta).await;
+        }
+    }
+    Ok(Box::new(TcpStream::connect((host, port)).await?))
+}
+
 /// Plain UDP DNS upstream.
 pub struct UdpUpstream {
     /// Upstream tag.
@@ -187,6 +259,10 @@ pub struct UdpUpstream {
     pub address: SocketAddr,
     /// Query timeout.
     pub timeout: Duration,
+    /// Optional outbound/group tag for proxying DNS queries.
+    pub dialer_proxy: Option<String>,
+    /// Shared late-bound outbound lookup slot.
+    pub outbounds: OutboundLookupSlot,
 }
 
 #[async_trait]
@@ -199,18 +275,68 @@ impl DnsUpstream for UdpUpstream {
         if query_wire.len() < 2 {
             return Err(NebulaError::Dns("query too short".into()));
         }
-        let bind_addr: SocketAddr = if self.address.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
-        };
-        let sock = UdpSocket::bind(bind_addr).await?;
         let mut outgoing = query_wire.to_vec();
         let orig_id = [outgoing[0], outgoing[1]];
         let rand_id: [u8; 2] = rand::random();
         outgoing[0] = rand_id[0];
         outgoing[1] = rand_id[1];
 
+        if let Some(tag) = self.dialer_proxy.as_deref() {
+            let maybe_ob = self.outbounds.read().as_ref().and_then(|f| f(tag));
+            if let Some(ob) = maybe_ob {
+                let target = TargetAddr::from_socket_addr(self.address);
+                let meta = SessionMetadata::new(
+                    "dns",
+                    "dns",
+                    Network::Udp,
+                    "127.0.0.1:0".parse().unwrap(),
+                    target.clone(),
+                );
+                let pc = ob.dial_udp(&target, &meta).await?;
+                pc.send_packet(Packet {
+                    src: None,
+                    dst: target,
+                    payload: Bytes::from(outgoing),
+                })
+                .await?;
+                let deadline = tokio::time::Instant::now() + self.timeout;
+                let res = loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break Err(NebulaError::Timeout(format!(
+                            "UDP DNS upstream '{}' timed out",
+                            self.tag
+                        )));
+                    }
+                    match timeout(deadline - now, pc.recv_packet()).await {
+                        Ok(Ok(pkt)) => {
+                            let mut data = pkt.payload.to_vec();
+                            if data.len() >= 2 && data[0] == rand_id[0] && data[1] == rand_id[1] {
+                                data[0] = orig_id[0];
+                                data[1] = orig_id[1];
+                                break Ok(data);
+                            }
+                        }
+                        Ok(Err(e)) => break Err(e),
+                        Err(_) => {
+                            break Err(NebulaError::Timeout(format!(
+                                "UDP DNS upstream '{}' timed out",
+                                self.tag
+                            )));
+                        }
+                    }
+                };
+                let _ = pc.close().await;
+                return res;
+            }
+        }
+
+        let bind_addr: SocketAddr = if self.address.is_ipv4() {
+            "0.0.0.0:0".parse().unwrap()
+        } else {
+            "[::]:0".parse().unwrap()
+        };
+        let sock = UdpSocket::bind(bind_addr).await?;
         sock.send_to(&outgoing, self.address).await?;
         let mut buf = vec![0u8; 4096];
         let deadline = tokio::time::Instant::now() + self.timeout;
@@ -245,6 +371,10 @@ pub struct TcpUpstream {
     pub address: SocketAddr,
     /// Query timeout.
     pub timeout: Duration,
+    /// Optional outbound/group tag for proxying DNS queries.
+    pub dialer_proxy: Option<String>,
+    /// Shared late-bound outbound lookup slot.
+    pub outbounds: OutboundLookupSlot,
 }
 
 #[async_trait]
@@ -255,7 +385,9 @@ impl DnsUpstream for TcpUpstream {
 
     async fn exchange(&self, query_wire: &[u8]) -> Result<Vec<u8>> {
         let work = async {
-            let mut stream = TcpStream::connect(self.address).await?;
+            let mut stream =
+                dial_tcp_via_opt_proxy(self.address, self.dialer_proxy.as_deref(), &self.outbounds)
+                    .await?;
             exchange_len_prefixed(&mut stream, query_wire).await
         };
         timeout(self.timeout, work).await.map_err(|_| {
@@ -276,6 +408,10 @@ pub struct DotUpstream {
     pub tls: Arc<ClientConfig>,
     /// Query timeout.
     pub timeout: Duration,
+    /// Optional outbound/group tag for proxying DNS queries.
+    pub dialer_proxy: Option<String>,
+    /// Shared late-bound outbound lookup slot.
+    pub outbounds: OutboundLookupSlot,
 }
 
 #[async_trait]
@@ -286,7 +422,9 @@ impl DnsUpstream for DotUpstream {
 
     async fn exchange(&self, query_wire: &[u8]) -> Result<Vec<u8>> {
         let work = async {
-            let tcp = TcpStream::connect(self.address).await?;
+            let tcp =
+                dial_tcp_via_opt_proxy(self.address, self.dialer_proxy.as_deref(), &self.outbounds)
+                    .await?;
             let connector = TlsConnector::from(Arc::clone(&self.tls));
             let sni = parse_server_name(&self.server_name)?;
             let mut tls_stream = connector
@@ -311,6 +449,8 @@ pub struct DohUpstream {
     server_name: String,
     tls: Arc<ClientConfig>,
     timeout: Duration,
+    dialer_proxy: Option<String>,
+    outbounds: OutboundLookupSlot,
 }
 
 impl DohUpstream {
@@ -321,6 +461,27 @@ impl DohUpstream {
         server_name: Option<String>,
         tls: Arc<ClientConfig>,
         timeout: Duration,
+    ) -> Result<Self> {
+        Self::new_with_dialer(
+            tag,
+            url,
+            server_name,
+            tls,
+            timeout,
+            None,
+            Arc::new(RwLock::new(None)),
+        )
+    }
+
+    /// Creates a new DoH upstream supporting `dialer_proxy`.
+    pub fn new_with_dialer(
+        tag: String,
+        url: String,
+        server_name: Option<String>,
+        tls: Arc<ClientConfig>,
+        timeout: Duration,
+        dialer_proxy: Option<String>,
+        outbounds: OutboundLookupSlot,
     ) -> Result<Self> {
         let uri: http::Uri = url
             .parse()
@@ -354,6 +515,8 @@ impl DohUpstream {
             server_name: sni,
             tls,
             timeout,
+            dialer_proxy,
+            outbounds,
         })
     }
 }
@@ -366,7 +529,13 @@ impl DnsUpstream for DohUpstream {
 
     async fn exchange(&self, query_wire: &[u8]) -> Result<Vec<u8>> {
         let work = async {
-            let tcp = TcpStream::connect((self.connect_host.as_str(), self.connect_port)).await?;
+            let tcp = dial_tcp_host_via_opt_proxy(
+                &self.connect_host,
+                self.connect_port,
+                self.dialer_proxy.as_deref(),
+                &self.outbounds,
+            )
+            .await?;
             let connector = TlsConnector::from(Arc::clone(&self.tls));
             let sni = parse_server_name(&self.server_name)?;
             let tls_stream = connector
@@ -561,6 +730,8 @@ impl DnsUpstream for SystemUpstream {
                 tag: self.tag.clone(),
                 address: server,
                 timeout: self.timeout,
+                dialer_proxy: None,
+                outbounds: Arc::new(RwLock::new(None)),
             };
             match upstream.exchange(query_wire).await {
                 Ok(resp) => return Ok(resp),

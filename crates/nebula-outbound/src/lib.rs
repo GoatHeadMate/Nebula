@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod anytls;
 pub mod direct;
 pub mod dns_out;
 pub mod http;
@@ -18,6 +19,7 @@ pub mod vless;
 pub mod vmess;
 pub mod wireguard;
 
+pub use anytls::AnyTlsOutbound;
 pub use direct::DirectOutbound;
 pub use dns_out::DnsOutbound;
 pub use http::HttpOutbound;
@@ -26,7 +28,7 @@ pub use hysteria2::{
     SalamanderUdpSocket,
 };
 pub use registry::OutboundRegistry;
-pub use reject::RejectOutbound;
+pub use reject::{RejectDropOutbound, RejectOutbound};
 pub use shadowsocks::{ShadowsocksOutbound, SsCipher, evp_bytes_to_key};
 pub use socks5::Socks5Outbound;
 pub use ssh::SshOutbound;
@@ -137,6 +139,22 @@ mod tests {
         let rej = RejectOutbound::new("reject");
         assert!(rej.dial_tcp(&target, &meta(&target)).await.is_err());
 
+        // RejectDrop silently drops UDP packets
+        let rej_drop = RejectDropOutbound::new("reject_drop");
+        assert!(rej_drop.dial_tcp(&target, &meta(&target)).await.is_err());
+        let drop_pc = rej_drop.dial_udp(&target, &meta(&target)).await.unwrap();
+        assert!(
+            drop_pc
+                .send_packet(Packet {
+                    src: None,
+                    dst: target.clone(),
+                    payload: Bytes::from_static(b"quic-dropped"),
+                })
+                .await
+                .is_ok()
+        );
+        drop_pc.close().await.unwrap();
+
         // Virtual DNS
         let dns_out = DnsOutbound::new("dns", Arc::new(DummyDns));
         let dns_pc = dns_out.dial_udp(&target, &meta(&target)).await.unwrap();
@@ -191,5 +209,69 @@ mod tests {
         let mut buf = [0u8; 9];
         s.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"tunnel-ok");
+    }
+
+    #[tokio::test]
+    async fn registry_late_dialer_proxy_resolves_through_group() {
+        use nebula_config::{OutboundCommon, OutboundConfig, OutboundKind};
+        use std::collections::HashMap;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut b = [0u8; 16];
+            let n = s.read(&mut b).await.unwrap();
+            s.write_all(&b[..n]).await.unwrap();
+        });
+
+        let late_slot = Arc::new(parking_lot::RwLock::new(None));
+        let cfg = vec![OutboundConfig {
+            tag: "chained".into(),
+            common: OutboundCommon {
+                dialer_proxy: Some("fake-group".into()),
+                ..OutboundCommon::default()
+            },
+            kind: OutboundKind::Http {
+                server: "127.0.0.1".into(),
+                port: addr.port(),
+                username: None,
+                password: None,
+                tls: TlsConfig::default(),
+            },
+        }];
+        let reg = OutboundRegistry::build_with_late_slot(
+            &cfg,
+            Arc::new(DummyDns),
+            false,
+            Arc::clone(&late_slot),
+        )
+        .unwrap();
+        let mut map: HashMap<String, Arc<dyn Outbound>> = reg.into_map();
+        map.insert(
+            "fake-group".into(),
+            Arc::new(DirectOutbound::new(
+                "fake-group",
+                Some(Arc::new(DummyDns)),
+                None,
+                None,
+                false,
+                true,
+            )),
+        );
+        *late_slot.write() = Some(Arc::new(map.clone()));
+
+        let chained = map.get("chained").unwrap();
+        let dst = TargetAddr::from_domain("target.local", 80);
+        let mut s = chained.dial_tcp(&dst, &meta(&dst)).await.unwrap();
+        s.write_all(b"late-ok").await.unwrap();
+        let mut got = [0u8; 7];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"late-ok");
     }
 }

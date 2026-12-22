@@ -208,6 +208,8 @@ pub enum RuleAction {
     Direct,
     /// Reject/drop the session.
     Reject,
+    /// Silently drop the session/packets without sending reset/ICMP errors.
+    RejectDrop,
     /// Hijack to the built-in DNS engine.
     Dns,
     /// Jump into a named sub-rule chain.
@@ -220,6 +222,7 @@ impl fmt::Display for RuleAction {
             Self::Outbound(tag) => write!(f, "{tag}"),
             Self::Direct => write!(f, "direct"),
             Self::Reject => write!(f, "reject"),
+            Self::RejectDrop => write!(f, "reject_drop"),
             Self::Dns => write!(f, "dns"),
             Self::SubRule(name) => write!(f, "sub_rule:{name}"),
         }
@@ -335,6 +338,7 @@ fn parse_action(raw: &str) -> Result<RuleAction> {
     match s.to_ascii_lowercase().as_str() {
         "direct" => Ok(RuleAction::Direct),
         "reject" => Ok(RuleAction::Reject),
+        "reject-drop" | "reject_drop" => Ok(RuleAction::RejectDrop),
         "dns" => Ok(RuleAction::Dns),
         _ => Ok(RuleAction::Outbound(s.to_string())),
     }

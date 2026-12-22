@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use nebula_config::{OutboundConfig, OutboundKind};
 use nebula_core::{DnsResolver, NebulaError, Outbound, Result, TargetAddr};
-use nebula_transport::{Dialer, DirectDialer, OutboundDialer};
+use nebula_transport::{Dialer, DirectDialer, LateOutboundDialer, OutboundDialer, OutboundMapSlot};
 
+use crate::anytls::AnyTlsOutbound;
 use crate::direct::DirectOutbound;
 use crate::dns_out::DnsOutbound;
 use crate::http::HttpOutbound;
 use crate::hysteria2::Hysteria2Outbound;
-use crate::reject::RejectOutbound;
+use crate::reject::{RejectDropOutbound, RejectOutbound};
 use crate::shadowsocks::ShadowsocksOutbound;
 use crate::socks5::Socks5Outbound;
 use crate::ssh::SshOutbound;
@@ -37,6 +38,18 @@ impl OutboundRegistry {
         resolver: Arc<dyn DnsResolver>,
         tcp_concurrent: bool,
     ) -> Result<Self> {
+        let late_slot: OutboundMapSlot = Arc::new(parking_lot::RwLock::new(None));
+        Self::build_with_late_slot(configs, resolver, tcp_concurrent, late_slot)
+    }
+
+    /// Builds all configured outbounds, using `late_slot` for any `dialer_proxy` that references
+    /// a proxy group tag (resolved lazily after groups are built).
+    pub fn build_with_late_slot(
+        configs: &[OutboundConfig],
+        resolver: Arc<dyn DnsResolver>,
+        tcp_concurrent: bool,
+        late_slot: OutboundMapSlot,
+    ) -> Result<Self> {
         let mut by_tag: HashMap<&str, &OutboundConfig> = HashMap::new();
         for cfg in configs {
             by_tag.insert(cfg.tag.as_str(), cfg);
@@ -51,12 +64,13 @@ impl OutboundRegistry {
                 &by_tag,
                 &resolver,
                 tcp_concurrent,
+                &late_slot,
                 &mut visiting,
                 &mut built,
             )?;
         }
 
-        // Always provide built-in implicit direct/reject/dns if not explicitly overridden.
+        // Always provide built-in implicit direct/reject/reject_drop/dns if not explicitly overridden.
         built.entry("direct".into()).or_insert_with(|| {
             Arc::new(DirectOutbound::new(
                 "direct",
@@ -70,6 +84,9 @@ impl OutboundRegistry {
         built
             .entry("reject".into())
             .or_insert_with(|| Arc::new(RejectOutbound::new("reject")));
+        built
+            .entry("reject_drop".into())
+            .or_insert_with(|| Arc::new(RejectDropOutbound::new("reject_drop")));
         built
             .entry("dns".into())
             .or_insert_with(|| Arc::new(DnsOutbound::new("dns", Arc::clone(&resolver))));
@@ -110,6 +127,7 @@ fn build_one(
     configs: &HashMap<&str, &OutboundConfig>,
     resolver: &Arc<dyn DnsResolver>,
     tcp_concurrent: bool,
+    late_slot: &OutboundMapSlot,
     visiting: &mut HashSet<String>,
     built: &mut HashMap<String, Arc<dyn Outbound>>,
 ) -> Result<Arc<dyn Outbound>> {
@@ -125,17 +143,34 @@ fn build_one(
         )));
     }
 
+    let direct_dialer = DirectDialer::new(
+        Some(Arc::clone(resolver)),
+        cfg.common.interface.clone(),
+        cfg.common.routing_mark,
+        tcp_concurrent,
+        Duration::from_secs(10),
+    );
     let dialer: Arc<dyn Dialer> = if let Some(dp_tag) = &cfg.common.dialer_proxy {
-        let dp = build_one(dp_tag, configs, resolver, tcp_concurrent, visiting, built)?;
-        Arc::new(OutboundDialer::new(dp))
+        if configs.contains_key(dp_tag.as_str()) {
+            let dp = build_one(
+                dp_tag,
+                configs,
+                resolver,
+                tcp_concurrent,
+                late_slot,
+                visiting,
+                built,
+            )?;
+            Arc::new(OutboundDialer::new(dp))
+        } else {
+            // References a proxy group tag; resolve lazily once groups are built.
+            Arc::new(LateOutboundDialer::new(
+                dp_tag.clone(),
+                Arc::clone(late_slot),
+            ))
+        }
     } else {
-        Arc::new(DirectDialer::new(
-            Some(Arc::clone(resolver)),
-            cfg.common.interface.clone(),
-            cfg.common.routing_mark,
-            tcp_concurrent,
-            Duration::from_secs(10),
-        ))
+        Arc::new(direct_dialer.clone())
     };
 
     let outbound: Arc<dyn Outbound> = match &cfg.kind {
@@ -148,6 +183,7 @@ fn build_one(
             cfg.common.udp,
         )),
         OutboundKind::Reject => Arc::new(RejectOutbound::new(cfg.tag.clone())),
+        OutboundKind::RejectDrop => Arc::new(RejectDropOutbound::new(cfg.tag.clone())),
         OutboundKind::Dns => Arc::new(DnsOutbound::new(cfg.tag.clone(), Arc::clone(resolver))),
         OutboundKind::Socks5 {
             server,
@@ -277,6 +313,7 @@ fn build_one(
                 obfs_password.clone(),
                 tls.clone(),
                 cfg.common.udp,
+                direct_dialer.clone(),
             ))
         }
         OutboundKind::Tuic {
@@ -300,6 +337,7 @@ fn build_one(
                 *reduce_rtt,
                 tls.clone(),
                 cfg.common.udp,
+                direct_dialer.clone(),
             )?)
         }
         OutboundKind::WireGuard {
@@ -323,6 +361,7 @@ fn build_one(
                 *mtu,
                 *reserved,
                 cfg.common.udp,
+                direct_dialer.clone(),
             )?)
         }
         OutboundKind::Ssh {
@@ -339,6 +378,26 @@ fn build_one(
                 user.clone(),
                 password.clone(),
                 private_key_path.clone(),
+                dialer,
+            ))
+        }
+        OutboundKind::AnyTls {
+            server,
+            port,
+            password,
+            idle_session_timeout_secs,
+            min_idle_session,
+            tls,
+            ..
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(AnyTlsOutbound::new(
+                cfg.tag.clone(),
+                target,
+                password,
+                *idle_session_timeout_secs,
+                *min_idle_session,
+                tls.clone(),
                 dialer,
             ))
         }

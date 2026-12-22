@@ -5,7 +5,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use nebula_config::ConfigFormat;
+use nebula_config::{ConfigFormat, KernelMode};
 use nebula_core::{ConnId, Network, SniffProtocol, TargetAddr};
 use nebula_router::ExplainQuery;
 use serde::Deserialize;
@@ -281,6 +281,52 @@ pub async fn dns_query(
 pub async fn dns_flush(State(state): State<ApiState>) -> impl IntoResponse {
     state.control.dns_flush();
     Json(json!({ "flushed": true }))
+}
+
+pub async fn dns_flush_fakeip(State(state): State<ApiState>) -> impl IntoResponse {
+    state.control.dns_flush_fakeip();
+    Json(json!({ "flushed": true }))
+}
+
+#[derive(Deserialize)]
+pub struct ModePayload {
+    pub mode: KernelMode,
+}
+
+pub async fn set_mode(
+    State(state): State<ApiState>,
+    Json(payload): Json<ModePayload>,
+) -> impl IntoResponse {
+    state.control.set_mode(payload.mode);
+    Json(json!({ "mode": payload.mode }))
+}
+
+pub async fn test_outbound(
+    State(state): State<ApiState>,
+    Path(tag): Path<String>,
+    payload: Option<Json<TestGroupPayload>>,
+) -> Response {
+    let body = payload.map(|j| j.0).unwrap_or_default();
+    match state
+        .control
+        .test_outbound(&tag, body.url.as_deref(), body.timeout_ms)
+        .await
+    {
+        Ok(delay) => Json(json!({ "tag": tag, "delay": delay })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn list_providers(State(state): State<ApiState>) -> impl IntoResponse {
+    Json(state.control.list_providers())
+}
+
+pub async fn get_memory(State(state): State<ApiState>) -> impl IntoResponse {
+    Json(state.control.memory_info())
 }
 
 pub async fn refresh_providers(State(state): State<ApiState>) -> Response {

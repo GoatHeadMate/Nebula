@@ -4,24 +4,25 @@
 
 ## Features
 
-- **13 Full Outbound Protocols** (zero placeholders):
-  - `direct`, `reject`, `dns`
+- **15 Full Outbound Protocols** (zero placeholders):
+  - `direct`, `reject`, `reject_drop` (silent UDP/QUIC drop), `dns`
   - `socks5` (RFC 1928/1929 + UDP ASSOCIATE), `http` (CONNECT + Basic auth)
   - `shadowsocks` (AEAD: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305` + SIP022 SS-2022: `2022-blake3-*`)
   - `trojan` (SHA224 TCP + UDP)
   - `vmess` (AEAD, AlterID=0, AuthID AES-ECB, nested HMAC-SHA256 KDF, SHAKE128 masking)
   - `vless` (v0 + `xtls-rprx-vision` padding/Direct transition + pure-Rust **REALITY**)
-  - `hysteria2` (`quinn` QUIC + Brutal CC + Salamander UDP obfs + HTTP/3 `233` auth + fragmented UDP datagrams)
-  - `tuic` (v5 `quinn` QUIC + TLS Exporter auth + `native`/`quic` UDP + BBR/Cubic/NewReno)
-  - `wireguard` (pure-Rust Noise_IKpsk2 + 64-bit replay window + userspace `smoltcp` TCP/UDP stack)
+  - `hysteria2` (`quinn` QUIC + Brutal CC + Salamander UDP obfs + HTTP/3 `233` auth + fragmented UDP datagrams + `SO_MARK`/`SO_BINDTODEVICE`/Nebula DNS)
+  - `tuic` (v5 `quinn` QUIC + TLS Exporter auth + `native`/`quic` UDP + BBR/Cubic/NewReno + `SO_MARK`/`SO_BINDTODEVICE`/Nebula DNS)
+  - `wireguard` (pure-Rust Noise_IKpsk2 + 64-bit replay window + userspace `smoltcp` TCP/UDP stack + `SO_MARK`/`SO_BINDTODEVICE`/Nebula DNS)
   - `ssh` (pure-Rust `russh` password/key auth + `direct-tcpip`)
-- **Composable Transports & Chaining**: TCP, TLS (`rustls` + `ring`), REALITY (X25519 + AES-256-GCM + HMAC-SHA512), WebSocket, HTTPUpgrade, gRPC (HTTP/2), and arbitrary `dialer_proxy` chains.
-- **Inbounds**: `mixed` (single-port SOCKS5 + HTTP), `socks5`, `http` (CONNECT + forward rewrite), `tunnel`, `dns`, Linux `tun` (`/dev/net/tun` + `smoltcp` `any_ip`), Linux `tproxy` (`IP_TRANSPARENT`), and `redirect` (`SO_ORIGINAL_DST`).
+  - `anytls` (pure-Rust multiplexed padded TLS framing, session pooling, `CMD_WASTE` obfuscation, heartbeat)
+- **Composable Transports & Chaining**: TCP, TLS (`rustls` + `ring`), REALITY (X25519 + AES-256-GCM + HMAC-SHA512), WebSocket, HTTPUpgrade, gRPC (HTTP/2), and arbitrary `dialer_proxy` chains targeting **both outbounds and proxy groups** (validated with combined cycle detection).
+- **Inbounds**: `mixed` (single-port SOCKS5 + HTTP), `socks5`, `http` (CONNECT + forward rewrite), `tunnel`, `dns` (hot-reloadable via `ArcSwap`), Linux `tun` (`/dev/net/tun` + `smoltcp` `any_ip` with backpressure, UDP idle GC, `strict_route` split routes & teardown), Linux `tproxy` (`IP_TRANSPARENT` TCP + **UDP `IP_RECVORIGDSTADDR`**), and `redirect` (`SO_ORIGINAL_DST`).
 - **Sniffer**: Zero-loss `PeekStream`, fragmented TLS ClientHello (SNI/ALPN), HTTP/1.x `Host`, and RFC 9001/9369 QUIC v1 & v2 Initial packet decryption with out-of-order CRYPTO frame reassembly.
-- **DNS & Fake-IP**: Built-in UDP/TCP server, UDP/TCP/DoT/DoH/DoQ/System upstreams, policy routing, fallback filtering, TTL-clamped LRU cache with stale-while-revalidate, bidirectional LRU Fake-IP pool with atomic JSON persistence.
-- **Compiled Router**: Exact `HashSet`, reversed-label Suffix Trie, `AhoCorasick` keywords, `RegexSet`, dual-stack IPv4/IPv6 binary radix CIDR trie, `.nrs` compact binary rule-sets (Deflate + CRC32), GeoIP MMDB, GeoSite, Linux `/proc` process attribution, `AND`/`OR`/`NOT`, `sub_rules`, `no_resolve`, lazy DNS, and `explain()` dry-run tracing.
-- **Proxy Groups & Providers**: `selector`, `url_test` (with hysteresis), `fallback`, `load_balance` (round-robin & consistent hash), HTTP unified delay probing, multi-format subscription parser (TOML/JSON/Clash YAML/Base64 URI), and ETag-cached fetcher.
-- **Control Plane & Observability**: Lock-free `ArcSwap` hot-reload with atomic rollback, Axum 0.8 REST + WebSocket API (`/v1/*`), Bearer auth, and `SIGHUP` live reload.
+- **DNS & Fake-IP**: Built-in hot-reloadable UDP/TCP server respecting `ipv6 = false` and real TTLs, UDP/TCP/DoT/DoH/DoQ/System upstreams with **`dialer_proxy` support**, policy routing, **GeoIP + CIDR + domain fallback filtering**, TTL-clamped LRU cache with stale-while-revalidate, bidirectional LRU Fake-IP pool with flush & atomic JSON persistence.
+- **Compiled Router**: Exact `HashSet`, reversed-label Suffix Trie, `AhoCorasick` keywords, `RegexSet`, dual-stack IPv4/IPv6 binary radix CIDR trie, `.nrs` compact binary rule-sets (Deflate + CRC32), **Clash YAML `payload:` rule-sets**, GeoIP MMDB, **pure-Rust `geosite.dat` protobuf decoder (with `@attr`)**, Linux `/proc` TCP/UDP process attribution, `AND`/`OR`/`NOT`, `sub_rules`, `no_resolve`, lazy DNS, lock-free live mode switching, and `explain()` dry-run tracing.
+- **Proxy Groups & Providers**: `selector` (with persistent `store_selected` across restarts/reloads), `url_test` (with hysteresis), `fallback`, `load_balance` (round-robin & consistent hash), background health-check & provider auto-refresh schedulers, HTTP unified delay probing, nested `outbound_chain` tracking, multi-format subscription parser (TOML/JSON/Clash YAML/Base64 URI including `anytls://`), and ETag-cached fetcher.
+- **Control Plane & Observability**: Lock-free `ArcSwap` hot-reload with atomic rollback, `max_connections` enforcement, Axum 0.8 REST + WebSocket API (`/v1/*`), **Mihomo/Clash-compatible API adapter** (`clash_compat = true`, compatible with MetaCubeXD / Yacd / Zashboard), Bearer auth, and `SIGHUP` live reload.
 
 ## Build & Run in WSL (`Ubuntu-24.04`)
 
@@ -90,12 +91,15 @@ nebula run -c configs/nebula.example.toml
 | --- | --- | --- |
 | `GET` | `/v1/health` | Unauthenticated liveness probe |
 | `GET` | `/v1/info` | Version, mode, uptime, traffic totals |
+| `PUT` | `/v1/mode` | Switch routing mode (`rule`/`global`/`direct`) live |
+| `GET` | `/v1/memory` | Process RSS memory and active connections |
 | `GET` | `/v1/config` | Current active configuration (JSON) |
 | `POST` | `/v1/config/validate` | Dry-run validate config payload |
 | `POST` | `/v1/config/reload` | Atomic hot-reload with rollback on error |
 | `GET` | `/v1/outbounds` | List registered outbounds |
+| `POST` | `/v1/outbounds/{tag}/test` | Probe delay of a single outbound/group |
 | `GET` | `/v1/groups` | List groups, active selection, delays |
-| `PUT` | `/v1/groups/{name}/select` | Switch selector group member |
+| `PUT` | `/v1/groups/{name}/select` | Switch selector group member (persisted if `store_selected` set) |
 | `POST` | `/v1/groups/{name}/test` | Concurrent delay probe for group |
 | `GET` | `/v1/connections` | Active connection snapshots |
 | `DELETE` | `/v1/connections` | Close all active connections |
@@ -104,7 +108,13 @@ nebula run -c configs/nebula.example.toml
 | `POST` | `/v1/rules/explain` | Dry-run route trace |
 | `GET` | `/v1/dns/query` | Resolve hostname (`?name=...&rtype=A`) |
 | `POST` | `/v1/dns/flush` | Flush DNS cache |
+| `POST` | `/v1/dns/fakeip/flush` | Flush Fake-IP mappings |
+| `GET` | `/v1/providers` | List proxy and rule providers with load status |
 | `POST` | `/v1/providers/refresh` | Refresh external proxy & rule providers |
 | `WS` | `/v1/ws/traffic` | 1s traffic rate ticks |
 | `WS` | `/v1/ws/connections` | Live connection open/close events |
 | `WS` | `/v1/ws/logs` | Live kernel log stream |
+
+### Mihomo / Clash-Compatible Adapter (`api.clash_compat = true`)
+
+When enabled (default), Nebula also exposes Clash/mihomo-compatible routes under the same Bearer/query auth middleware so dashboards such as **MetaCubeXD**, **Yacd**, and **Zashboard** work out of the box: `/version`, `/configs` (`GET`/`PATCH`), `/proxies`, `/proxies/{name}` (`GET`/`PUT`), `/proxies/{name}/delay`, `/group/{name}/delay`, `/connections` (`GET`/`DELETE`), `/connections/{id}` (`DELETE`), `/rules`, `/providers/proxies`, `/providers/proxies/{name}`, `/providers/rules`, `/providers/rules/{name}`, `/cache/fakeip/flush`, `/memory`, `/traffic` (WS), and `/logs` (WS).
