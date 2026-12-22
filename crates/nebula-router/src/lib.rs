@@ -26,7 +26,7 @@ mod tests {
 
     use async_trait::async_trait;
     use ipnet::IpNet;
-    use nebula_config::{ConfigFormat, FindProcessMode, RuleAction, load_from_str};
+    use nebula_config::{ConfigFormat, RuleAction, load_from_str};
     use nebula_core::{DnsResolver, Network, ResolveStrategy, Result, TargetAddr};
 
     use super::*;
@@ -214,6 +214,8 @@ tls_check = [
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_proc_process_lookup_finds_self() {
+        use nebula_config::FindProcessMode;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = listener.local_addr().unwrap();
         let client = tokio::net::TcpStream::connect(server_addr).await.unwrap();

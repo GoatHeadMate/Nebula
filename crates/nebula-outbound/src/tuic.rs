@@ -159,7 +159,7 @@ impl TuicOutbound {
         }
         client_cfg.transport_config(Arc::new(transport));
 
-        let std_sock = self.dialer.bind_std_udp(server_addr.is_ipv4())?;
+        let std_sock = self.dialer.bind_std_udp_for(server_addr)?;
         let mut endpoint = Endpoint::new(
             quinn::EndpointConfig::default(),
             None,

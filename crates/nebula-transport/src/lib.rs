@@ -15,6 +15,7 @@ use nebula_core::{ProxyStream, Result, SessionMetadata, TargetAddr};
 
 pub use dialer::{
     Dialer, DirectDialer, LateOutboundDialer, OutboundDialer, OutboundMapSlot, bind_udp_socket,
+    bind_udp_socket_for,
 };
 pub use grpc::{GrpcProxyStream, connect_grpc, encode_grpc_bytes_frame};
 pub use httpupgrade::{PrefixedStream, connect_httpupgrade};
@@ -156,11 +157,29 @@ mod tests {
 
     #[tokio::test]
     async fn grpc_h2_echo_roundtrip() {
+        use std::sync::Arc;
+
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let mut srv_tls = rustls::ServerConfig::builder_with_provider(nebula_dns::ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(srv_tls));
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            let mut conn = h2::server::handshake(tcp).await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let mut conn = h2::server::handshake(tls).await.unwrap();
             while let Some(Ok((req, mut respond))) = conn.accept().await {
                 tokio::spawn(async move {
                     let mut body = req.into_body();
@@ -188,7 +207,13 @@ mod tests {
             &dialer,
             &target,
             &test_meta(&target),
-            &TlsConfig::default(),
+            &TlsConfig {
+                enabled: true,
+                server_name: Some("localhost".into()),
+                insecure: true,
+                alpn: vec!["h2".into()],
+                ..TlsConfig::default()
+            },
             &TransportConfig::Grpc {
                 service_name: "nebula.tunnel".into(),
             },

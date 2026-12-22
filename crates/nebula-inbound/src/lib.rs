@@ -43,6 +43,7 @@ mod tests {
             let mut buf = [0u8; 64];
             let n = stream.read(&mut buf).await?;
             stream.write_all(&buf[..n]).await?;
+            let _ = stream.shutdown().await;
             Ok(())
         }
 

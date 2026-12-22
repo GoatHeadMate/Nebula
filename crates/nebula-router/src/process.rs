@@ -1,6 +1,9 @@
 //! Pure-Rust Linux `/proc` process and UID resolver for local socket attribution.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
 use nebula_config::FindProcessMode;

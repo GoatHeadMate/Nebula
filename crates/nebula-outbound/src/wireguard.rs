@@ -570,7 +570,7 @@ impl WireGuardOutbound {
             .into_iter()
             .next()
             .ok_or_else(|| NebulaError::Dns(format!("no address for {}", self.server)))?;
-        let std_sock = self.dialer.bind_std_udp(peer_addr.is_ipv4())?;
+        let std_sock = self.dialer.bind_std_udp_for(peer_addr)?;
         let sock = Arc::new(UdpSocket::from_std(std_sock)?);
         sock.connect(peer_addr).await?;
 
@@ -584,9 +584,23 @@ impl WireGuardOutbound {
         sock.send(&init_msg).await?;
 
         let mut resp_buf = [0u8; 128];
-        let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut resp_buf))
-            .await
-            .map_err(|_| NebulaError::Timeout("WireGuard handshake timed out".into()))??;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let n = loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(NebulaError::Timeout("WireGuard handshake timed out".into()));
+            }
+            let step = (deadline - now).min(Duration::from_millis(500));
+            match tokio::time::timeout(step, sock.recv(&mut resp_buf)).await {
+                Ok(res) => break res?,
+                Err(_) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(NebulaError::Timeout("WireGuard handshake timed out".into()));
+                    }
+                    let _ = sock.send(&init_msg).await;
+                }
+            }
+        };
         let session = Arc::new(consume_handshake_response(init_state, &resp_buf[..n])?);
 
         let (cmd_tx, cmd_rx) = mpsc::channel(64);

@@ -209,6 +209,7 @@ mod tests {
                     s.read_exact(&mut buf).await.unwrap();
                     s.write_all(&buf).await.unwrap();
                     s.flush().await.unwrap();
+                    let _ = s.shutdown().await;
                 } else if cmd == 0x03 {
                     let udst = TargetAddr::decode_socks5(&mut s).await.unwrap();
                     let ulen = s.read_u16().await.unwrap() as usize;
@@ -223,6 +224,7 @@ mod tests {
                     out.put_slice(&data);
                     s.write_all(&out).await.unwrap();
                     s.flush().await.unwrap();
+                    let _ = s.shutdown().await;
                 }
             }
         });
@@ -285,7 +287,18 @@ mod tests {
         );
         let mut bad_s = bad_ob.dial_tcp(&dst, &meta).await.unwrap();
         let mut z = [0u8; 1];
-        assert_eq!(bad_s.read(&mut z).await.unwrap(), 0);
+        match bad_s.read(&mut z).await {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ),
+                "unexpected error on bad password reject: {e}"
+            ),
+        }
 
         srv.await.unwrap();
     }

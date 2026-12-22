@@ -33,5 +33,8 @@ tokio-tungstenite.workspace = true
 webpki-roots.workspace = true
 x25519-dalek.workspace = true
 
+[dev-dependencies]
+rcgen.workspace = true
+
 [lints]
 workspace = true

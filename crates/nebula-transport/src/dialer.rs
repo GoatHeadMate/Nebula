@@ -2,7 +2,7 @@
 //! and outbound chaining via `dialer_proxy`.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use nebula_core::{
 };
 use parking_lot::RwLock;
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 /// Abstraction for establishing the base byte stream to an upstream server.
@@ -102,28 +102,26 @@ impl DirectDialer {
             let _ = (self.routing_mark, &self.interface);
         }
 
-        let connect_res = sock.connect(&addr.into());
-        match connect_res {
-            Ok(()) => {}
-            Err(e)
-                if e.raw_os_error() == Some(115) // EINPROGRESS on Linux
-                    || e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(NebulaError::Io(e)),
-        }
-
         let std_stream: std::net::TcpStream = sock.into();
-        let stream = TcpStream::from_std(std_stream)?;
-        timeout(self.connect_timeout, stream.writable())
+        let tcp_sock = TcpSocket::from_std_stream(std_stream);
+        let stream = timeout(self.connect_timeout, tcp_sock.connect(addr))
             .await
             .map_err(|_| NebulaError::Timeout(format!("TCP connect timeout to {addr}")))??;
-        if let Some(err) = stream.take_error()? {
-            return Err(NebulaError::Io(err));
-        }
+        let _ = stream.set_nodelay(true);
         Ok(stream)
     }
 
     /// Binds a non-blocking `std::net::UdpSocket` applying Linux `SO_MARK` and `SO_BINDTODEVICE`.
     pub fn bind_std_udp(&self, ipv4: bool) -> Result<std::net::UdpSocket> {
+        self.bind_std_udp_inner(ipv4, false)
+    }
+
+    /// Binds a non-blocking `std::net::UdpSocket` matching `target`'s family and loopback scope.
+    pub fn bind_std_udp_for(&self, target: SocketAddr) -> Result<std::net::UdpSocket> {
+        self.bind_std_udp_inner(target.is_ipv4(), target.ip().is_loopback())
+    }
+
+    fn bind_std_udp_inner(&self, ipv4: bool, loopback: bool) -> Result<std::net::UdpSocket> {
         let domain = if ipv4 { Domain::IPV4 } else { Domain::IPV6 };
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         sock.set_nonblocking(true)?;
@@ -140,13 +138,18 @@ impl DirectDialer {
         {
             let _ = (self.routing_mark, &self.interface);
         }
-        let bind_addr: SocketAddr = if ipv4 {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
-        };
+        let bind_addr = udp_bind_addr(!ipv4, loopback);
         sock.bind(&bind_addr.into())?;
         Ok(sock.into())
+    }
+}
+
+fn udp_bind_addr(ipv6: bool, loopback: bool) -> SocketAddr {
+    match (ipv6, loopback) {
+        (false, true) => "127.0.0.1:0".parse().unwrap(),
+        (false, false) => "0.0.0.0:0".parse().unwrap(),
+        (true, true) => "[::1]:0".parse().unwrap(),
+        (true, false) => "[::]:0".parse().unwrap(),
     }
 }
 
@@ -240,6 +243,17 @@ pub fn bind_udp_socket(
     routing_mark: Option<u32>,
     interface: Option<&str>,
 ) -> Result<UdpSocket> {
+    bind_udp_socket_for(None, ipv6, routing_mark, interface)
+}
+
+/// Binds a non-blocking UDP socket matching `target`'s loopback scope with optional Linux
+/// `SO_MARK` and `SO_BINDTODEVICE`.
+pub fn bind_udp_socket_for(
+    target: Option<IpAddr>,
+    ipv6: bool,
+    routing_mark: Option<u32>,
+    interface: Option<&str>,
+) -> Result<UdpSocket> {
     let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_nonblocking(true)?;
@@ -258,11 +272,8 @@ pub fn bind_udp_socket(
         let _ = (routing_mark, interface);
     }
 
-    let bind_addr: SocketAddr = if ipv6 {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
+    let loopback = target.is_some_and(|ip| ip.is_loopback());
+    let bind_addr = udp_bind_addr(ipv6, loopback);
     sock.bind(&bind_addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
     Ok(UdpSocket::from_std(std_sock)?)

@@ -1,17 +1,21 @@
 //! Linux TProxy (TCP/UDP) and Redirect (TCP) transparent proxy inbounds, plus an
 //! `nftables` + policy-routing rule generator.
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use nebula_core::{
-    Inbound, NebulaError, Network, Packet, PacketConn, Result, SessionMetadata, TargetAddr,
-};
+use nebula_core::{Inbound, NebulaError, Packet, PacketConn, Result};
+#[cfg(target_os = "linux")]
+use nebula_core::{Network, SessionMetadata, TargetAddr};
+#[cfg(target_os = "linux")]
 use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(target_os = "linux")]
 use tokio::io::Interest;
+#[cfg(target_os = "linux")]
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -73,8 +77,11 @@ table inet nebula {{
 /// Linux `TPROXY` transparent proxy inbound (`IP_TRANSPARENT` TCP + UDP `IP_RECVORIGDSTADDR`).
 pub struct TproxyInbound {
     tag: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     listen: SocketAddr,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     udp: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -159,7 +166,9 @@ impl Inbound for TproxyInbound {
 /// Linux `REDIRECT` transparent TCP inbound recovering original destination via `SO_ORIGINAL_DST`.
 pub struct RedirectInbound {
     tag: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     listen: SocketAddr,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     handler: Arc<dyn SessionHandler>,
 }
 

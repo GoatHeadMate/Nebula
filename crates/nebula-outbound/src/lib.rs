@@ -112,6 +112,7 @@ mod tests {
             let mut buf = [0u8; 64];
             let n = s.read(&mut buf).await.unwrap();
             s.write_all(&buf[..n]).await.unwrap();
+            let _ = s.shutdown().await;
         });
 
         let direct =
@@ -126,22 +127,33 @@ mod tests {
         // UDP echo
         let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_addr = udp_srv.local_addr().unwrap();
-        tokio::spawn(async move {
+        let udp_srv_task = tokio::spawn(async move {
             let mut buf = [0u8; 256];
-            let (n, peer) = udp_srv.recv_from(&mut buf).await.unwrap();
-            udp_srv.send_to(&buf[..n], peer).await.unwrap();
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                let _ = udp_srv.send_to(&buf[..n], peer).await;
+            }
         });
         let udp_dst = TargetAddr::from_socket_addr(udp_addr);
         let pc = direct.dial_udp(&udp_dst, &meta(&udp_dst)).await.unwrap();
-        pc.send_packet(Packet {
-            src: None,
-            dst: udp_dst,
-            payload: Bytes::from_static(b"direct-udp"),
-        })
-        .await
-        .unwrap();
-        let reply = pc.recv_packet().await.unwrap();
+        let mut reply = None;
+        for _ in 0..3 {
+            pc.send_packet(Packet {
+                src: None,
+                dst: udp_dst.clone(),
+                payload: Bytes::from_static(b"direct-udp"),
+            })
+            .await
+            .unwrap();
+            if let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(500), pc.recv_packet()).await
+            {
+                reply = Some(pkt);
+                break;
+            }
+        }
+        let reply = reply.expect("direct UDP echo timed out after 3 attempts");
         assert_eq!(&reply.payload[..], b"direct-udp");
+        udp_srv_task.abort();
 
         // Reject
         let rej = RejectOutbound::new("reject");
@@ -194,6 +206,7 @@ mod tests {
             let mut data = [0u8; 32];
             let m = s.read(&mut data).await.unwrap();
             s.write_all(&data[..m]).await.unwrap();
+            let _ = s.shutdown().await;
         });
 
         let dialer = Arc::new(DirectDialer::new(
@@ -236,6 +249,7 @@ mod tests {
             let mut b = [0u8; 16];
             let n = s.read(&mut b).await.unwrap();
             s.write_all(&b[..n]).await.unwrap();
+            let _ = s.shutdown().await;
         });
 
         let late_slot = Arc::new(parking_lot::RwLock::new(None));

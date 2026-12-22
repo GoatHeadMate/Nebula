@@ -331,10 +331,11 @@ impl DnsUpstream for UdpUpstream {
             }
         }
 
-        let bind_addr: SocketAddr = if self.address.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
+        let bind_addr: SocketAddr = match self.address.ip() {
+            IpAddr::V4(v4) if v4.is_loopback() => "127.0.0.1:0".parse().unwrap(),
+            IpAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+            IpAddr::V6(v6) if v6.is_loopback() => "[::1]:0".parse().unwrap(),
+            IpAddr::V6(_) => "[::]:0".parse().unwrap(),
         };
         let sock = UdpSocket::bind(bind_addr).await?;
         sock.send_to(&outgoing, self.address).await?;
@@ -348,11 +349,20 @@ impl DnsUpstream for UdpUpstream {
                     self.tag
                 )));
             }
-            let (n, _) = timeout(deadline - now, sock.recv_from(&mut buf))
-                .await
-                .map_err(|_| {
-                    NebulaError::Timeout(format!("UDP DNS upstream '{}' timed out", self.tag))
-                })??;
+            let step = (deadline - now).min(Duration::from_millis(400));
+            let (n, _) = match timeout(step, sock.recv_from(&mut buf)).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(NebulaError::Timeout(format!(
+                            "UDP DNS upstream '{}' timed out",
+                            self.tag
+                        )));
+                    }
+                    let _ = sock.send_to(&outgoing, self.address).await;
+                    continue;
+                }
+            };
             if n >= 2 && buf[0] == rand_id[0] && buf[1] == rand_id[1] {
                 buf[0] = orig_id[0];
                 buf[1] = orig_id[1];
@@ -626,10 +636,11 @@ impl DnsUpstream for DoqUpstream {
             return Err(NebulaError::Dns("query too short".into()));
         }
         let work = async {
-            let bind_addr: SocketAddr = if self.address.is_ipv4() {
-                "0.0.0.0:0".parse().unwrap()
-            } else {
-                "[::]:0".parse().unwrap()
+            let bind_addr: SocketAddr = match self.address.ip() {
+                IpAddr::V4(v4) if v4.is_loopback() => "127.0.0.1:0".parse().unwrap(),
+                IpAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+                IpAddr::V6(v6) if v6.is_loopback() => "[::1]:0".parse().unwrap(),
+                IpAddr::V6(_) => "[::]:0".parse().unwrap(),
             };
             let mut endpoint = quinn::Endpoint::client(bind_addr)?;
             endpoint.set_default_client_config(self.quic_client_config.clone());

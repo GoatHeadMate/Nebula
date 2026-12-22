@@ -10,7 +10,7 @@ use nebula_core::{
     DnsResolver, NebulaError, Outbound, Packet, PacketConn, ProxyStream, ResolveStrategy, Result,
     SessionMetadata, TargetAddr,
 };
-use nebula_transport::{Dialer, DirectDialer, bind_udp_socket};
+use nebula_transport::{Dialer, DirectDialer, bind_udp_socket_for};
 use tokio::net::UdpSocket;
 
 /// Outbound that establishes direct TCP and UDP connections without a proxy hop.
@@ -80,7 +80,12 @@ impl Outbound for DirectOutbound {
             ));
         }
         let ipv6 = dst.as_ip().is_some_and(|ip| ip.is_ipv6());
-        let socket = bind_udp_socket(ipv6, self.routing_mark, self.interface.as_deref())?;
+        let socket = bind_udp_socket_for(
+            dst.as_ip(),
+            ipv6,
+            self.routing_mark,
+            self.interface.as_deref(),
+        )?;
         Ok(Box::new(DirectUdpPacketConn {
             socket: Arc::new(socket),
             resolver: self.resolver.clone(),

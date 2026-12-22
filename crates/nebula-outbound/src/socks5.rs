@@ -11,7 +11,7 @@ use nebula_config::TlsConfig;
 use nebula_core::{
     NebulaError, Outbound, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
 };
-use nebula_transport::{Dialer, bind_udp_socket, wrap_tls};
+use nebula_transport::{Dialer, bind_udp_socket_for, wrap_tls};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
@@ -169,7 +169,12 @@ impl Outbound for Socks5Outbound {
             .ok_or_else(|| NebulaError::Protocol("SOCKS5 UDP relay returned non-IP".into()))?;
         let relay_sock_addr = SocketAddr::new(relay_ip, bind_addr.port);
 
-        let udp_sock = bind_udp_socket(relay_sock_addr.is_ipv6(), None, None)?;
+        let udp_sock = bind_udp_socket_for(
+            Some(relay_sock_addr.ip()),
+            relay_sock_addr.is_ipv6(),
+            None,
+            None,
+        )?;
         udp_sock.connect(relay_sock_addr).await?;
 
         Ok(Box::new(Socks5UdpPacketConn {

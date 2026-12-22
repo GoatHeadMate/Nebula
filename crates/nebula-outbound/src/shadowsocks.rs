@@ -21,7 +21,7 @@ use md5::{Digest as _, Md5};
 use nebula_core::{
     NebulaError, Outbound, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
 };
-use nebula_transport::{Dialer, bind_udp_socket};
+use nebula_transport::{Dialer, bind_udp_socket_for};
 use rand::RngCore;
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -373,7 +373,7 @@ impl Outbound for ShadowsocksOutbound {
             ));
         }
         let server_addr = resolve_socket_addr(&self.server).await?;
-        let sock = bind_udp_socket(server_addr.is_ipv6(), None, None)?;
+        let sock = bind_udp_socket_for(Some(server_addr.ip()), server_addr.is_ipv6(), None, None)?;
         sock.connect(server_addr).await?;
 
         Ok(Box::new(SsUdpPacketConn {
@@ -856,83 +856,87 @@ mod tests {
 
     async fn run_mock_ss_udp_server(sock: UdpSocket, cipher: SsCipher, master_key: Vec<u8>) {
         let mut buf = vec![0u8; 65535];
-        let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
-        let data = &buf[..n];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let data = &buf[..n];
 
-        let reply = if cipher == SsCipher::Ss2022ChaCha20Poly1305 {
-            let aead = XChaCha20Poly1305::new_from_slice(&master_key).unwrap();
-            let pt = aead
-                .decrypt(XNonce::from_slice(&data[..24]), &data[24..])
-                .unwrap();
-            let client_sid = &pt[..8];
-            let pad_len = u16::from_be_bytes([pt[25], pt[26]]) as usize;
-            let addr_and_payload = &pt[27 + pad_len..];
+            let reply = if cipher == SsCipher::Ss2022ChaCha20Poly1305 {
+                let aead = XChaCha20Poly1305::new_from_slice(&master_key).unwrap();
+                let pt = aead
+                    .decrypt(XNonce::from_slice(&data[..24]), &data[24..])
+                    .unwrap();
+                let client_sid = &pt[..8];
+                let pad_len = u16::from_be_bytes([pt[25], pt[26]]) as usize;
+                let addr_and_payload = &pt[27 + pad_len..];
 
-            let mut resp_plain = Vec::new();
-            resp_plain.extend_from_slice(&rand::random::<u64>().to_be_bytes());
-            resp_plain.extend_from_slice(&0u64.to_be_bytes());
-            resp_plain.push(0x01);
-            resp_plain.extend_from_slice(&unix_ts_secs().to_be_bytes());
-            resp_plain.extend_from_slice(client_sid);
-            resp_plain.extend_from_slice(&0u16.to_be_bytes());
-            resp_plain.extend_from_slice(addr_and_payload);
-            let mut n2 = [0u8; 24];
-            rand::thread_rng().fill_bytes(&mut n2);
-            let ct = aead
-                .encrypt(XNonce::from_slice(&n2), resp_plain.as_slice())
-                .unwrap();
-            let mut out = n2.to_vec();
-            out.extend_from_slice(&ct);
-            out
-        } else if cipher.is_2022() {
-            let sep_enc: [u8; 16] = data[..16].try_into().unwrap();
-            let sep = aes_ecb_decrypt_block(cipher, &master_key, &sep_enc).unwrap();
-            let client_sid = &sep[..8];
-            let subkey = derive_subkey(cipher, &master_key, client_sid).unwrap();
-            let aead = AeadBox::new(cipher, &subkey).unwrap();
-            let mut nonce = [0u8; 12];
-            nonce.copy_from_slice(&sep[4..16]);
-            let pt = aead.decrypt(&nonce, &data[16..]).unwrap();
-            let pad_len = u16::from_be_bytes([pt[9], pt[10]]) as usize;
-            let addr_and_payload = &pt[11 + pad_len..];
+                let mut resp_plain = Vec::new();
+                resp_plain.extend_from_slice(&rand::random::<u64>().to_be_bytes());
+                resp_plain.extend_from_slice(&0u64.to_be_bytes());
+                resp_plain.push(0x01);
+                resp_plain.extend_from_slice(&unix_ts_secs().to_be_bytes());
+                resp_plain.extend_from_slice(client_sid);
+                resp_plain.extend_from_slice(&0u16.to_be_bytes());
+                resp_plain.extend_from_slice(addr_and_payload);
+                let mut n2 = [0u8; 24];
+                rand::thread_rng().fill_bytes(&mut n2);
+                let ct = aead
+                    .encrypt(XNonce::from_slice(&n2), resp_plain.as_slice())
+                    .unwrap();
+                let mut out = n2.to_vec();
+                out.extend_from_slice(&ct);
+                out
+            } else if cipher.is_2022() {
+                let sep_enc: [u8; 16] = data[..16].try_into().unwrap();
+                let sep = aes_ecb_decrypt_block(cipher, &master_key, &sep_enc).unwrap();
+                let client_sid = &sep[..8];
+                let subkey = derive_subkey(cipher, &master_key, client_sid).unwrap();
+                let aead = AeadBox::new(cipher, &subkey).unwrap();
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&sep[4..16]);
+                let pt = aead.decrypt(&nonce, &data[16..]).unwrap();
+                let pad_len = u16::from_be_bytes([pt[9], pt[10]]) as usize;
+                let addr_and_payload = &pt[11 + pad_len..];
 
-            let mut rsep = [0u8; 16];
-            rsep[..8].copy_from_slice(&rand::random::<u64>().to_be_bytes());
-            let rsep_enc = aes_ecb_encrypt_block(cipher, &master_key, &rsep).unwrap();
-            let rsub = derive_subkey(cipher, &master_key, &rsep[..8]).unwrap();
-            let raead = AeadBox::new(cipher, &rsub).unwrap();
-            let mut rnonce = [0u8; 12];
-            rnonce.copy_from_slice(&rsep[4..16]);
-            let mut rplain = Vec::new();
-            rplain.push(0x01);
-            rplain.extend_from_slice(&unix_ts_secs().to_be_bytes());
-            rplain.extend_from_slice(client_sid);
-            rplain.extend_from_slice(&0u16.to_be_bytes());
-            rplain.extend_from_slice(addr_and_payload);
-            let ct = raead.encrypt(&rnonce, &rplain).unwrap();
-            let mut out = rsep_enc.to_vec();
-            out.extend_from_slice(&ct);
-            out
-        } else {
-            let sl = cipher.key_len();
-            let sub = derive_subkey(cipher, &master_key, &data[..sl]).unwrap();
-            let pt = AeadBox::new(cipher, &sub)
-                .unwrap()
-                .decrypt(&[0u8; 12], &data[sl..])
-                .unwrap();
-            let mut rsalt = vec![0u8; sl];
-            rand::thread_rng().fill_bytes(&mut rsalt);
-            let rsub = derive_subkey(cipher, &master_key, &rsalt).unwrap();
-            let ct = AeadBox::new(cipher, &rsub)
-                .unwrap()
-                .encrypt(&[0u8; 12], &pt)
-                .unwrap();
-            let mut out = rsalt;
-            out.extend_from_slice(&ct);
-            out
-        };
+                let mut rsep = [0u8; 16];
+                rsep[..8].copy_from_slice(&rand::random::<u64>().to_be_bytes());
+                let rsep_enc = aes_ecb_encrypt_block(cipher, &master_key, &rsep).unwrap();
+                let rsub = derive_subkey(cipher, &master_key, &rsep[..8]).unwrap();
+                let raead = AeadBox::new(cipher, &rsub).unwrap();
+                let mut rnonce = [0u8; 12];
+                rnonce.copy_from_slice(&rsep[4..16]);
+                let mut rplain = Vec::new();
+                rplain.push(0x01);
+                rplain.extend_from_slice(&unix_ts_secs().to_be_bytes());
+                rplain.extend_from_slice(client_sid);
+                rplain.extend_from_slice(&0u16.to_be_bytes());
+                rplain.extend_from_slice(addr_and_payload);
+                let ct = raead.encrypt(&rnonce, &rplain).unwrap();
+                let mut out = rsep_enc.to_vec();
+                out.extend_from_slice(&ct);
+                out
+            } else {
+                let sl = cipher.key_len();
+                let sub = derive_subkey(cipher, &master_key, &data[..sl]).unwrap();
+                let pt = AeadBox::new(cipher, &sub)
+                    .unwrap()
+                    .decrypt(&[0u8; 12], &data[sl..])
+                    .unwrap();
+                let mut rsalt = vec![0u8; sl];
+                rand::thread_rng().fill_bytes(&mut rsalt);
+                let rsub = derive_subkey(cipher, &master_key, &rsalt).unwrap();
+                let ct = AeadBox::new(cipher, &rsub)
+                    .unwrap()
+                    .encrypt(&[0u8; 12], &pt)
+                    .unwrap();
+                let mut out = rsalt;
+                out.extend_from_slice(&ct);
+                out
+            };
 
-        sock.send_to(&reply, peer).await.unwrap();
+            let _ = sock.send_to(&reply, peer).await;
+        }
     }
 
     #[tokio::test]
@@ -1012,20 +1016,29 @@ mod tests {
             .unwrap();
             let srv_udp = tokio::spawn(run_mock_ss_udp_server(udp_sock, cipher, mk));
             let pc = ob_udp.dial_udp(&dst, &meta).await.unwrap();
-            pc.send_packet(Packet {
-                src: None,
-                dst: dst.clone(),
-                payload: Bytes::from_static(b"ss-udp-ping"),
-            })
-            .await
-            .unwrap();
-            let resp = pc.recv_packet().await.unwrap();
+            let mut resp = None;
+            for _ in 0..3 {
+                pc.send_packet(Packet {
+                    src: None,
+                    dst: dst.clone(),
+                    payload: Bytes::from_static(b"ss-udp-ping"),
+                })
+                .await
+                .unwrap();
+                if let Ok(Ok(pkt)) =
+                    tokio::time::timeout(Duration::from_millis(500), pc.recv_packet()).await
+                {
+                    resp = Some(pkt);
+                    break;
+                }
+            }
+            let resp = resp.unwrap_or_else(|| panic!("UDP timeout for {method}"));
             assert_eq!(
                 &resp.payload[..],
                 b"ss-udp-ping",
                 "UDP mismatch for {method}"
             );
-            srv_udp.await.unwrap();
+            srv_udp.abort();
         }
     }
 }

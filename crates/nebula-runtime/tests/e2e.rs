@@ -201,27 +201,43 @@ members = ["direct", "reject"]
     pkt.extend_from_slice(&echo_v4.ip().octets());
     pkt.extend_from_slice(&echo_v4.port().to_be_bytes());
     pkt.extend_from_slice(b"nebula-e2e-udp");
-    client_udp.send_to(&pkt, relay_addr).await.unwrap();
 
     let mut rbuf = [0u8; 128];
-    let (rn, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        client_udp.recv_from(&mut rbuf),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let mut got_len = None;
+    for _ in 0..3 {
+        client_udp.send_to(&pkt, relay_addr).await.unwrap();
+        if let Ok(Ok((rn, _))) = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            client_udp.recv_from(&mut rbuf),
+        )
+        .await
+        {
+            got_len = Some(rn);
+            break;
+        }
+    }
+    let rn = got_len.expect("SOCKS5 UDP echo timed out after 3 attempts");
     assert!(rbuf[..rn].ends_with(b"nebula-e2e-udp"));
     drop(ctrl);
 
     // 6. Fake-IP DNS query for blocked.test returns 198.18.x.x -> connecting to it gets rejected
     let dns_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    dns_client
-        .send_to(&build_dns_a_query(0x7777, "blocked.test"), dns_addr)
-        .await
-        .unwrap();
+    let dns_query = build_dns_a_query(0x7777, "blocked.test");
     let mut dns_resp = [0u8; 512];
-    let (dn, _) = dns_client.recv_from(&mut dns_resp).await.unwrap();
+    let mut got_dn = None;
+    for _ in 0..3 {
+        dns_client.send_to(&dns_query, dns_addr).await.unwrap();
+        if let Ok(Ok((dn, _))) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            dns_client.recv_from(&mut dns_resp),
+        )
+        .await
+        {
+            got_dn = Some(dn);
+            break;
+        }
+    }
+    let dn = got_dn.expect("Fake-IP UDP DNS timed out after 3 attempts");
     let fake_ip_bytes = &dns_resp[dn - 4..dn];
     let fake_ip = Ipv4Addr::new(
         fake_ip_bytes[0],
@@ -549,7 +565,7 @@ type = "direct"
 tag = "reject"
 type = "reject"
 "#,
-        dir.display(),
+        dir.to_string_lossy().replace('\\', "/"),
         srv_addr.port()
     );
     let (cfg, _) = load_from_str(&cfg_toml, ConfigFormat::Toml, |_| None).unwrap();

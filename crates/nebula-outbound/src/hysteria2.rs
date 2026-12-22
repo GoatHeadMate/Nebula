@@ -358,7 +358,7 @@ impl Hysteria2Outbound {
         }
         client_cfg.transport_config(Arc::new(transport));
 
-        let std_sock = self.dialer.bind_std_udp(server_addr.is_ipv4())?;
+        let std_sock = self.dialer.bind_std_udp_for(server_addr)?;
         let runtime = Arc::new(TokioRuntime);
         let mut endpoint = if let Some(obfs_pw) = &self.obfs_password {
             let inner_sock = runtime.wrap_udp_socket(std_sock)?;
