@@ -16,7 +16,7 @@ use nebula_core::{
     NebulaError, Network, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
 };
 use nebula_inbound::SessionHandler;
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp as smol_tcp;
 use smoltcp::time::Instant as SmolInstant;
@@ -30,10 +30,26 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::PacketTransport;
 
+const TCP_SOCKET_BUF: usize = 256 * 1024;
+const MAX_PENDING_TX: usize = 256 * 1024;
+const PKT_POOL_CAP: usize = 256;
+const RX_BATCH_SIZE: usize = 64;
+const CHAN_CAP: usize = 64;
+const IDLE_SLEEP: Duration = Duration::from_secs(3600);
+
 struct TunVirtDevice {
     mtu: usize,
     rx_queue: VecDeque<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
+    pkt_pool: Vec<Vec<u8>>,
+}
+
+impl TunVirtDevice {
+    fn recycle(&mut self, buf: Vec<u8>) {
+        if self.pkt_pool.len() < PKT_POOL_CAP && buf.capacity() >= self.mtu {
+            self.pkt_pool.push(buf);
+        }
+    }
 }
 
 struct RxTok(Vec<u8>);
@@ -46,15 +62,23 @@ impl RxToken for RxTok {
     }
 }
 
-struct TxTok<'a>(&'a mut VecDeque<Vec<u8>>);
+struct TxTok<'a> {
+    tx_queue: &'a mut VecDeque<Vec<u8>>,
+    pkt_pool: &'a mut Vec<Vec<u8>>,
+    mtu: usize,
+}
 impl<'a> TxToken for TxTok<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = self
+            .pkt_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(self.mtu.max(len)));
+        buf.resize(len, 0);
         let res = f(&mut buf);
-        self.0.push_back(buf);
+        self.tx_queue.push_back(buf);
         res
     }
 }
@@ -71,11 +95,22 @@ impl Device for TunVirtDevice {
 
     fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
-        Some((RxTok(pkt), TxTok(&mut self.tx_queue)))
+        Some((
+            RxTok(pkt),
+            TxTok {
+                tx_queue: &mut self.tx_queue,
+                pkt_pool: &mut self.pkt_pool,
+                mtu: self.mtu,
+            },
+        ))
     }
 
     fn transmit(&mut self, _ts: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(TxTok(&mut self.tx_queue))
+        Some(TxTok {
+            tx_queue: &mut self.tx_queue,
+            pkt_pool: &mut self.pkt_pool,
+            mtu: self.mtu,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -86,14 +121,23 @@ impl Device for TunVirtDevice {
     }
 }
 
+enum TxMsg {
+    Data(Bytes),
+    Shutdown,
+}
+
 struct AcceptedTcpBridge {
     handle: SocketHandle,
-    from_handler: mpsc::Receiver<Vec<u8>>,
-    to_handler: mpsc::Sender<Vec<u8>>,
+    from_handler: mpsc::Receiver<TxMsg>,
+    to_handler: Option<mpsc::Sender<Bytes>>,
     pending_tx: BytesMut,
     src_addr: SocketAddr,
     dst_addr: SocketAddr,
-    eof_sent: bool,
+    handler_shutdown: bool,
+    tx_queued: Arc<AtomicBool>,
+    rx_queued: Arc<AtomicBool>,
+    rx_backpressure: Arc<AtomicBool>,
+    visited_gen: u64,
 }
 
 /// Runs the userspace `any_ip` TCP/UDP TUN stack over `transport` until `cancel` triggers.
@@ -104,10 +148,12 @@ pub async fn run_tun_stack(
     handler: Arc<dyn SessionHandler>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let tag_shared: Arc<str> = Arc::from(tag);
     let mut device = TunVirtDevice {
         mtu: usize::from(mtu.max(576)),
         rx_queue: VecDeque::new(),
         tx_queue: VecDeque::new(),
+        pkt_pool: Vec::with_capacity(64),
     };
     let mut iface = Interface::new(
         IfaceConfig::new(HardwareAddress::Ip),
@@ -125,170 +171,350 @@ pub async fn run_tun_stack(
     let _ = iface.routes_mut().add_default_ipv6_route(gw_v6);
 
     let mut sockets = SocketSet::new(vec![]);
-    let mut tcp_bridges: Vec<AcceptedTcpBridge> = Vec::new();
-    let mut active_tcp_flows: HashMap<(SocketAddr, SocketAddr), SocketHandle> = HashMap::new();
-    let mut udp_sessions: HashMap<SocketAddr, (mpsc::Sender<Packet>, Instant)> = HashMap::new();
+    let mut tcp_bridges: Vec<Option<AcceptedTcpBridge>> = Vec::new();
+    let mut free_ids: Vec<usize> = Vec::new();
+    let mut active_tcp_flows: HashMap<(SocketAddr, SocketAddr), usize> = HashMap::new();
+    let mut udp_sessions: HashMap<(SocketAddr, SocketAddr), (mpsc::Sender<Packet>, Instant)> =
+        HashMap::new();
     let (udp_out_tx, mut udp_out_rx) = mpsc::channel::<(SocketAddr, Packet)>(256);
 
-    let mut tick = tokio::time::interval(Duration::from_millis(5));
-    let mut udp_gc_tick = tokio::time::interval(Duration::from_secs(10));
+    let ready_tx: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ready_rx: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let io_notify = Arc::new(tokio::sync::Notify::new());
-    let rx_backpressure = Arc::new(AtomicBool::new(false));
-    let mut rx_scratch = vec![0u8; 16 * 1024];
+
+    let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(RX_BATCH_SIZE);
+    let mut active_ids: Vec<usize> = Vec::with_capacity(RX_BATCH_SIZE);
+    let mut pending_tx_ids: Vec<usize> = Vec::new();
+    let mut to_remove: Vec<usize> = Vec::new();
+    let mut rx_slab = BytesMut::with_capacity(64 * 1024);
+    let mut visit_gen = 0u64;
+
+    let mut smol_timer = std::pin::pin!(tokio::time::sleep(IDLE_SLEEP));
+    let mut smol_timer_armed = false;
+    let mut udp_gc_tick = tokio::time::interval(Duration::from_secs(10));
     const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
+        rx_batch.clear();
+        let mut timer_fired = false;
+
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = io_notify.notified() => {}
-            _ = tick.tick() => {}
+            _ = &mut smol_timer, if smol_timer_armed => {
+                timer_fired = true;
+            }
             _ = udp_gc_tick.tick() => {
                 let now = Instant::now();
                 udp_sessions.retain(|_, (tx, last_seen)| {
                     !tx.is_closed() && now.duration_since(*last_seen) < UDP_IDLE_TIMEOUT
                 });
             }
-            pkt_res = transport.recv_packet() => {
-                let Ok(pkt) = pkt_res else { break };
-                if let Some((src, dst, payload)) = parse_udp_packet(&pkt) {
-                    let now = Instant::now();
-                    let entry = udp_sessions.entry(src).or_insert_with(|| {
-                        let (in_tx, in_rx) = mpsc::channel(64);
-                        let pc = Box::new(TunUdpPacketConn {
-                            client_addr: src,
-                            rx: tokio::sync::Mutex::new(in_rx),
-                            out_tx: udp_out_tx.clone(),
-                        });
-                        let meta = SessionMetadata::new(
-                            &tag,
-                            "tun",
-                            Network::Udp,
-                            src,
-                            TargetAddr::from_socket_addr(dst),
-                        );
-                        let h = Arc::clone(&handler);
-                        tokio::spawn(async move {
-                            let _ = h.handle_udp(pc, meta).await;
-                        });
-                        (in_tx, now)
-                    });
-                    entry.1 = now;
-                    let _ = entry.0.try_send(Packet {
-                        src: Some(TargetAddr::from_socket_addr(src)),
-                        dst: TargetAddr::from_socket_addr(dst),
-                        payload: Bytes::from(payload),
-                    });
-                    continue;
-                }
-
-                // Dynamically open a listening smoltcp TCP socket on new SYN packets.
-                if let Some((src, dst, is_syn)) = parse_tcp_tuple(&pkt) {
-                    if is_syn && !active_tcp_flows.contains_key(&(src, dst)) {
-                        let rx_buf = smol_tcp::SocketBuffer::new(vec![0u8; 65535]);
-                        let tx_buf = smol_tcp::SocketBuffer::new(vec![0u8; 65535]);
-                        let mut tcp = smol_tcp::Socket::new(rx_buf, tx_buf);
-                        if tcp.listen((IpAddress::from(dst.ip()), dst.port())).is_ok() {
-                            let handle = sockets.add(tcp);
-                            active_tcp_flows.insert((src, dst), handle);
-                            let (app_tx, app_from) = mpsc::channel(64);
-                            let (to_app, app_rx) = mpsc::channel(64);
-                            tcp_bridges.push(AcceptedTcpBridge {
-                                handle,
-                                from_handler: app_from,
-                                to_handler: to_app,
-                                pending_tx: BytesMut::new(),
-                                src_addr: src,
-                                dst_addr: dst,
-                                eof_sent: false,
-                            });
-                            let stream: ProxyStream = Box::new(TunChannelStream {
-                                tx: app_tx,
-                                rx: app_rx,
-                                io_notify: Arc::clone(&io_notify),
-                                rx_backpressure: Arc::clone(&rx_backpressure),
-                                read_buf: BytesMut::new(),
-                                reserve_fut: std::sync::Mutex::new(None),
-                            });
-                            let meta = SessionMetadata::new(
-                                &tag,
-                                "tun",
-                                Network::Tcp,
-                                src,
-                                TargetAddr::from_socket_addr(dst),
-                            );
-                            let h = Arc::clone(&handler);
-                            tokio::spawn(async move {
-                                let _ = h.handle_tcp(stream, meta).await;
-                            });
-                        }
-                    }
-                    device.rx_queue.push_back(pkt);
+            pkt_res = transport.recv_packets(&mut rx_batch, RX_BATCH_SIZE) => {
+                if pkt_res.is_err() {
+                    break;
                 }
             }
             Some((client_addr, reply_pkt)) = udp_out_rx.recv() => {
                 if let Some(src_ip) = reply_pkt.src.and_then(|s| s.as_ip().map(|ip| SocketAddr::new(ip, s.port)))
                     && let Some(raw) = build_udp_ip_packet(src_ip, client_addr, &reply_pkt.payload)
                 {
-                    let _ = transport.send_packet(&raw).await;
+                    let _ = transport.send_packet_owned(raw).await;
                 }
             }
         }
 
-        // Pump handler -> smoltcp TCP sockets (contiguous BytesMut avoids VecDeque collect copies)
-        for b in &mut tcp_bridges {
-            while let Ok(chunk) = b.from_handler.try_recv() {
-                b.pending_tx.extend_from_slice(&chunk);
-            }
-            let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
-            if s.can_send() && !b.pending_tx.is_empty() {
-                if let Ok(sent) = s.send_slice(&b.pending_tx) {
-                    b.pending_tx.advance(sent);
-                }
-            }
-        }
+        visit_gen = visit_gen.wrapping_add(1);
+        active_ids.clear();
 
-        let _ = iface.poll(SmolInstant::now(), &mut device, &mut sockets);
+        let mark_active = |id: usize,
+                           bridges: &mut [Option<AcceptedTcpBridge>],
+                           out: &mut Vec<usize>,
+                           vgen: u64| {
+            if let Some(b) = bridges.get_mut(id).and_then(Option::as_mut)
+                && b.visited_gen != vgen
+            {
+                b.visited_gen = vgen;
+                out.push(id);
+            }
+        };
 
-        // Pump smoltcp TCP sockets -> handler with lossless try_reserve backpressure
-        let mut to_remove = Vec::new();
-        let mut drained_rx = false;
-        for (idx, b) in tcp_bridges.iter_mut().enumerate() {
-            let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
-            while s.can_recv() {
-                let Ok(permit) = b.to_handler.try_reserve() else {
-                    rx_backpressure.store(true, Ordering::Release);
-                    break;
-                };
-                match s.recv_slice(&mut rx_scratch) {
-                    Ok(n) if n > 0 => {
-                        permit.send(rx_scratch[..n].to_vec());
-                        drained_rx = true;
+        // 1. Ingest batched RX IP packets (UDP routed by 4-tuple `(src, dst)`).
+        for pkt in rx_batch.drain(..) {
+            if let Some((src, dst, payload)) = parse_udp_packet(&pkt) {
+                let now = Instant::now();
+                let key = (src, dst);
+                let entry = udp_sessions.entry(key).or_insert_with(|| {
+                    let (in_tx, in_rx) = mpsc::channel(64);
+                    let pc = Box::new(TunUdpPacketConn {
+                        client_addr: src,
+                        rx: tokio::sync::Mutex::new(in_rx),
+                        out_tx: udp_out_tx.clone(),
+                    });
+                    let meta = SessionMetadata::new(
+                        Arc::clone(&tag_shared),
+                        "tun",
+                        Network::Udp,
+                        src,
+                        TargetAddr::from_socket_addr(dst),
+                    );
+                    let h = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let _ = h.handle_udp(pc, meta).await;
+                    });
+                    (in_tx, now)
+                });
+                entry.1 = now;
+                let _ = entry.0.try_send(Packet {
+                    src: Some(TargetAddr::from_socket_addr(src)),
+                    dst: TargetAddr::from_socket_addr(dst),
+                    payload: Bytes::from(payload),
+                });
+                continue;
+            }
+
+            if let Some((src, dst, is_syn)) = parse_tcp_tuple(&pkt) {
+                let flow_key = (src, dst);
+                if let Some(&id) = active_tcp_flows.get(&flow_key) {
+                    mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+                    device.rx_queue.push_back(pkt);
+                } else if is_syn {
+                    let rx_buf = smol_tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
+                    let tx_buf = smol_tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
+                    let mut tcp = smol_tcp::Socket::new(rx_buf, tx_buf);
+                    tcp.set_nagle_enabled(false);
+                    tcp.set_ack_delay(None);
+                    if tcp.listen((IpAddress::from(dst.ip()), dst.port())).is_ok() {
+                        let handle = sockets.add(tcp);
+                        let (app_tx, app_from) = mpsc::channel(CHAN_CAP);
+                        let (to_app, app_rx) = mpsc::channel(CHAN_CAP);
+                        let tx_queued = Arc::new(AtomicBool::new(false));
+                        let rx_queued = Arc::new(AtomicBool::new(false));
+                        let rx_backpressure = Arc::new(AtomicBool::new(false));
+                        let bridge = AcceptedTcpBridge {
+                            handle,
+                            from_handler: app_from,
+                            to_handler: Some(to_app),
+                            pending_tx: BytesMut::new(),
+                            src_addr: src,
+                            dst_addr: dst,
+                            handler_shutdown: false,
+                            tx_queued: Arc::clone(&tx_queued),
+                            rx_queued: Arc::clone(&rx_queued),
+                            rx_backpressure: Arc::clone(&rx_backpressure),
+                            visited_gen: visit_gen,
+                        };
+                        let id = if let Some(slot) = free_ids.pop() {
+                            tcp_bridges[slot] = Some(bridge);
+                            slot
+                        } else {
+                            let slot = tcp_bridges.len();
+                            tcp_bridges.push(Some(bridge));
+                            slot
+                        };
+                        active_tcp_flows.insert(flow_key, id);
+                        active_ids.push(id);
+
+                        let stream: ProxyStream = Box::new(TunChannelStream {
+                            bridge_id: id,
+                            tx: app_tx,
+                            rx: app_rx,
+                            ready_tx: Arc::clone(&ready_tx),
+                            ready_rx: Arc::clone(&ready_rx),
+                            tx_queued,
+                            rx_queued,
+                            rx_backpressure,
+                            io_notify: Arc::clone(&io_notify),
+                            read_buf: Bytes::new(),
+                            reserve_fut: std::sync::Mutex::new(None),
+                            shutdown_sent: false,
+                        });
+                        let meta = SessionMetadata::new(
+                            Arc::clone(&tag_shared),
+                            "tun",
+                            Network::Tcp,
+                            src,
+                            TargetAddr::from_socket_addr(dst),
+                        );
+                        let h = Arc::clone(&handler);
+                        tokio::spawn(async move {
+                            let _ = h.handle_tcp(stream, meta).await;
+                        });
+                        device.rx_queue.push_back(pkt);
                     }
-                    _ => break,
                 }
             }
-            if !s.is_active() && b.eof_sent {
-                to_remove.push(idx);
-            } else if matches!(
-                s.state(),
-                smol_tcp::State::Closed | smol_tcp::State::TimeWait
-            ) {
-                b.eof_sent = true;
-            }
-        }
-        for idx in to_remove.into_iter().rev() {
-            let removed = tcp_bridges.swap_remove(idx);
-            active_tcp_flows.remove(&(removed.src_addr, removed.dst_addr));
-            sockets.remove(removed.handle);
         }
 
-        if drained_rx {
+        // 2. Collect bridges woken by handler writes, shutdowns, drops, or RX backpressure release.
+        {
+            let mut q = ready_tx.lock().unwrap_or_else(|e| e.into_inner());
+            for id in q.drain(..) {
+                if let Some(b) = tcp_bridges.get(id).and_then(Option::as_ref) {
+                    b.tx_queued.store(false, Ordering::Release);
+                }
+                mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+            }
+        }
+        {
+            let mut q = ready_rx.lock().unwrap_or_else(|e| e.into_inner());
+            for id in q.drain(..) {
+                if let Some(b) = tcp_bridges.get(id).and_then(Option::as_ref) {
+                    b.rx_queued.store(false, Ordering::Release);
+                }
+                mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+            }
+        }
+        for id in pending_tx_ids.drain(..) {
+            mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+        }
+        if timer_fired {
+            for &id in active_tcp_flows.values() {
+                mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+            }
+        }
+
+        // 3. Pump handler -> smoltcp TCP sockets up to per-connection MAX_PENDING_TX.
+        for &id in &active_ids {
+            let Some(b) = tcp_bridges[id].as_mut() else {
+                continue;
+            };
+            while !b.handler_shutdown && b.pending_tx.len() < MAX_PENDING_TX {
+                match b.from_handler.try_recv() {
+                    Ok(TxMsg::Data(chunk)) => b.pending_tx.extend_from_slice(&chunk),
+                    Ok(TxMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                        b.handler_shutdown = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+            let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
+            if s.can_send()
+                && !b.pending_tx.is_empty()
+                && let Ok(sent) = s.send_slice(&b.pending_tx)
+            {
+                b.pending_tx.advance(sent);
+            }
+            if b.handler_shutdown && b.pending_tx.is_empty() && s.may_send() {
+                s.close();
+            }
+        }
+
+        let now_smol = SmolInstant::now();
+        let _ = iface.poll(now_smol, &mut device, &mut sockets);
+
+        // 4. After poll advances ACKs/window/state, send remaining pending TX, drain RX with
+        //    per-connection backpressure, propagate remote FIN, and reap closed flows.
+        let mut need_repoll = false;
+        to_remove.clear();
+        for &id in &active_ids {
+            let Some(b) = tcp_bridges[id].as_mut() else {
+                continue;
+            };
+            let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
+            if s.can_send()
+                && !b.pending_tx.is_empty()
+                && let Ok(sent) = s.send_slice(&b.pending_tx)
+                && sent > 0
+            {
+                b.pending_tx.advance(sent);
+                need_repoll = true;
+            }
+            if b.handler_shutdown && b.pending_tx.is_empty() && s.may_send() {
+                s.close();
+                need_repoll = true;
+            }
+            if !b.pending_tx.is_empty() || (!b.handler_shutdown && !b.from_handler.is_empty()) {
+                pending_tx_ids.push(id);
+            }
+
+            if let Some(to_handler) = b.to_handler.as_ref() {
+                while s.can_recv() {
+                    let Ok(permit) = to_handler.try_reserve() else {
+                        b.rx_backpressure.store(true, Ordering::Release);
+                        break;
+                    };
+                    let pulled = s.recv(|buf| {
+                        let n = buf.len();
+                        if n > 0 {
+                            if rx_slab.capacity() < n {
+                                rx_slab.reserve(n.max(64 * 1024));
+                            }
+                            rx_slab.extend_from_slice(buf);
+                            (n, Some(rx_slab.split().freeze()))
+                        } else {
+                            (0, None)
+                        }
+                    });
+                    match pulled {
+                        Ok(Some(chunk)) => {
+                            permit.send(chunk);
+                            need_repoll = true;
+                        }
+                        _ => break,
+                    }
+                }
+                // `may_recv()` is false in `Listen`/`SynReceived` before the handshake finishes;
+                // only signal EOF after the peer has actually sent FIN or the socket closed.
+                if matches!(
+                    s.state(),
+                    smol_tcp::State::CloseWait
+                        | smol_tcp::State::Closing
+                        | smol_tcp::State::LastAck
+                        | smol_tcp::State::TimeWait
+                        | smol_tcp::State::Closed
+                ) && !s.can_recv()
+                {
+                    b.to_handler = None;
+                }
+            }
+
+            if matches!(s.state(), smol_tcp::State::Closed)
+                || (matches!(s.state(), smol_tcp::State::TimeWait)
+                    && b.to_handler.is_none()
+                    && b.handler_shutdown)
+            {
+                to_remove.push(id);
+            }
+        }
+
+        for id in to_remove.drain(..) {
+            if let Some(removed) = tcp_bridges[id].take() {
+                active_tcp_flows.remove(&(removed.src_addr, removed.dst_addr));
+                sockets.remove(removed.handle);
+                free_ids.push(id);
+            }
+        }
+
+        // 5. Flush smoltcp TX IP packets and drain full `poll_egress` bursts (up to 64 segments)
+        //    because `Interface::poll()` emits at most one TCP segment per socket per call.
+        if need_repoll {
             let _ = iface.poll(SmolInstant::now(), &mut device, &mut sockets);
         }
+        let mut egress_rounds = 0usize;
+        loop {
+            while let Some(ip_pkt) = device.tx_queue.pop_front() {
+                if let Ok(Some(reusable)) = transport.send_packet_owned(ip_pkt).await {
+                    device.recycle(reusable);
+                }
+            }
+            if egress_rounds >= 64
+                || iface.poll_egress(SmolInstant::now(), &mut device, &mut sockets)
+                    == PollResult::None
+            {
+                break;
+            }
+            egress_rounds += 1;
+        }
 
-        // Flush smoltcp TX IP packets back to TUN transport
-        while let Some(ip_pkt) = device.tx_queue.pop_front() {
-            let _ = transport.send_packet(&ip_pkt).await;
+        // 6. Arm dynamic timer strictly when smoltcp schedules a positive delay.
+        if let Some(d) = iface.poll_delay(SmolInstant::now(), &sockets) {
+            let dur = Duration::from_micros(d.total_micros().max(1));
+            smol_timer.as_mut().reset(tokio::time::Instant::now() + dur);
+            smol_timer_armed = true;
+        } else {
+            smol_timer_armed = false;
         }
     }
 
@@ -331,21 +557,56 @@ impl PacketConn for TunUdpPacketConn {
 type PermitFuture = Pin<
     Box<
         dyn Future<
-                Output = std::result::Result<
-                    mpsc::OwnedPermit<Vec<u8>>,
-                    mpsc::error::SendError<()>,
-                >,
+                Output = std::result::Result<mpsc::OwnedPermit<TxMsg>, mpsc::error::SendError<()>>,
             > + Send,
     >,
 >;
 
 struct TunChannelStream {
-    tx: mpsc::Sender<Vec<u8>>,
-    rx: mpsc::Receiver<Vec<u8>>,
-    io_notify: Arc<tokio::sync::Notify>,
+    bridge_id: usize,
+    tx: mpsc::Sender<TxMsg>,
+    rx: mpsc::Receiver<Bytes>,
+    ready_tx: Arc<std::sync::Mutex<Vec<usize>>>,
+    ready_rx: Arc<std::sync::Mutex<Vec<usize>>>,
+    tx_queued: Arc<AtomicBool>,
+    rx_queued: Arc<AtomicBool>,
     rx_backpressure: Arc<AtomicBool>,
-    read_buf: BytesMut,
+    io_notify: Arc<tokio::sync::Notify>,
+    read_buf: Bytes,
     reserve_fut: std::sync::Mutex<Option<PermitFuture>>,
+    shutdown_sent: bool,
+}
+
+impl TunChannelStream {
+    #[inline]
+    fn wake_tx(&self) {
+        if !self.tx_queued.swap(true, Ordering::AcqRel) {
+            self.ready_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.bridge_id);
+            self.io_notify.notify_one();
+        }
+    }
+
+    #[inline]
+    fn wake_rx(&self) {
+        if !self.rx_queued.swap(true, Ordering::AcqRel) {
+            self.ready_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.bridge_id);
+            self.io_notify.notify_one();
+        }
+    }
+}
+
+impl Drop for TunChannelStream {
+    fn drop(&mut self) {
+        if !self.shutdown_sent {
+            self.wake_tx();
+        }
+    }
 }
 
 impl AsyncRead for TunChannelStream {
@@ -357,7 +618,7 @@ impl AsyncRead for TunChannelStream {
         if !self.read_buf.is_empty() {
             let n = buf.remaining().min(self.read_buf.len());
             buf.put_slice(&self.read_buf[..n]);
-            let _ = self.read_buf.split_to(n);
+            self.read_buf.advance(n);
             return Poll::Ready(Ok(()));
         }
         match self.rx.poll_recv(cx) {
@@ -365,12 +626,12 @@ impl AsyncRead for TunChannelStream {
                 if self.rx_backpressure.load(Ordering::Relaxed)
                     && self.rx_backpressure.swap(false, Ordering::AcqRel)
                 {
-                    self.io_notify.notify_one();
+                    self.wake_rx();
                 }
                 let n = buf.remaining().min(chunk.len());
                 buf.put_slice(&chunk[..n]);
                 if n < chunk.len() {
-                    self.read_buf.extend_from_slice(&chunk[n..]);
+                    self.read_buf = chunk.slice(n..);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -388,8 +649,8 @@ impl AsyncWrite for TunChannelStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if let Ok(permit) = this.tx.clone().try_reserve_owned() {
-            permit.send(buf.to_vec());
-            this.io_notify.notify_one();
+            permit.send(TxMsg::Data(Bytes::copy_from_slice(buf)));
+            this.wake_tx();
             return Poll::Ready(Ok(buf.len()));
         }
         if this.tx.is_closed() {
@@ -404,8 +665,8 @@ impl AsyncWrite for TunChannelStream {
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(permit)) => {
                 *guard = None;
-                permit.send(buf.to_vec());
-                this.io_notify.notify_one();
+                permit.send(TxMsg::Data(Bytes::copy_from_slice(buf)));
+                this.wake_tx();
                 Poll::Ready(Ok(buf.len()))
             }
             Poll::Ready(Err(_)) => {
@@ -423,8 +684,39 @@ impl AsyncWrite for TunChannelStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.shutdown_sent {
+            return Poll::Ready(Ok(()));
+        }
+        if let Ok(permit) = this.tx.clone().try_reserve_owned() {
+            permit.send(TxMsg::Shutdown);
+            this.shutdown_sent = true;
+            this.wake_tx();
+            return Poll::Ready(Ok(()));
+        }
+        if this.tx.is_closed() {
+            this.shutdown_sent = true;
+            return Poll::Ready(Ok(()));
+        }
+        let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
+        let tx_clone = this.tx.clone();
+        let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                *guard = None;
+                permit.send(TxMsg::Shutdown);
+                this.shutdown_sent = true;
+                this.wake_tx();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_)) => {
+                *guard = None;
+                this.shutdown_sent = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

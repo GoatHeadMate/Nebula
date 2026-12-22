@@ -1,14 +1,36 @@
 //! Global traffic counters and live connection tracking.
 
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{Notify, broadcast};
 
 use crate::metadata::{ConnId, SessionMetadata};
+
+#[derive(Default)]
+struct ConnIdHasher(u64);
+
+impl Hasher for ConnIdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
 
 const TRAFFIC_SHARDS: usize = 16;
 
@@ -69,6 +91,12 @@ impl TrafficStats {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Returns the active connection count directly without summing traffic shards.
+    #[inline]
+    pub fn active_connections(&self) -> u64 {
+        self.active_connections.0.load(Ordering::Relaxed)
+    }
+
     /// Takes a consistent snapshot of all counters summed across shards.
     pub fn snapshot(&self) -> TrafficSnapshot {
         let upload_total = self
@@ -114,11 +142,38 @@ pub struct TrackedConnection {
     pub upload_bytes: AtomicU64,
     /// Per-connection downloaded bytes (inlined to save a heap allocation per connection).
     pub download_bytes: AtomicU64,
-    /// Cancellation token used to forcibly terminate this connection.
-    pub cancel: CancellationToken,
+    /// Inline zero-alloc cancellation flag.
+    cancelled: AtomicBool,
+    /// Inline wakeup notification triggered on cancellation.
+    cancel_notify: Notify,
 }
 
 impl TrackedConnection {
+    /// Signals cancellation for this connection without heap allocations.
+    #[inline]
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::AcqRel) {
+            self.cancel_notify.notify_waiters();
+        }
+    }
+
+    /// Returns `true` if cancellation has been requested for this connection.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Completes once cancellation has been requested for this connection.
+    pub async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.cancel_notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Returns a serializable snapshot of this connection's current state.
     pub fn snapshot(&self) -> ConnectionSnapshot {
         ConnectionSnapshot {
@@ -162,7 +217,7 @@ pub enum ConnEvent {
 
 /// Concurrent registry of active connections with broadcast lifecycle events.
 pub struct ConnTracker {
-    connections: DashMap<ConnId, Arc<TrackedConnection>>,
+    connections: DashMap<ConnId, Arc<TrackedConnection>, BuildHasherDefault<ConnIdHasher>>,
     stats: Arc<TrafficStats>,
     events: broadcast::Sender<ConnEvent>,
 }
@@ -172,7 +227,7 @@ impl ConnTracker {
     pub fn new(event_capacity: usize) -> Self {
         let (events, _) = broadcast::channel(event_capacity.max(16));
         Self {
-            connections: DashMap::new(),
+            connections: DashMap::with_hasher(BuildHasherDefault::default()),
             stats: Arc::new(TrafficStats::new()),
             events,
         }
@@ -186,7 +241,8 @@ impl ConnTracker {
             metadata,
             upload_bytes: AtomicU64::new(0),
             download_bytes: AtomicU64::new(0),
-            cancel: CancellationToken::new(),
+            cancelled: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
         });
         self.connections.insert(id, Arc::clone(&conn));
         self.stats
@@ -217,11 +273,13 @@ impl ConnTracker {
             .active_connections
             .0
             .fetch_sub(1, Ordering::Relaxed);
-        let _ = self.events.send(ConnEvent::Closed {
-            id,
-            upload_bytes: conn.upload_bytes.load(Ordering::Relaxed),
-            download_bytes: conn.download_bytes.load(Ordering::Relaxed),
-        });
+        if self.events.receiver_count() != 0 {
+            let _ = self.events.send(ConnEvent::Closed {
+                id,
+                upload_bytes: conn.upload_bytes.load(Ordering::Relaxed),
+                download_bytes: conn.download_bytes.load(Ordering::Relaxed),
+            });
+        }
         Some(conn)
     }
 
@@ -244,7 +302,7 @@ impl ConnTracker {
     /// Signals cancellation for a single connection. Returns `true` if found.
     pub fn close(&self, id: ConnId) -> bool {
         if let Some(entry) = self.connections.get(&id) {
-            entry.cancel.cancel();
+            entry.cancel();
             true
         } else {
             false
@@ -255,7 +313,7 @@ impl ConnTracker {
     pub fn close_all(&self) -> usize {
         let mut count = 0;
         for entry in self.connections.iter() {
-            entry.cancel.cancel();
+            entry.cancel();
             count += 1;
         }
         count

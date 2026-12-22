@@ -1,15 +1,142 @@
 //! Session metadata, process attribution, sniffing results, and resolution strategies.
 
+use std::borrow::Cow;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::address::{Host, Network, TargetAddr};
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Reference-counted immutable string avoiding per-connection heap allocations for tags.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SharedStr(pub Arc<str>);
+
+impl SharedStr {
+    /// Returns the underlying string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for SharedStr {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SharedStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for SharedStr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<String> for SharedStr {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<&String> for SharedStr {
+    #[inline]
+    fn from(s: &String) -> Self {
+        Self(Arc::from(s.as_str()))
+    }
+}
+
+impl From<Arc<str>> for SharedStr {
+    #[inline]
+    fn from(s: Arc<str>) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&Arc<str>> for SharedStr {
+    #[inline]
+    fn from(s: &Arc<str>) -> Self {
+        Self(Arc::clone(s))
+    }
+}
+
+impl PartialEq<&str> for SharedStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SharedStr {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Serialize for SharedStr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self(Arc::from(s)))
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Zero-syscall RFC 4122 v4 UUID derived from a one-time random process seed + `ConnId`.
+#[inline]
+fn fast_session_uuid(conn_id: u64) -> Uuid {
+    static SEED: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(s0, s1) = SEED.get_or_init(|| {
+        let b = *Uuid::new_v4().as_bytes();
+        (
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        )
+    });
+    let hi = splitmix64(s0 ^ conn_id);
+    let lo = splitmix64(s1 ^ hi);
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&hi.to_le_bytes());
+    bytes[8..16].copy_from_slice(&lo.to_le_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 1
+    Uuid::from_bytes(bytes)
+}
 
 /// Monotonically increasing connection identifier within a running kernel instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -99,9 +226,9 @@ pub struct SessionMetadata {
     /// Stable UUID for API and observability correlation.
     pub session_uuid: Uuid,
     /// Tag of the inbound listener that accepted this session.
-    pub inbound_tag: String,
+    pub inbound_tag: SharedStr,
     /// Inbound protocol type (e.g., `mixed`, `tun`, `tproxy`).
-    pub inbound_type: String,
+    pub inbound_type: Cow<'static, str>,
     /// Transport protocol (`tcp` or `udp`).
     pub network: Network,
     /// Client source socket address.
@@ -132,15 +259,16 @@ pub struct SessionMetadata {
 impl SessionMetadata {
     /// Creates a new session metadata object with a freshly assigned ID and timestamp.
     pub fn new(
-        inbound_tag: impl Into<String>,
-        inbound_type: impl Into<String>,
+        inbound_tag: impl Into<SharedStr>,
+        inbound_type: impl Into<Cow<'static, str>>,
         network: Network,
         src_addr: SocketAddr,
         dst: TargetAddr,
     ) -> Self {
+        let id = ConnId::next();
         Self {
-            id: ConnId::next(),
-            session_uuid: Uuid::new_v4(),
+            id,
+            session_uuid: fast_session_uuid(id.0),
             inbound_tag: inbound_tag.into(),
             inbound_type: inbound_type.into(),
             network,

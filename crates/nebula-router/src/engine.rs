@@ -1,5 +1,6 @@
 //! Immutable compiled routing engine with lazy DNS resolution, sub-rules, and `explain()`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -85,12 +86,35 @@ impl ExplainQuery {
             network: meta.network,
             src_ip: Some(meta.src_addr.ip()),
             src_port: Some(meta.src_addr.port()),
-            inbound: Some(meta.inbound_tag.clone()),
+            inbound: Some(meta.inbound_tag.to_string()),
             process_name: meta.process.as_ref().and_then(|p| p.name.clone()),
             process_path: meta.process.as_ref().and_then(|p| p.path.clone()),
             uid: meta.process.as_ref().and_then(|p| p.uid),
             sniffed_protocol: meta.sniff.as_ref().map(|s| s.protocol),
         }
+    }
+}
+
+struct EvalInput<'a> {
+    domain: Option<&'a str>,
+    ip: Option<IpAddr>,
+    port: u16,
+    network: Network,
+    src_ip: Option<IpAddr>,
+    src_port: Option<u16>,
+    inbound: Option<&'a str>,
+    process_name: Option<&'a str>,
+    process_path: Option<&'a str>,
+    uid: Option<u32>,
+    sniffed_protocol: Option<SniffProtocol>,
+}
+
+fn normalize_domain_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_ascii_lowercase())
     }
 }
 
@@ -324,14 +348,26 @@ impl CompiledRouter {
         self.mode.store(encode_mode(mode), Ordering::Relaxed);
     }
 
-    /// Evaluates an active [`SessionMetadata`] returning the routing decision.
+    /// Evaluates an active [`SessionMetadata`] returning the routing decision without cloning metadata.
     pub async fn match_session(
         &self,
         meta: &SessionMetadata,
         resolver: Option<&dyn DnsResolver>,
     ) -> Result<RouteDecision> {
-        let query = ExplainQuery::from_metadata(meta);
-        self.evaluate(&query, resolver, false).await
+        let input = EvalInput {
+            domain: meta.effective_domain(),
+            ip: meta.effective_ip(),
+            port: meta.dst.port,
+            network: meta.network,
+            src_ip: Some(meta.src_addr.ip()),
+            src_port: Some(meta.src_addr.port()),
+            inbound: Some(meta.inbound_tag.as_str()),
+            process_name: meta.process.as_ref().and_then(|p| p.name.as_deref()),
+            process_path: meta.process.as_ref().and_then(|p| p.path.as_deref()),
+            uid: meta.process.as_ref().and_then(|p| p.uid),
+            sniffed_protocol: meta.sniff.as_ref().map(|s| s.protocol),
+        };
+        self.evaluate(&input, resolver, false).await
     }
 
     /// Evaluates a dry-run [`ExplainQuery`] and returns a step-by-step evaluation trace.
@@ -340,12 +376,25 @@ impl CompiledRouter {
         query: &ExplainQuery,
         resolver: Option<&dyn DnsResolver>,
     ) -> Result<RouteDecision> {
-        self.evaluate(query, resolver, true).await
+        let input = EvalInput {
+            domain: query.host.as_domain(),
+            ip: query.host.as_ip(),
+            port: query.host.port,
+            network: query.network,
+            src_ip: query.src_ip,
+            src_port: query.src_port,
+            inbound: query.inbound.as_deref(),
+            process_name: query.process_name.as_deref(),
+            process_path: query.process_path.as_deref(),
+            uid: query.uid,
+            sniffed_protocol: query.sniffed_protocol,
+        };
+        self.evaluate(&input, resolver, true).await
     }
 
     async fn evaluate(
         &self,
-        query: &ExplainQuery,
+        query: &EvalInput<'_>,
         resolver: Option<&dyn DnsResolver>,
         record_trace: bool,
     ) -> Result<RouteDecision> {
@@ -373,8 +422,9 @@ impl CompiledRouter {
             KernelMode::Rule => {}
         }
 
-        let domain = query.host.as_domain().map(normalize_domain);
-        let mut known_ips: Vec<IpAddr> = query.host.as_ip().into_iter().collect();
+        let domain = query.domain.map(normalize_domain_cow);
+        let inline_ip = query.ip;
+        let mut resolved_ips: Vec<IpAddr> = Vec::new();
         let mut dns_attempted = false;
         let mut sub_rule_chain = Vec::new();
         let mut trace = Vec::new();
@@ -404,7 +454,7 @@ impl CompiledRouter {
                 let rule = &current_rules[idx];
                 cursor += 1;
                 let mut note = None;
-                if rule.needs_ip && known_ips.is_empty() {
+                if rule.needs_ip && inline_ip.is_none() && resolved_ips.is_empty() {
                     if rule.no_resolve {
                         note = record_trace.then(|| "skipped DNS (no_resolve)".into());
                     } else if !dns_attempted
@@ -416,7 +466,7 @@ impl CompiledRouter {
                             Ok(ips) => {
                                 note =
                                     record_trace.then(|| format!("lazy resolved {dom} -> {ips:?}"));
-                                known_ips = ips;
+                                resolved_ips = ips;
                             }
                             Err(e) => {
                                 note =
@@ -426,8 +476,12 @@ impl CompiledRouter {
                     }
                 }
 
-                let matched =
-                    self.eval_matcher(&rule.matcher, query, domain.as_deref(), &known_ips);
+                let known_ips: &[IpAddr] = if !resolved_ips.is_empty() {
+                    &resolved_ips
+                } else {
+                    inline_ip.as_slice()
+                };
+                let matched = self.eval_matcher(&rule.matcher, query, domain.as_deref(), known_ips);
 
                 if record_trace {
                     trace.push(ExplainStep {
@@ -456,7 +510,7 @@ impl CompiledRouter {
                         matched_rule_index: Some(idx),
                         matched_rule_desc: rule.desc.clone(),
                         sub_rule_chain,
-                        resolved_ips: known_ips,
+                        resolved_ips,
                         trace,
                     });
                 }
@@ -477,7 +531,7 @@ impl CompiledRouter {
             matched_rule_index: None,
             matched_rule_desc: "default_fallback".into(),
             sub_rule_chain,
-            resolved_ips: known_ips,
+            resolved_ips,
             trace,
         })
     }
@@ -485,7 +539,7 @@ impl CompiledRouter {
     fn eval_matcher(
         &self,
         matcher: &CompiledMatcher,
-        query: &ExplainQuery,
+        query: &EvalInput<'_>,
         domain: Option<&str>,
         known_ips: &[IpAddr],
     ) -> bool {
@@ -520,17 +574,15 @@ impl CompiledRouter {
                 domain.is_some_and(|d| set.matches_domain(d))
                     || known_ips.iter().any(|ip| set.matches_ip(*ip))
             }
-            CompiledMatcher::Port(spec) => spec.matches(query.host.port),
+            CompiledMatcher::Port(spec) => spec.matches(query.port),
             CompiledMatcher::SrcPort(spec) => query.src_port.is_some_and(|p| spec.matches(p)),
             CompiledMatcher::Network(net) => query.network == *net,
-            CompiledMatcher::Inbound(tag) => query.inbound.as_deref() == Some(tag.as_str()),
+            CompiledMatcher::Inbound(tag) => query.inbound == Some(tag.as_str()),
             CompiledMatcher::ProcessName(expected) => query
                 .process_name
-                .as_deref()
                 .is_some_and(|p| p.to_ascii_lowercase() == *expected),
             CompiledMatcher::ProcessPath(expected) => query
                 .process_path
-                .as_deref()
                 .is_some_and(|p| p.to_ascii_lowercase().contains(expected)),
             CompiledMatcher::Uid(uid) => query.uid == Some(*uid),
             CompiledMatcher::SniffedProtocol(proto) => query.sniffed_protocol == Some(*proto),

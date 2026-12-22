@@ -164,6 +164,11 @@ fn udp_bind_addr(ipv6: bool, loopback: bool) -> SocketAddr {
 #[async_trait]
 impl Dialer for DirectDialer {
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
+        // Pure-IP fast path avoids allocating a temporary Vec<SocketAddr>.
+        if let Some(ip) = dst.as_ip() {
+            let stream = self.connect_one(SocketAddr::new(ip, dst.port)).await?;
+            return Ok(Box::new(stream));
+        }
         // Reuse router-resolved IPs (preserving full multi-IP fallback and racing)
         // when dialing the exact domain already resolved in this session.
         let addrs = if dst.as_domain().is_some()

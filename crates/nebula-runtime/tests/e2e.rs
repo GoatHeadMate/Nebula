@@ -592,3 +592,129 @@ type = "reject"
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn continuous_hot_reload_and_connection_churn_stability() {
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg_for_round = |round: usize| {
+        let mode = if round % 2 == 0 { "rule" } else { "direct" };
+        let toml = format!(
+            r#"
+rules = ["match_all -> direct"]
+
+[kernel]
+mode = "{mode}"
+find_process_mode = "off"
+default_outbound = "direct"
+
+[api]
+enabled = false
+
+[dns]
+enabled = false
+
+[sniffer]
+enabled = false
+
+[[inbounds]]
+tag = "mixed"
+type = "mixed"
+listen = "127.0.0.1:0"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#
+        );
+        load_from_str(&toml, ConfigFormat::Toml, |_| None)
+            .unwrap()
+            .0
+    };
+
+    let kernel = NebulaKernel::start(cfg_for_round(0)).await.unwrap();
+    let proxy = kernel.bound_addresses().inbounds["mixed"];
+    let req = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut rss_at_10 = 0u64;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut rss_at_30 = 0u64;
+    for round in 1..=30 {
+        kernel.reload(cfg_for_round(round)).unwrap();
+        for _ in 0..4 {
+            let mut c = TcpStream::connect(proxy).await.unwrap();
+            let _ = c.set_nodelay(true);
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = [0u8; 128];
+            let mut pos = 0;
+            loop {
+                let n = c.read(&mut resp[pos..]).await.unwrap();
+                assert!(n > 0);
+                pos += n;
+                if resp[..pos].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            c.write_all(b"churn-check").await.unwrap();
+            let mut out = [0u8; 11];
+            c.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"churn-check");
+            c.shutdown().await.unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if round == 10 || round == 30 {
+                let rss = std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|txt| {
+                        txt.lines().find_map(|l| {
+                            l.strip_prefix("VmRSS:")
+                                .and_then(|r| r.split_whitespace().next())
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .map(|kb| kb * 1024)
+                        })
+                    })
+                    .unwrap_or(0);
+                if round == 10 {
+                    rss_at_10 = rss;
+                } else {
+                    rss_at_30 = rss;
+                }
+            }
+        }
+    }
+
+    // Wait briefly for relay tasks to drop SessionGuards.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        nebula_api::ControlPlane::info(kernel.as_ref()).active_connections,
+        0
+    );
+    if rss_at_10 > 0 && rss_at_30 > 0 {
+        let growth = rss_at_30.saturating_sub(rss_at_10);
+        assert!(
+            growth < 32 * 1024 * 1024,
+            "unexpected RSS growth across 20 reload rounds: {growth} bytes"
+        );
+    }
+
+    kernel.shutdown();
+    echo_srv.abort();
+}

@@ -530,4 +530,271 @@ mod tests {
         );
         assert!(win_down.iter().any(|c| c.contains(&"delete".to_string())));
     }
+
+    #[tokio::test]
+    async fn tun_stack_tcp_half_close_propagates_fin() {
+        struct HalfCloseHandler;
+        #[async_trait]
+        impl SessionHandler for HalfCloseHandler {
+            async fn handle_tcp(&self, mut s: ProxyStream, _meta: SessionMetadata) -> Result<()> {
+                let mut req = Vec::new();
+                s.read_to_end(&mut req).await?;
+                assert_eq!(req, b"half-req");
+                s.write_all(b"half-resp").await?;
+                s.shutdown().await?;
+                Ok(())
+            }
+            async fn handle_udp(
+                &self,
+                _c: Box<dyn PacketConn>,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(128);
+        let cancel = CancellationToken::new();
+        let srv = tokio::spawn(run_tun_stack(
+            "tun-fin".into(),
+            stack_dev,
+            1500,
+            Arc::new(HalfCloseHandler),
+            cancel.clone(),
+        ));
+
+        let mut dev = TestDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::now(),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut tcp = smol_tcp::Socket::new(
+            smol_tcp::SocketBuffer::new(vec![0u8; 4096]),
+            smol_tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        tcp.connect(
+            iface.context(),
+            (IpAddress::v4(93, 184, 216, 34), 80),
+            50100,
+        )
+        .unwrap();
+        let th = sockets.add(tcp);
+
+        let mut sent_and_closed = false;
+        let mut got = Vec::new();
+        let mut saw_remote_eof = false;
+        for _ in 0..500 {
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            let ts = sockets.get_mut::<smol_tcp::Socket>(th);
+            if ts.can_send() && !sent_and_closed {
+                let _ = ts.send_slice(b"half-req");
+                ts.close();
+                sent_and_closed = true;
+            }
+            if ts.can_recv() {
+                let mut b = [0u8; 64];
+                if let Ok(n) = ts.recv_slice(&mut b) {
+                    got.extend_from_slice(&b[..n]);
+                }
+            }
+            if sent_and_closed && !ts.may_recv() && !ts.can_recv() {
+                saw_remote_eof = true;
+            }
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            while let Some(pkt) = dev.tx.pop_front() {
+                client_dev.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(2), client_dev.recv_packet()).await
+            {
+                dev.rx.push_back(pkt);
+            }
+            if saw_remote_eof && got == b"half-resp" {
+                break;
+            }
+        }
+        cancel.cancel();
+        let _ = srv.await;
+        assert_eq!(got, b"half-resp");
+        assert!(saw_remote_eof);
+    }
+
+    #[tokio::test]
+    async fn tun_stack_udp_multi_destination_routes_independently() {
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(128);
+        let cancel = CancellationToken::new();
+        let srv = tokio::spawn(run_tun_stack(
+            "tun-udp-4t".into(),
+            stack_dev,
+            1500,
+            Arc::new(EchoHandler),
+            cancel.clone(),
+        ));
+
+        let mut dev = TestDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::now(),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut udp = smol_udp::Socket::new(
+            smol_udp::PacketBuffer::new(vec![smol_udp::PacketMetadata::EMPTY; 8], vec![0u8; 2048]),
+            smol_udp::PacketBuffer::new(vec![smol_udp::PacketMetadata::EMPTY; 8], vec![0u8; 2048]),
+        );
+        udp.bind(50200).unwrap();
+        let uh = sockets.add(udp);
+
+        let dst_a = (IpAddress::v4(198, 18, 0, 10), 53);
+        let dst_b = (IpAddress::v4(198, 18, 0, 20), 5353);
+        let mut sent = false;
+        let mut replies = Vec::new();
+        for _ in 0..200 {
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            let us = sockets.get_mut::<smol_udp::Socket>(uh);
+            if !sent {
+                let _ = us.send_slice(b"to-a", dst_a);
+                let _ = us.send_slice(b"to-b", dst_b);
+                sent = true;
+            }
+            while let Ok((data, meta)) = us.recv() {
+                replies.push((meta.endpoint.addr, meta.endpoint.port, data.to_vec()));
+            }
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            while let Some(pkt) = dev.tx.pop_front() {
+                client_dev.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(2), client_dev.recv_packet()).await
+            {
+                dev.rx.push_back(pkt);
+            }
+            if replies.len() == 2 {
+                break;
+            }
+        }
+        cancel.cancel();
+        let _ = srv.await;
+        assert!(replies.contains(&(dst_a.0, dst_a.1, b"to-a".to_vec())));
+        assert!(replies.contains(&(dst_b.0, dst_b.1, b"to-b".to_vec())));
+    }
+
+    #[tokio::test]
+    async fn tun_stack_multi_flow_concurrent_transfer() {
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(256);
+        let cancel = CancellationToken::new();
+        let srv = tokio::spawn(run_tun_stack(
+            "tun-4f".into(),
+            stack_dev,
+            1500,
+            Arc::new(EchoHandler),
+            cancel.clone(),
+        ));
+
+        let mut dev = TestDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::now(),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let flows = 4usize;
+        let len = 64 * 1024usize;
+        let mut handles = Vec::new();
+        let mut payloads = Vec::new();
+        let mut sent = vec![0usize; flows];
+        let mut got = (0..flows)
+            .map(|_| Vec::with_capacity(len))
+            .collect::<Vec<_>>();
+        for i in 0..flows {
+            let mut tcp = smol_tcp::Socket::new(
+                smol_tcp::SocketBuffer::new(vec![0u8; 65535]),
+                smol_tcp::SocketBuffer::new(vec![0u8; 65535]),
+            );
+            tcp.connect(
+                iface.context(),
+                (IpAddress::v4(93, 184, 216, 34), 8080),
+                50300 + i as u16,
+            )
+            .unwrap();
+            handles.push(sockets.add(tcp));
+            payloads.push(
+                (0..len)
+                    .map(|j| ((i * 31 + j) % 251) as u8)
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        for _ in 0..3000 {
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            for i in 0..flows {
+                let ts = sockets.get_mut::<smol_tcp::Socket>(handles[i]);
+                if ts.can_send()
+                    && sent[i] < len
+                    && let Ok(n) = ts.send_slice(&payloads[i][sent[i]..])
+                {
+                    sent[i] += n;
+                }
+                while ts.can_recv() {
+                    let mut tmp = [0u8; 8192];
+                    if let Ok(n) = ts.recv_slice(&mut tmp)
+                        && n > 0
+                    {
+                        got[i].extend_from_slice(&tmp[..n]);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            while let Some(pkt) = dev.tx.pop_front() {
+                client_dev.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(1), client_dev.recv_packet()).await
+            {
+                dev.rx.push_back(pkt);
+            }
+            if (0..flows).all(|i| got[i].len() == len) {
+                break;
+            }
+        }
+        cancel.cancel();
+        let _ = srv.await;
+        for i in 0..flows {
+            assert_eq!(got[i], payloads[i], "flow {i} payload mismatch");
+        }
+    }
 }

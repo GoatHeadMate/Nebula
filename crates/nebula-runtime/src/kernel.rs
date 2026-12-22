@@ -534,7 +534,7 @@ impl SessionHandler for KernelSessionHandler {
     async fn handle_tcp(&self, stream: ProxyStream, mut meta: SessionMetadata) -> Result<()> {
         let state = self.kernel.state();
         if state.config.kernel.max_connections > 0
-            && self.kernel.tracker.stats().snapshot().active_connections
+            && self.kernel.tracker.stats_ref().active_connections()
                 >= state.config.kernel.max_connections as u64
         {
             return Err(NebulaError::Protocol("max_connections reached".into()));
@@ -591,7 +591,11 @@ impl SessionHandler for KernelSessionHandler {
         meta.resolved_ips = decision.resolved_ips;
         meta.matched_rule = Some(decision.matched_rule_desc);
         let outbound = state.resolve_action_outbound(&decision.action)?;
-        meta.outbound_chain = resolve_outbound_chain(outbound.tag(), &state.groups);
+        meta.outbound_chain = if state.groups.is_empty() {
+            vec![outbound.tag().to_string()]
+        } else {
+            resolve_outbound_chain(outbound.tag(), &state.groups)
+        };
 
         let dial_target = meta.effective_target();
 
@@ -615,7 +619,6 @@ impl SessionHandler for KernelSessionHandler {
 
         let upstream = outbound.dial_tcp(&dial_target, &tracked.metadata).await?;
         let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
-        let cancel = tracked.cancel.clone();
         if let Some(peeked) = peeked_stream {
             copy_bidirectional_refs(
                 peeked,
@@ -624,7 +627,7 @@ impl SessionHandler for KernelSessionHandler {
                 &tracked.upload_bytes,
                 &tracked.download_bytes,
                 Some(self.kernel.tracker.stats_ref()),
-                cancel,
+                tracked.wait_cancelled(),
             )
             .await
             .map(|_| ())
@@ -636,7 +639,7 @@ impl SessionHandler for KernelSessionHandler {
                 &tracked.upload_bytes,
                 &tracked.download_bytes,
                 Some(self.kernel.tracker.stats_ref()),
-                cancel,
+                tracked.wait_cancelled(),
             )
             .await
             .map(|_| ())
@@ -652,7 +655,7 @@ impl SessionHandler for KernelSessionHandler {
     ) -> Result<()> {
         let state = self.kernel.state();
         if state.config.kernel.max_connections > 0
-            && self.kernel.tracker.stats().snapshot().active_connections
+            && self.kernel.tracker.stats_ref().active_connections()
                 >= state.config.kernel.max_connections as u64
         {
             return Err(NebulaError::Protocol("max_connections reached".into()));
@@ -689,7 +692,11 @@ impl SessionHandler for KernelSessionHandler {
         let decision = state.router.match_session(&meta, Some(dns_ref)).await?;
         meta.matched_rule = Some(decision.matched_rule_desc);
         let outbound = state.resolve_action_outbound(&decision.action)?;
-        meta.outbound_chain = resolve_outbound_chain(outbound.tag(), &state.groups);
+        meta.outbound_chain = if state.groups.is_empty() {
+            vec![outbound.tag().to_string()]
+        } else {
+            resolve_outbound_chain(outbound.tag(), &state.groups)
+        };
 
         let tracked = self.kernel.tracker.track(meta);
         let mut fwd_pkt = first_pkt;
@@ -702,16 +709,19 @@ impl SessionHandler for KernelSessionHandler {
             .fetch_add(first_len, std::sync::atomic::Ordering::Relaxed);
 
         let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
-        let stats = self.kernel.tracker.stats();
+        let stats = self.kernel.tracker.stats_ref();
         stats.add_upload(first_len);
-        let cancel = tracked.cancel.clone();
+        let cancel_fut = tracked.wait_cancelled();
+        tokio::pin!(cancel_fut);
+        let mut idle_sleep = std::pin::pin!(tokio::time::sleep(idle));
 
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = tokio::time::timeout(idle, client.recv_packet()) => {
+                _ = &mut cancel_fut => break,
+                _ = &mut idle_sleep => break,
+                res = client.recv_packet() => {
                     match res {
-                        Ok(Ok(mut pkt)) => {
+                        Ok(mut pkt) => {
                             if let Some(ip) = pkt.dst.as_ip()
                                 && let Some(dom) = state.dns.lookup_fake_ip(ip)
                             {
@@ -723,19 +733,21 @@ impl SessionHandler for KernelSessionHandler {
                             }
                             tracked.upload_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
                             stats.add_upload(n);
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
                         }
                         _ => break,
                     }
                 }
-                res = tokio::time::timeout(idle, remote.recv_packet()) => {
+                res = remote.recv_packet() => {
                     match res {
-                        Ok(Ok(pkt)) => {
+                        Ok(pkt) => {
                             let n = pkt.payload.len() as u64;
                             if client.send_packet(pkt).await.is_err() {
                                 break;
                             }
                             tracked.download_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
                             stats.add_download(n);
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
                         }
                         _ => break,
                     }
@@ -952,7 +964,7 @@ impl ControlPlane for NebulaKernel {
 
     fn memory_info(&self) -> MemoryInfo {
         let rss_bytes = read_linux_rss_bytes();
-        let active = self.tracker.stats().snapshot().active_connections as usize;
+        let active = self.tracker.stats_ref().active_connections() as usize;
         MemoryInfo {
             rss_bytes,
             active_connections: active,

@@ -15,7 +15,6 @@ libc.workspace = true
 nebula-config.workspace = true
 nebula-core.workspace = true
 nebula-dns.workspace = true
-nebula-sniffer.workspace = true
 nebula-transport.workspace = true
 socket2.workspace = true
 tokio.workspace = true

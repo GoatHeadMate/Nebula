@@ -12,7 +12,7 @@ pub mod traits;
 pub use address::{Host, Network, TargetAddr, normalize_domain};
 pub use error::{NebulaError, Result};
 pub use metadata::{
-    ConnId, ProcessInfo, ResolveStrategy, SessionMetadata, SniffProtocol, SniffResult,
+    ConnId, ProcessInfo, ResolveStrategy, SessionMetadata, SharedStr, SniffProtocol, SniffResult,
 };
 pub use stream::{
     AsyncStream, CountingStream, Packet, PacketConn, ProxyStream, copy_bidirectional_counted,
@@ -168,7 +168,7 @@ mod tests {
         tracked.upload_bytes.store(128, Ordering::Relaxed);
         tracked.download_bytes.store(512, Ordering::Relaxed);
         assert!(tracker.close(tracked.id));
-        assert!(tracked.cancel.is_cancelled());
+        assert!(tracked.is_cancelled());
 
         let closed = tracker.unregister(tracked.id).expect("unregister existing");
         assert_eq!(closed.upload_bytes, 128);
@@ -251,5 +251,147 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(result, Err(NebulaError::Timeout(_))));
+    }
+
+    #[tokio::test]
+    async fn unidirectional_download_survives_past_idle_timeout() {
+        let (mut client, a) = tokio::io::duplex(4096);
+        let (b, mut server) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(copy_bidirectional_counted(
+            a,
+            b,
+            Duration::from_millis(120),
+            Arc::default(),
+            Arc::default(),
+            None,
+            CancellationToken::new(),
+        ));
+
+        let sender = tokio::spawn(async move {
+            for i in 0u8..16 {
+                server.write_all(&[i; 1024]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            server.shutdown().await.unwrap();
+        });
+
+        let mut got = Vec::with_capacity(16 * 1024);
+        client.read_to_end(&mut got).await.unwrap();
+        client.shutdown().await.unwrap();
+        sender.await.unwrap();
+        let (sent, recv) = relay.await.unwrap().unwrap();
+        assert_eq!(got.len(), 16 * 1024);
+        assert_eq!(sent, 0);
+        assert_eq!(recv, 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn unidirectional_upload_survives_past_idle_timeout() {
+        let (mut client, a) = tokio::io::duplex(4096);
+        let (b, mut server) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(copy_bidirectional_counted(
+            a,
+            b,
+            Duration::from_millis(120),
+            Arc::default(),
+            Arc::default(),
+            None,
+            CancellationToken::new(),
+        ));
+
+        let sender = tokio::spawn(async move {
+            for i in 0u8..16 {
+                client.write_all(&[i; 1024]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            client.shutdown().await.unwrap();
+        });
+
+        let mut got = Vec::with_capacity(16 * 1024);
+        server.read_to_end(&mut got).await.unwrap();
+        server.shutdown().await.unwrap();
+        sender.await.unwrap();
+        let (sent, recv) = relay.await.unwrap().unwrap();
+        assert_eq!(got.len(), 16 * 1024);
+        assert_eq!(sent, 16 * 1024);
+        assert_eq!(recv, 0);
+    }
+
+    #[tokio::test]
+    async fn half_close_download_survives_past_idle_timeout() {
+        let (mut client, a) = tokio::io::duplex(4096);
+        let (b, mut server) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(copy_bidirectional_counted(
+            a,
+            b,
+            Duration::from_millis(120),
+            Arc::default(),
+            Arc::default(),
+            None,
+            CancellationToken::new(),
+        ));
+
+        let srv = tokio::spawn(async move {
+            let mut req = Vec::new();
+            server.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"GET /stream");
+            for i in 0u8..12 {
+                server.write_all(&[i; 1024]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            server.shutdown().await.unwrap();
+        });
+
+        client.write_all(b"GET /stream").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::with_capacity(12 * 1024);
+        client.read_to_end(&mut got).await.unwrap();
+        srv.await.unwrap();
+        let (sent, recv) = relay.await.unwrap().unwrap();
+        assert_eq!(got.len(), 12 * 1024);
+        assert_eq!(sent, 11);
+        assert_eq!(recv, 12 * 1024);
+    }
+
+    #[tokio::test]
+    async fn blocked_write_times_out_while_other_direction_active() {
+        let (mut client, a) = tokio::io::duplex(4096);
+        let (b, mut server) = tokio::io::duplex(16);
+        let relay = tokio::spawn(copy_bidirectional_counted(
+            a,
+            b,
+            Duration::from_millis(100),
+            Arc::default(),
+            Arc::default(),
+            None,
+            CancellationToken::new(),
+        ));
+
+        let trickle = tokio::spawn(async move {
+            for _ in 0..25 {
+                if server.write_all(&[0x42]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        client.write_all(&[0x55; 128]).await.unwrap();
+        let drain = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok(n) = client.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(NebulaError::Timeout(_))), "{result:?}");
+
+        trickle.abort();
+        drain.abort();
     }
 }

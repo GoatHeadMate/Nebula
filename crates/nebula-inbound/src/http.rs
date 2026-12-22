@@ -27,9 +27,9 @@ pub async fn handle_http_stream(
 ) -> Result<()> {
     handle_http_stream_with_buf(
         stream,
-        BytesMut::with_capacity(2048),
+        BytesMut::with_capacity(512),
         peer,
-        tag,
+        Arc::from(tag),
         users,
         handler,
     )
@@ -42,7 +42,7 @@ pub async fn handle_http_stream_with_buf<S: AsyncStream>(
     mut stream: S,
     mut buf: BytesMut,
     peer: SocketAddr,
-    tag: &str,
+    tag: Arc<str>,
     users: &[UserCredential],
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
@@ -63,6 +63,34 @@ pub async fn handle_http_stream_with_buf<S: AsyncStream>(
     };
 
     let (header, leftover) = buf.split_at(header_end);
+
+    // Fast path for unauthenticated CONNECT: validate UTF-8 only on the request line.
+    if users.is_empty()
+        && let Some(line_end) = header.windows(2).position(|w| w == b"\r\n")
+        && let Ok(req_line) = std::str::from_utf8(&header[..line_end])
+    {
+        let mut parts = req_line.split_whitespace();
+        if let (Some(method), Some(target_raw)) = (parts.next(), parts.next())
+            && method.eq_ignore_ascii_case("CONNECT")
+        {
+            let dst: TargetAddr = target_raw.parse()?;
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            stream.flush().await?;
+            let wrapped: ProxyStream = if leftover.is_empty() {
+                Box::new(stream)
+            } else {
+                Box::new(PrefixedStream::new(
+                    Box::new(stream),
+                    buf.split_off(header_end),
+                ))
+            };
+            let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
+            return handler.handle_tcp(wrapped, meta).await;
+        }
+    }
+
     let head = std::str::from_utf8(header)
         .map_err(|_| NebulaError::Protocol("non-UTF8 HTTP proxy header".into()))?;
 
@@ -233,9 +261,9 @@ impl HttpInbound {
                     tokio::spawn(async move {
                         let _ = handle_http_stream_with_buf(
                             stream,
-                            BytesMut::with_capacity(2048),
+                            BytesMut::with_capacity(512),
                             peer,
-                            &tag,
+                            tag,
                             &users,
                             handler,
                         )

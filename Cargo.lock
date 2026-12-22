@@ -1692,7 +1692,6 @@ dependencies = [
  "nebula-config",
  "nebula-core",
  "nebula-dns",
- "nebula-sniffer",
  "nebula-transport",
  "socket2",
  "tokio",

@@ -15,6 +15,26 @@ pub trait PacketTransport: Send + Sync {
     async fn recv_packet(&self) -> Result<Vec<u8>>;
     /// Writes a raw IPv4 or IPv6 packet to the TUN interface.
     async fn send_packet(&self, pkt: &[u8]) -> Result<()>;
+
+    /// Non-blocking attempt to receive a queued packet, when supported.
+    fn try_recv_packet(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Awaits at least one packet and opportunistically drains up to `max` ready packets.
+    async fn recv_packets(&self, batch: &mut Vec<Vec<u8>>, max: usize) -> Result<usize> {
+        if max == 0 {
+            return Ok(0);
+        }
+        batch.push(self.recv_packet().await?);
+        Ok(1)
+    }
+
+    /// Sends an owned packet buffer, returning it for pooling when the transport copied it out.
+    async fn send_packet_owned(&self, pkt: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        self.send_packet(&pkt).await?;
+        Ok(Some(pkt))
+    }
 }
 
 /// Paired in-memory IP packet transport enabling unprivileged WSL2 integration tests.
@@ -57,6 +77,41 @@ impl PacketTransport for ChannelTunTransport {
             .send(pkt.to_vec())
             .await
             .map_err(|_| NebulaError::Closed("channel TUN send closed".into()))
+    }
+
+    fn try_recv_packet(&self) -> Option<Vec<u8>> {
+        self.rx.try_lock().ok()?.try_recv().ok()
+    }
+
+    async fn recv_packets(&self, batch: &mut Vec<Vec<u8>>, max: usize) -> Result<usize> {
+        if max == 0 {
+            return Ok(0);
+        }
+        let mut rx = self.rx.lock().await;
+        let first = rx
+            .recv()
+            .await
+            .ok_or_else(|| NebulaError::Closed("channel TUN closed".into()))?;
+        batch.push(first);
+        let mut count = 1;
+        while count < max {
+            match rx.try_recv() {
+                Ok(pkt) => {
+                    batch.push(pkt);
+                    count += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(count)
+    }
+
+    async fn send_packet_owned(&self, pkt: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        self.tx
+            .send(pkt)
+            .await
+            .map_err(|_| NebulaError::Closed("channel TUN send closed".into()))?;
+        Ok(None)
     }
 }
 
@@ -344,6 +399,42 @@ impl PacketTransport for LinuxTunDevice {
                 Ok(Ok(())) => return Ok(()),
                 Ok(Err(e)) => return Err(NebulaError::Io(e)),
                 Err(_would_block) => continue,
+            }
+        }
+    }
+
+    async fn recv_packets(&self, batch: &mut Vec<Vec<u8>>, max: usize) -> Result<usize> {
+        use std::io::Read;
+        if max == 0 {
+            return Ok(0);
+        }
+        let mut scratch = vec![0u8; 65535];
+        let mut count = 0usize;
+        loop {
+            let mut guard = self.inner.readable().await?;
+            loop {
+                match guard.try_io(|inner| inner.get_ref().read(&mut scratch)) {
+                    Ok(Ok(n)) => {
+                        batch.push(scratch[..n].to_vec());
+                        count += 1;
+                        if count >= max {
+                            return Ok(count);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        return if count > 0 {
+                            Ok(count)
+                        } else {
+                            Err(NebulaError::Io(e))
+                        };
+                    }
+                    Err(_would_block) => {
+                        if count > 0 {
+                            return Ok(count);
+                        }
+                        break;
+                    }
+                }
             }
         }
     }

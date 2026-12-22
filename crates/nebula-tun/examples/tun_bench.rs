@@ -1,20 +1,23 @@
-//! Repeatable userspace TUN `smoltcp` TCP throughput benchmark.
+//! Repeatable event-driven userspace TUN `smoltcp` TCP throughput benchmark
+//! with full receiver byte-count verification.
 //! Run with: `cargo run --release -p nebula-tun --example tun_bench`
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nebula_core::{PacketConn, ProxyStream, Result, SessionMetadata};
 use nebula_inbound::SessionHandler;
 use nebula_tun::{ChannelTunTransport, PacketTransport, run_tun_stack};
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
+use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp as smol_tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 struct TestDev {
@@ -53,13 +56,161 @@ impl Device for TestDev {
     }
 }
 
-struct SinkHandler;
+struct SinkHandler {
+    received: Arc<AtomicUsize>,
+    done: Arc<Notify>,
+    target: usize,
+}
 #[async_trait]
 impl SessionHandler for SinkHandler {
     async fn handle_tcp(&self, mut s: ProxyStream, _meta: SessionMetadata) -> Result<()> {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         while let Ok(n) = s.read(&mut buf).await {
             if n == 0 {
+                break;
+            }
+            let prev = self.received.fetch_add(n, Ordering::AcqRel);
+            if prev + n >= self.target {
+                self.done.notify_one();
+            }
+        }
+        Ok(())
+    }
+    async fn handle_udp(&self, _c: Box<dyn PacketConn>, _meta: SessionMetadata) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn run_case(label: &str, flows: usize, bytes_per_flow: usize, sock_buf: usize) {
+    let total_bytes = flows * bytes_per_flow;
+    let received = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(Notify::new());
+    let (stack_dev, client_dev) = ChannelTunTransport::pair(256);
+    let cancel = CancellationToken::new();
+    let srv = tokio::spawn(run_tun_stack(
+        "tun-bench".into(),
+        stack_dev,
+        1500,
+        Arc::new(SinkHandler {
+            received: Arc::clone(&received),
+            done: Arc::clone(&done),
+            target: total_bytes,
+        }),
+        cancel.clone(),
+    ));
+
+    let mut dev = TestDev {
+        rx: VecDeque::new(),
+        tx: VecDeque::new(),
+    };
+    let mut iface = Interface::new(
+        IfaceConfig::new(HardwareAddress::Ip),
+        &mut dev,
+        SmolInstant::now(),
+    );
+    iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+    });
+    let _ = iface
+        .routes_mut()
+        .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+
+    let mut sockets = SocketSet::new(vec![]);
+    let mut handles = Vec::with_capacity(flows);
+    let mut sent = vec![0usize; flows];
+    for i in 0..flows {
+        let mut tcp = smol_tcp::Socket::new(
+            smol_tcp::SocketBuffer::new(vec![0u8; sock_buf]),
+            smol_tcp::SocketBuffer::new(vec![0u8; sock_buf]),
+        );
+        tcp.connect(
+            iface.context(),
+            (IpAddress::v4(93, 184, 216, 34), 80),
+            50020 + i as u16,
+        )
+        .unwrap();
+        handles.push(sockets.add(tcp));
+    }
+
+    let chunk = vec![0x42u8; 64 * 1024];
+    let t0 = Instant::now();
+    loop {
+        let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+        for (i, &h) in handles.iter().enumerate() {
+            let ts = sockets.get_mut::<smol_tcp::Socket>(h);
+            while ts.can_send() && sent[i] < bytes_per_flow {
+                let n = (bytes_per_flow - sent[i]).min(chunk.len());
+                match ts.send_slice(&chunk[..n]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(w) => sent[i] += w,
+                }
+            }
+        }
+        let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+        while iface.poll_egress(SmolInstant::now(), &mut dev, &mut sockets)
+            == PollResult::SocketStateChanged
+        {}
+        while let Some(pkt) = dev.tx.pop_front() {
+            client_dev.send_packet_owned(pkt).await.unwrap();
+        }
+
+        let all_sent = sent.iter().all(|&s| s >= bytes_per_flow);
+        let all_acked = handles
+            .iter()
+            .all(|&h| sockets.get::<smol_tcp::Socket>(h).send_queue() == 0);
+        let rx_now = received.load(Ordering::Acquire);
+        if all_sent && all_acked && rx_now >= total_bytes {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+
+        let wait_dur = iface
+            .poll_delay(SmolInstant::now(), &sockets)
+            .map(|d| Duration::from_micros(d.total_micros()).min(Duration::from_millis(2)))
+            .unwrap_or(Duration::from_millis(2));
+
+        tokio::select! {
+            _ = done.notified() => {}
+            res = client_dev.recv_packet() => {
+                if let Ok(pkt) = res {
+                    dev.rx.push_back(pkt);
+                    while let Some(more) = client_dev.try_recv_packet() {
+                        dev.rx.push_back(more);
+                    }
+                }
+            }
+            _ = tokio::time::sleep(wait_dur) => {}
+        }
+    }
+
+    let elapsed = t0.elapsed();
+    let got = received.load(Ordering::Acquire);
+    cancel.cancel();
+    let _ = srv.await;
+    assert_eq!(
+        got, total_bytes,
+        "{label}: expected {total_bytes} bytes, received {got}"
+    );
+    let mib = got as f64 / (1024.0 * 1024.0);
+    println!(
+        "{label:<28} {:>6.1} ({mib:.2} MiB in {:.1}ms)",
+        mib / elapsed.as_secs_f64(),
+        elapsed.as_secs_f64() * 1000.0
+    );
+}
+
+struct EchoHandler;
+#[async_trait]
+impl SessionHandler for EchoHandler {
+    async fn handle_tcp(&self, mut s: ProxyStream, _meta: SessionMetadata) -> Result<()> {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if s.write_all(&buf[..n]).await.is_err() {
                 break;
             }
         }
@@ -70,16 +221,14 @@ impl SessionHandler for SinkHandler {
     }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
-    let total_bytes: usize = 4 * 1024 * 1024;
+async fn run_echo_case(label: &str, total_bytes: usize, sock_buf: usize) {
     let (stack_dev, client_dev) = ChannelTunTransport::pair(256);
     let cancel = CancellationToken::new();
     let srv = tokio::spawn(run_tun_stack(
-        "tun-bench".into(),
+        "tun-echo".into(),
         stack_dev,
         1500,
-        Arc::new(SinkHandler),
+        Arc::new(EchoHandler),
         cancel.clone(),
     ));
 
@@ -101,19 +250,23 @@ async fn main() {
 
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp = smol_tcp::Socket::new(
-        smol_tcp::SocketBuffer::new(vec![0u8; 65535]),
-        smol_tcp::SocketBuffer::new(vec![0u8; 65535]),
+        smol_tcp::SocketBuffer::new(vec![0u8; sock_buf]),
+        smol_tcp::SocketBuffer::new(vec![0u8; sock_buf]),
     );
+    tcp.set_nagle_enabled(false);
+    tcp.set_ack_delay(None);
     tcp.connect(
         iface.context(),
         (IpAddress::v4(93, 184, 216, 34), 80),
-        50020,
+        50060,
     )
     .unwrap();
     let th = sockets.add(tcp);
 
-    let chunk = vec![0x42u8; 32 * 1024];
+    let chunk = vec![0x5Au8; 64 * 1024];
+    let mut recv_buf = vec![0u8; 64 * 1024];
     let mut sent = 0usize;
+    let mut echoed = 0usize;
     let t0 = Instant::now();
     loop {
         let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
@@ -125,32 +278,55 @@ async fn main() {
                 Ok(w) => sent += w,
             }
         }
-        let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
-        while let Some(pkt) = dev.tx.pop_front() {
-            client_dev.send_packet(&pkt).await.unwrap();
-        }
-        while let Ok(Ok(pkt)) =
-            tokio::time::timeout(Duration::from_micros(200), client_dev.recv_packet()).await
-        {
-            dev.rx.push_back(pkt);
-        }
-        if sent >= total_bytes {
-            let ts = sockets.get_mut::<smol_tcp::Socket>(th);
-            if ts.send_queue() == 0 {
-                break;
+        while ts.can_recv() {
+            match ts.recv_slice(&mut recv_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(r) => echoed += r,
             }
         }
-        if t0.elapsed() > Duration::from_secs(15) {
+        while iface.poll_egress(SmolInstant::now(), &mut dev, &mut sockets)
+            == PollResult::SocketStateChanged
+        {}
+        while let Some(pkt) = dev.tx.pop_front() {
+            client_dev.send_packet_owned(pkt).await.unwrap();
+        }
+        if echoed >= total_bytes || t0.elapsed() > Duration::from_secs(20) {
             break;
+        }
+        let wait_dur = iface
+            .poll_delay(SmolInstant::now(), &sockets)
+            .map(|d| Duration::from_micros(d.total_micros()).min(Duration::from_millis(2)))
+            .unwrap_or(Duration::from_millis(2));
+        tokio::select! {
+            res = client_dev.recv_packet() => {
+                if let Ok(pkt) = res {
+                    dev.rx.push_back(pkt);
+                    while let Some(more) = client_dev.try_recv_packet() {
+                        dev.rx.push_back(more);
+                    }
+                }
+            }
+            _ = tokio::time::sleep(wait_dur) => {}
         }
     }
     let elapsed = t0.elapsed();
     cancel.cancel();
     let _ = srv.await;
-    let mib = sent as f64 / (1024.0 * 1024.0);
+    assert_eq!(
+        echoed, total_bytes,
+        "{label}: expected {total_bytes} echoed bytes, got {echoed}"
+    );
+    let mib = echoed as f64 / (1024.0 * 1024.0);
     println!(
-        "tun_smoltcp_tcp_mib_s        {:.1} ({mib:.2} MiB in {:.1}ms)",
+        "{label:<28} {:>6.1} ({mib:.2} MiB in {:.1}ms)",
         mib / elapsed.as_secs_f64(),
         elapsed.as_secs_f64() * 1000.0
     );
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() {
+    run_case("tun_smoltcp_1flow_4m_mib_s", 1, 4 * 1024 * 1024, 65535).await;
+    run_case("tun_smoltcp_4flow_8m_mib_s", 4, 2 * 1024 * 1024, 65535).await;
+    run_echo_case("tun_smoltcp_echo_4m_mib_s", 4 * 1024 * 1024, 65535).await;
 }

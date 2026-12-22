@@ -58,7 +58,7 @@ impl MixedInbound {
                     let udp = self.udp;
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
-                        let mut buf = BytesMut::with_capacity(2048);
+                        let mut buf = BytesMut::with_capacity(512);
                         let Ok(Ok(n)) = timeout(
                             Duration::from_secs(5),
                             (&mut stream).take(1024).read_buf(&mut buf),
@@ -76,7 +76,7 @@ impl MixedInbound {
                                 buf,
                                 peer,
                                 local_ip,
-                                &tag,
+                                tag,
                                 &users,
                                 udp,
                                 handler,
@@ -84,12 +84,7 @@ impl MixedInbound {
                             .await;
                         } else {
                             let _ = handle_http_stream_with_buf(
-                                stream,
-                                buf,
-                                peer,
-                                &tag,
-                                &users,
-                                handler,
+                                stream, buf, peer, tag, &users, handler,
                             )
                             .await;
                         }
