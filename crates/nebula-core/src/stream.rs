@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -156,85 +156,244 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (ar, aw) = tokio::io::split(a);
-    let (br, bw) = tokio::io::split(b);
+    copy_bidirectional_refs(
+        a,
+        b,
+        idle_timeout,
+        &upload_counter,
+        &download_counter,
+        global_stats.as_deref(),
+        cancel_token,
+    )
+    .await
+}
 
-    // Register one cancellation waiter for the entire relay, including blocked writes.
+/// Lock-free single-future bidirectional relay borrowing traffic counters directly
+/// to avoid `Arc` splits, `tokio::io::split` mutexes, and per-chunk global atomic writes.
+pub async fn copy_bidirectional_refs<A, B>(
+    mut a: A,
+    mut b: B,
+    idle_timeout: Duration,
+    upload_counter: &AtomicU64,
+    download_counter: &AtomicU64,
+    global_stats: Option<&TrafficStats>,
+    cancel_token: CancellationToken,
+) -> Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut up = DirectionState::new(upload_counter, global_stats, true, "upload");
+    let mut down = DirectionState::new(download_counter, global_stats, false, "download");
+
+    let relay_fut = async {
+        let mut up_timer = std::pin::pin!(None::<Sleep>);
+        let mut down_timer = std::pin::pin!(None::<Sleep>);
+        std::future::poll_fn(|cx| {
+            let up_ready = if up.done {
+                true
+            } else {
+                match up.poll_transfer(&mut a, &mut b, &mut up_timer, idle_timeout, cx) {
+                    Poll::Ready(Ok(())) => true,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => false,
+                }
+            };
+            let down_ready = if down.done {
+                true
+            } else {
+                match down.poll_transfer(&mut b, &mut a, &mut down_timer, idle_timeout, cx) {
+                    Poll::Ready(Ok(())) => true,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => false,
+                }
+            };
+            if up_ready && down_ready {
+                Poll::Ready(Ok((up.total, down.total)))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    };
+
     tokio::select! {
         biased;
         _ = cancel_token.cancelled() => Err(NebulaError::Closed("connection cancelled".into())),
-        result = async {
-            let stats = global_stats.as_deref();
-            let (up, down) = tokio::join!(
-                relay_one(ar, bw, idle_timeout, &upload_counter, |n| {
-                    if let Some(s) = stats { s.add_upload(n); }
-                }, "upload"),
-                relay_one(br, aw, idle_timeout, &download_counter, |n| {
-                    if let Some(s) = stats { s.add_download(n); }
-                }, "download")
-            );
-            Ok((up?, down?))
-        } => result,
+        result = relay_fut => result,
     }
 }
 
-async fn relay_one(
-    mut reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
-    idle: Duration,
-    counter: &AtomicU64,
-    add_global: impl Fn(u64),
-    direction: &str,
-) -> Result<u64> {
-    // Idle tunnels and small requests stay small. Grow only the busy direction
-    // and only after a full read, so streaming transfers amortize I/O calls.
-    const MAX_BUFFER: usize = 32 * 1024;
-    let mut buf = vec![0; 4096];
-    let mut total = 0;
-    loop {
-        let n = read_with_idle_timeout(&mut reader, &mut buf, idle, direction).await?;
-        if n == 0 {
-            let _ = writer.shutdown().await;
-            return Ok(total);
-        }
-        writer.write_all(&buf[..n]).await?;
-        total += n as u64;
-        counter.fetch_add(n as u64, Ordering::Relaxed);
-        add_global(n as u64);
-        if n == buf.len() && n < MAX_BUFFER {
-            buf.resize((n * 4).min(MAX_BUFFER), 0);
-        }
-    }
+const INITIAL_RELAY_BUFFER: usize = 4096;
+const MAX_RELAY_BUFFER: usize = 32 * 1024;
+const GLOBAL_FLUSH_THRESHOLD: u64 = 256 * 1024;
+const MAX_PUMP_ITERS: usize = 16;
+
+struct DirectionState<'a> {
+    buf: Vec<u8>,
+    pos: usize,
+    cap: usize,
+    grow_pending: bool,
+    total: u64,
+    pending_global: u64,
+    done: bool,
+    shutting_down: bool,
+    counter: &'a AtomicU64,
+    global_stats: Option<&'a TrafficStats>,
+    is_upload: bool,
+    direction: &'static str,
 }
 
-/// Fast reads need neither a clock lookup nor a timer registration. Once
-/// blocked, retain the same deadline even if the other direction wakes us.
-async fn read_with_idle_timeout(
-    reader: &mut (impl AsyncRead + Unpin),
-    buf: &mut [u8],
-    idle: Duration,
-    direction: &str,
-) -> Result<usize> {
-    let mut timer = std::pin::pin!(None::<Sleep>);
-    std::future::poll_fn(|cx| {
-        let mut read_buf = ReadBuf::new(buf);
-        if Pin::new(&mut *reader)
-            .poll_read(cx, &mut read_buf)?
-            .is_ready()
-        {
-            return Poll::Ready(Ok(read_buf.filled().len()));
+impl<'a> DirectionState<'a> {
+    fn new(
+        counter: &'a AtomicU64,
+        global_stats: Option<&'a TrafficStats>,
+        is_upload: bool,
+        direction: &'static str,
+    ) -> Self {
+        Self {
+            buf: vec![0; INITIAL_RELAY_BUFFER],
+            pos: 0,
+            cap: 0,
+            grow_pending: false,
+            total: 0,
+            pending_global: 0,
+            done: false,
+            shutting_down: false,
+            counter,
+            global_stats,
+            is_upload,
+            direction,
         }
-        if timer.is_none() {
-            timer.as_mut().set(Some(sleep(idle)));
+    }
+
+    #[inline]
+    fn flush_global(&mut self) {
+        if self.pending_global > 0 {
+            if let Some(stats) = self.global_stats {
+                let shard = (self.counter as *const AtomicU64 as usize) >> 4;
+                if self.is_upload {
+                    stats.add_upload_sharded(shard, self.pending_global);
+                } else {
+                    stats.add_download_sharded(shard, self.pending_global);
+                }
+            }
+            self.pending_global = 0;
         }
-        if let Some(deadline) = timer.as_mut().as_pin_mut()
-            && deadline.poll(cx).is_ready()
-        {
-            return Poll::Ready(Err(NebulaError::Timeout(format!(
-                "{direction} idle timeout"
-            ))));
+    }
+
+    fn poll_transfer<R, W>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+        timer: &mut Pin<&mut Option<Sleep>>,
+        idle: Duration,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<()>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        for _ in 0..MAX_PUMP_ITERS {
+            if self.pos < self.cap {
+                match Pin::new(&mut *writer).poll_write(cx, &self.buf[self.pos..self.cap]) {
+                    Poll::Ready(Ok(0)) => {
+                        self.flush_global();
+                        return Poll::Ready(Err(NebulaError::Io(io::Error::from(
+                            io::ErrorKind::WriteZero,
+                        ))));
+                    }
+                    Poll::Ready(Ok(w)) => {
+                        self.pos += w;
+                        let delta = w as u64;
+                        self.total += delta;
+                        self.counter.fetch_add(delta, Ordering::Relaxed);
+                        self.pending_global += delta;
+                        if self.pending_global >= GLOBAL_FLUSH_THRESHOLD {
+                            self.flush_global();
+                        }
+                        if self.pos == self.cap {
+                            self.pos = 0;
+                            self.cap = 0;
+                            if self.grow_pending {
+                                let next = (self.buf.len() * 4).min(MAX_RELAY_BUFFER);
+                                self.buf.resize(next, 0);
+                                self.grow_pending = false;
+                            }
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.flush_global();
+                        return Poll::Ready(Err(NebulaError::Io(e)));
+                    }
+                    Poll::Pending => {
+                        self.flush_global();
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            if self.shutting_down {
+                return match Pin::new(&mut *writer).poll_shutdown(cx) {
+                    Poll::Ready(Ok(())) | Poll::Ready(Err(_)) => {
+                        self.flush_global();
+                        self.done = true;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Pending => {
+                        self.flush_global();
+                        Poll::Pending
+                    }
+                };
+            }
+
+            let mut read_buf = ReadBuf::new(&mut self.buf);
+            match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    if timer.is_some() {
+                        timer.as_mut().set(None);
+                    }
+                    let n = read_buf.filled().len();
+                    if n == 0 {
+                        self.shutting_down = true;
+                    } else {
+                        self.pos = 0;
+                        self.cap = n;
+                        if n == self.buf.len() && n < MAX_RELAY_BUFFER {
+                            self.grow_pending = true;
+                        }
+                    }
+                }
+                Poll::Ready(Err(e)) => {
+                    self.flush_global();
+                    return Poll::Ready(Err(NebulaError::Io(e)));
+                }
+                Poll::Pending => {
+                    self.flush_global();
+                    if timer.is_none() {
+                        timer.as_mut().set(Some(sleep(idle)));
+                    }
+                    if let Some(deadline) = timer.as_mut().as_pin_mut()
+                        && deadline.poll(cx).is_ready()
+                    {
+                        return Poll::Ready(Err(NebulaError::Timeout(format!(
+                            "{} idle timeout",
+                            self.direction
+                        ))));
+                    }
+                    return Poll::Pending;
+                }
+            }
         }
+        self.flush_global();
+        cx.waker().wake_by_ref();
         Poll::Pending
-    })
-    .await
+    }
+}
+
+impl Drop for DirectionState<'_> {
+    fn drop(&mut self) {
+        self.flush_global();
+    }
 }

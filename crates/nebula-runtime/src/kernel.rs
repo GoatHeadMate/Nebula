@@ -18,7 +18,7 @@ use nebula_config::{
 use nebula_core::{
     ConnId, ConnTracker, ConnectionSnapshot, DnsResolver, NebulaError, Network, Outbound,
     PacketConn, ProxyStream, ResolveStrategy, Result, SessionMetadata, TargetAddr,
-    copy_bidirectional_counted,
+    copy_bidirectional_refs,
 };
 use nebula_dns::{DnsServer, GeoIpLookupFn, NebulaDnsResolver};
 use nebula_group::{ProxyGroup, build_groups, probe_outbound_http_delay, resolve_outbound_chain};
@@ -218,7 +218,10 @@ impl NebulaKernel {
         let dns_slot = Arc::new(ArcSwap::from(Arc::clone(&initial_state.dns)));
         let provider_stats = Arc::new(RwLock::new(HashMap::new()));
         let tracker = Arc::new(ConnTracker::new(512));
-        let log_bus = Arc::new(LogBus::new(config.logging.ring_buffer_size));
+        let log_bus = Arc::new(LogBus::new_with_enabled(
+            config.logging.ring_buffer_size,
+            config.api.enabled,
+        ));
         let cancel = CancellationToken::new();
 
         let kernel = Arc::new(Self {
@@ -557,16 +560,27 @@ impl SessionHandler for KernelSessionHandler {
             );
         }
 
-        // 3. Zero-loss protocol sniffing
-        let (peeked, sniff_res) = state.sniffer.sniff_tcp(stream, &meta).await?;
-        if let Some(sniff) = sniff_res {
-            if state.config.sniffer.override_destination
-                && let Some(host) = &sniff.host
-            {
-                meta.dst = TargetAddr::from_domain(host, meta.dst.port);
+        // 3. Zero-loss protocol sniffing (skip wrapper allocation entirely when disabled)
+        let (raw_stream, peeked_stream): (
+            Option<ProxyStream>,
+            Option<nebula_sniffer::PeekStream<ProxyStream>>,
+        ) = if state
+            .sniffer
+            .should_sniff_for(&meta, state.router.needs_sniff())
+        {
+            let (peeked, sniff_res) = state.sniffer.sniff_tcp(stream, &meta).await?;
+            if let Some(sniff) = sniff_res {
+                if state.config.sniffer.override_destination
+                    && let Some(host) = &sniff.host
+                {
+                    meta.dst = TargetAddr::from_domain(host, meta.dst.port);
+                }
+                meta.sniff = Some(sniff);
             }
-            meta.sniff = Some(sniff);
-        }
+            (None, Some(peeked))
+        } else {
+            (Some(stream), None)
+        };
 
         // 4. Route decision with lazy DNS
         let dns_ref: &dyn DnsResolver = state.dns.as_ref();
@@ -574,6 +588,7 @@ impl SessionHandler for KernelSessionHandler {
         if let Some(ip) = decision.resolved_ips.first() {
             meta.resolved_ip = Some(*ip);
         }
+        meta.resolved_ips = decision.resolved_ips;
         meta.matched_rule = Some(decision.matched_rule_desc);
         let outbound = state.resolve_action_outbound(&decision.action)?;
         meta.outbound_chain = resolve_outbound_chain(outbound.tag(), &state.groups);
@@ -589,30 +604,45 @@ impl SessionHandler for KernelSessionHandler {
         );
 
         let tracked = self.kernel.tracker.track(meta);
-        self.kernel.log_bus.publish(
-            "INFO",
-            "router",
+        self.kernel.log_bus.publish_lazy("INFO", "router", || {
             format!(
                 "TCP {} -> {} via {}",
                 dial_target,
                 decision.action,
                 outbound.tag()
-            ),
-        );
+            )
+        });
 
         let upstream = outbound.dial_tcp(&dial_target, &tracked.metadata).await?;
         let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
-        copy_bidirectional_counted(
-            peeked,
-            upstream,
-            idle,
-            Arc::clone(&tracked.upload_bytes),
-            Arc::clone(&tracked.download_bytes),
-            Some(self.kernel.tracker.stats()),
-            tracked.cancel.clone(),
-        )
-        .await
-        .map(|_| ())
+        let cancel = tracked.cancel.clone();
+        if let Some(peeked) = peeked_stream {
+            copy_bidirectional_refs(
+                peeked,
+                upstream,
+                idle,
+                &tracked.upload_bytes,
+                &tracked.download_bytes,
+                Some(self.kernel.tracker.stats_ref()),
+                cancel,
+            )
+            .await
+            .map(|_| ())
+        } else if let Some(raw) = raw_stream {
+            copy_bidirectional_refs(
+                raw,
+                upstream,
+                idle,
+                &tracked.upload_bytes,
+                &tracked.download_bytes,
+                Some(self.kernel.tracker.stats_ref()),
+                cancel,
+            )
+            .await
+            .map(|_| ())
+        } else {
+            unreachable!("either raw_stream or peeked_stream is present")
+        }
     }
 
     async fn handle_udp(

@@ -16,6 +16,7 @@ pub use metadata::{
 };
 pub use stream::{
     AsyncStream, CountingStream, Packet, PacketConn, ProxyStream, copy_bidirectional_counted,
+    copy_bidirectional_refs,
 };
 pub use tracker::{
     ConnEvent, ConnTracker, ConnectionSnapshot, TrackedConnection, TrafficSnapshot, TrafficStats,

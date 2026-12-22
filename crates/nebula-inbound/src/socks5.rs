@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use nebula_config::UserCredential;
 use nebula_core::{
-    Inbound, NebulaError, Network, Packet, PacketConn, ProxyStream, Result, SessionMetadata,
-    TargetAddr,
+    AsyncStream, Inbound, NebulaError, Network, Packet, PacketConn, ProxyStream, Result,
+    SessionMetadata, TargetAddr,
 };
+use nebula_transport::PrefixedStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Mutex;
@@ -21,7 +22,100 @@ use crate::handler::SessionHandler;
 
 /// Handles a single accepted SOCKS5 client stream.
 pub async fn handle_socks5_stream(
-    mut stream: ProxyStream,
+    stream: ProxyStream,
+    peer: SocketAddr,
+    local_ip: std::net::IpAddr,
+    tag: &str,
+    users: &[UserCredential],
+    udp_enabled: bool,
+    handler: Arc<dyn SessionHandler>,
+) -> Result<()> {
+    handle_socks5_stream_with_buf(
+        stream,
+        BytesMut::new(),
+        peer,
+        local_ip,
+        tag,
+        users,
+        udp_enabled,
+        handler,
+    )
+    .await
+}
+
+async fn read_exact_prefixed<S: AsyncStream>(
+    initial: &mut BytesMut,
+    stream: &mut S,
+    dst: &mut [u8],
+) -> Result<()> {
+    let mut off = 0;
+    if !initial.is_empty() {
+        let take = initial.len().min(dst.len());
+        dst[..take].copy_from_slice(&initial[..take]);
+        initial.advance(take);
+        off = take;
+    }
+    if off < dst.len() {
+        stream.read_exact(&mut dst[off..]).await?;
+    }
+    Ok(())
+}
+
+async fn read_u8_prefixed<S: AsyncStream>(initial: &mut BytesMut, stream: &mut S) -> Result<u8> {
+    let mut b = [0u8; 1];
+    read_exact_prefixed(initial, stream, &mut b).await?;
+    Ok(b[0])
+}
+
+async fn decode_target_prefixed<S: AsyncStream>(
+    initial: &mut BytesMut,
+    stream: &mut S,
+) -> Result<TargetAddr> {
+    let atyp = read_u8_prefixed(initial, stream).await?;
+    match atyp {
+        0x01 => {
+            let mut raw = [0u8; 6];
+            read_exact_prefixed(initial, stream, &mut raw).await?;
+            let ip = std::net::Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]);
+            let port = u16::from_be_bytes([raw[4], raw[5]]);
+            Ok(TargetAddr::from_socket_addr(SocketAddr::new(
+                std::net::IpAddr::V4(ip),
+                port,
+            )))
+        }
+        0x03 => {
+            let len = read_u8_prefixed(initial, stream).await? as usize;
+            let mut buf = vec![0u8; len + 2];
+            read_exact_prefixed(initial, stream, &mut buf).await?;
+            let domain = std::str::from_utf8(&buf[..len])
+                .map_err(|_| NebulaError::Protocol("invalid UTF-8 domain in SOCKS5".into()))?;
+            let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
+            Ok(TargetAddr::from_domain(domain, port))
+        }
+        0x04 => {
+            let mut raw = [0u8; 18];
+            read_exact_prefixed(initial, stream, &mut raw).await?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&raw[..16]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([raw[16], raw[17]]);
+            Ok(TargetAddr::from_socket_addr(SocketAddr::new(
+                std::net::IpAddr::V6(ip),
+                port,
+            )))
+        }
+        other => Err(NebulaError::Protocol(format!(
+            "unsupported SOCKS5 ATYP {other:#x}"
+        ))),
+    }
+}
+
+/// Handles a SOCKS5 client stream starting from any pre-read bytes in `initial`,
+/// passing the bare underlying stream downstream when no pipelined payload remains.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_socks5_stream_with_buf<S: AsyncStream>(
+    mut stream: S,
+    mut initial: BytesMut,
     peer: SocketAddr,
     local_ip: std::net::IpAddr,
     tag: &str,
@@ -30,7 +124,7 @@ pub async fn handle_socks5_stream(
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
     let mut header = [0u8; 2];
-    stream.read_exact(&mut header).await?;
+    read_exact_prefixed(&mut initial, &mut stream, &mut header).await?;
     if header[0] != 0x05 {
         return Err(NebulaError::Protocol(format!(
             "expected SOCKS5 version 5, got {}",
@@ -39,7 +133,7 @@ pub async fn handle_socks5_stream(
     }
     let nmethods = header[1] as usize;
     let mut methods = vec![0u8; nmethods];
-    stream.read_exact(&mut methods).await?;
+    read_exact_prefixed(&mut initial, &mut stream, &mut methods).await?;
 
     let require_auth = !users.is_empty();
     if require_auth {
@@ -52,18 +146,18 @@ pub async fn handle_socks5_stream(
         stream.write_all(&[0x05, 0x02]).await?;
         stream.flush().await?;
 
-        let auth_ver = stream.read_u8().await?;
+        let auth_ver = read_u8_prefixed(&mut initial, &mut stream).await?;
         if auth_ver != 0x01 {
             return Err(NebulaError::Auth(
                 "invalid SOCKS5 auth subnegotiation version".into(),
             ));
         }
-        let ulen = stream.read_u8().await? as usize;
+        let ulen = read_u8_prefixed(&mut initial, &mut stream).await? as usize;
         let mut user_bytes = vec![0u8; ulen];
-        stream.read_exact(&mut user_bytes).await?;
-        let plen = stream.read_u8().await? as usize;
+        read_exact_prefixed(&mut initial, &mut stream, &mut user_bytes).await?;
+        let plen = read_u8_prefixed(&mut initial, &mut stream).await? as usize;
         let mut pass_bytes = vec![0u8; plen];
-        stream.read_exact(&mut pass_bytes).await?;
+        read_exact_prefixed(&mut initial, &mut stream, &mut pass_bytes).await?;
         let username = String::from_utf8_lossy(&user_bytes);
         let password = String::from_utf8_lossy(&pass_bytes);
 
@@ -89,14 +183,14 @@ pub async fn handle_socks5_stream(
     }
 
     let mut req_head = [0u8; 3];
-    stream.read_exact(&mut req_head).await?;
+    read_exact_prefixed(&mut initial, &mut stream, &mut req_head).await?;
     if req_head[0] != 0x05 {
         return Err(NebulaError::Protocol(
             "invalid SOCKS5 request version".into(),
         ));
     }
     let cmd = req_head[1];
-    let dst = TargetAddr::decode_socks5(&mut stream).await?;
+    let dst = decode_target_prefixed(&mut initial, &mut stream).await?;
 
     match cmd {
         0x01 => {
@@ -107,8 +201,13 @@ pub async fn handle_socks5_stream(
             stream.write_all(&reply).await?;
             stream.flush().await?;
 
+            let wrapped: ProxyStream = if initial.is_empty() {
+                Box::new(stream)
+            } else {
+                Box::new(PrefixedStream::new(Box::new(stream), initial))
+            };
             let meta = SessionMetadata::new(tag, "socks5", Network::Tcp, peer, dst);
-            handler.handle_tcp(stream, meta).await
+            handler.handle_tcp(wrapped, meta).await
         }
         0x03 => {
             // UDP ASSOCIATE
@@ -228,9 +327,9 @@ impl PacketConn for Socks5InboundPacketConn {
 
 /// Standalone SOCKS5 inbound listener.
 pub struct Socks5Inbound {
-    tag: String,
+    tag: Arc<str>,
     listen: SocketAddr,
-    users: Vec<UserCredential>,
+    users: Arc<[UserCredential]>,
     udp: bool,
     handler: Arc<dyn SessionHandler>,
 }
@@ -245,9 +344,9 @@ impl Socks5Inbound {
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
         Self {
-            tag,
+            tag: Arc::from(tag),
             listen,
-            users,
+            users: Arc::from(users),
             udp,
             handler,
         }
@@ -262,13 +361,14 @@ impl Socks5Inbound {
                 res = listener.accept() => {
                     let Ok((stream, peer)) = res else { continue };
                     let _ = stream.set_nodelay(true);
-                    let tag = self.tag.clone();
-                    let users = self.users.clone();
+                    let tag = Arc::clone(&self.tag);
+                    let users = Arc::clone(&self.users);
                     let udp = self.udp;
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
-                        let _ = handle_socks5_stream(
-                            Box::new(stream),
+                        let _ = handle_socks5_stream_with_buf(
+                            stream,
+                            BytesMut::new(),
                             peer,
                             local_ip,
                             &tag,

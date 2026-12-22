@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, generic_array::GenericArray};
-use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, Payload};
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -327,14 +327,16 @@ impl VmessOutbound {
         let resp_key: [u8; 16] = Sha256::digest(req_key)[..16].try_into().unwrap();
         let resp_iv: [u8; 16] = Sha256::digest(req_iv)[..16].try_into().unwrap();
 
+        let write_aead = VmessAead::new(self.cipher, &req_key);
+        let read_aead = VmessAead::new(self.cipher, &resp_key);
         Ok(VmessStream {
             inner: stream,
-            cipher: self.cipher,
-            write_key: req_key,
+            write_aead,
             write_iv: req_iv,
             write_count: 0,
             write_mask: ShakeMask::new(&req_iv),
             read_key: resp_key,
+            read_aead,
             read_iv: resp_iv,
             read_count: 0,
             read_mask: ShakeMask::new(&resp_iv),
@@ -424,14 +426,110 @@ impl PacketConn for VmessUdpPacketConn {
     }
 }
 
+enum VmessAead {
+    Aes128(Box<Aes128Gcm>),
+    ChaCha20(Box<ChaCha20Poly1305>),
+    None,
+}
+
+impl VmessAead {
+    fn new(cipher: VmessCipher, key: &[u8; 16]) -> Self {
+        match cipher {
+            VmessCipher::Aes128Gcm => {
+                Self::Aes128(Box::new(Aes128Gcm::new_from_slice(key).unwrap()))
+            }
+            VmessCipher::ChaCha20Poly1305 => {
+                let k32 = derive_chacha_key(key);
+                Self::ChaCha20(Box::new(ChaCha20Poly1305::new_from_slice(&k32).unwrap()))
+            }
+            VmessCipher::None => Self::None,
+        }
+    }
+
+    fn tag_len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            _ => TAG_LEN,
+        }
+    }
+
+    fn encrypt_in_place(
+        &self,
+        nonce: &[u8; 12],
+        data: &mut [u8],
+    ) -> io::Result<Option<[u8; TAG_LEN]>> {
+        let n = Nonce::from_slice(nonce);
+        match self {
+            Self::Aes128(c) => c
+                .encrypt_in_place_detached(n, b"", data)
+                .map(|t| Some(t.into()))
+                .map_err(|_| io::Error::other("VMess AES-GCM encrypt failed")),
+            Self::ChaCha20(c) => c
+                .encrypt_in_place_detached(n, b"", data)
+                .map(|t| Some(t.into()))
+                .map_err(|_| io::Error::other("VMess ChaCha20 encrypt failed")),
+            Self::None => Ok(None),
+        }
+    }
+
+    fn decrypt_in_place(&self, buf: &mut BytesMut, nonce: &[u8; 12]) -> io::Result<()> {
+        let n = Nonce::from_slice(nonce);
+        match self {
+            Self::Aes128(c) => {
+                if buf.len() < TAG_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "VMess chunk truncated",
+                    ));
+                }
+                let pt_len = buf.len() - TAG_LEN;
+                let tag: [u8; TAG_LEN] = buf[pt_len..].try_into().unwrap();
+                c.decrypt_in_place_detached(
+                    n,
+                    b"",
+                    &mut buf[..pt_len],
+                    aes_gcm::Tag::from_slice(&tag),
+                )
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "VMess AES-GCM decrypt failed")
+                })?;
+                buf.truncate(pt_len);
+                Ok(())
+            }
+            Self::ChaCha20(c) => {
+                if buf.len() < TAG_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "VMess chunk truncated",
+                    ));
+                }
+                let pt_len = buf.len() - TAG_LEN;
+                let tag: [u8; TAG_LEN] = buf[pt_len..].try_into().unwrap();
+                c.decrypt_in_place_detached(
+                    n,
+                    b"",
+                    &mut buf[..pt_len],
+                    aes_gcm::Tag::from_slice(&tag),
+                )
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "VMess ChaCha20 decrypt failed")
+                })?;
+                buf.truncate(pt_len);
+                Ok(())
+            }
+            Self::None => Ok(()),
+        }
+    }
+}
+
 struct VmessStream {
     inner: ProxyStream,
-    cipher: VmessCipher,
-    write_key: [u8; 16],
+    write_aead: VmessAead,
     write_iv: [u8; 16],
     write_count: u16,
     write_mask: ShakeMask,
     read_key: [u8; 16],
+    read_aead: VmessAead,
     read_iv: [u8; 16],
     read_count: u16,
     read_mask: ShakeMask,
@@ -444,58 +542,6 @@ struct VmessStream {
 }
 
 impl VmessStream {
-    fn encrypt_body(
-        &self,
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-        plain: &[u8],
-    ) -> io::Result<Vec<u8>> {
-        let nonce = body_nonce(iv, count);
-        match self.cipher {
-            VmessCipher::Aes128Gcm => Aes128Gcm::new_from_slice(key)
-                .unwrap()
-                .encrypt(Nonce::from_slice(&nonce), plain)
-                .map_err(|_| io::Error::other("VMess AES-GCM encrypt failed")),
-            VmessCipher::ChaCha20Poly1305 => {
-                let k32 = derive_chacha_key(key);
-                ChaCha20Poly1305::new_from_slice(&k32)
-                    .unwrap()
-                    .encrypt(Nonce::from_slice(&nonce), plain)
-                    .map_err(|_| io::Error::other("VMess ChaCha20 encrypt failed"))
-            }
-            VmessCipher::None => Ok(plain.to_vec()),
-        }
-    }
-
-    fn decrypt_body(
-        &self,
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        count: u16,
-        ct: &[u8],
-    ) -> io::Result<Vec<u8>> {
-        let nonce = body_nonce(iv, count);
-        match self.cipher {
-            VmessCipher::Aes128Gcm => Aes128Gcm::new_from_slice(key)
-                .unwrap()
-                .decrypt(Nonce::from_slice(&nonce), ct)
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "VMess AES-GCM decrypt failed")
-                }),
-            VmessCipher::ChaCha20Poly1305 => {
-                let k32 = derive_chacha_key(key);
-                ChaCha20Poly1305::new_from_slice(&k32)
-                    .unwrap()
-                    .decrypt(Nonce::from_slice(&nonce), ct)
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "VMess ChaCha20 decrypt failed")
-                    })
-            }
-            VmessCipher::None => Ok(ct.to_vec()),
-        }
-    }
-
     fn drain_incoming(&mut self) -> io::Result<()> {
         if !self.resp_header_done {
             // Encrypted response length (2 + 16 = 18 bytes) + encrypted response header (4 + 16 = 20 bytes)
@@ -560,10 +606,15 @@ impl VmessStream {
             if self.raw_in.len() < chunk_wire_len {
                 break;
             }
-            let ct = self.raw_in.split_to(chunk_wire_len);
-            let plain = self.decrypt_body(&self.read_key, &self.read_iv, self.read_count, &ct)?;
+            let mut ct = self.raw_in.split_to(chunk_wire_len);
+            let nonce = body_nonce(&self.read_iv, self.read_count);
+            self.read_aead.decrypt_in_place(&mut ct, &nonce)?;
             self.read_count = self.read_count.wrapping_add(1);
-            self.plain_in.extend_from_slice(&plain);
+            if self.plain_in.is_empty() {
+                self.plain_in = ct;
+            } else {
+                self.plain_in.extend_from_slice(&ct);
+            }
             self.pending_chunk_len = None;
         }
         Ok(())
@@ -626,12 +677,22 @@ impl AsyncWrite for VmessStream {
         }
 
         let n = buf.len().min(MAX_BODY_CHUNK);
-        let ct = self.encrypt_body(&self.write_key, &self.write_iv, self.write_count, &buf[..n])?;
         let this = &mut *self;
+        let wire_len = n + this.write_aead.tag_len();
+        let masked_len = (wire_len as u16) ^ this.write_mask.next_mask();
+        let nonce = body_nonce(&this.write_iv, this.write_count);
         this.write_count = this.write_count.wrapping_add(1);
-        let masked_len = (ct.len() as u16) ^ this.write_mask.next_mask();
+
+        this.write_buf.reserve(2 + wire_len);
         this.write_buf.extend_from_slice(&masked_len.to_be_bytes());
-        this.write_buf.extend_from_slice(&ct);
+        let body_start = this.write_buf.len();
+        this.write_buf.extend_from_slice(&buf[..n]);
+        if let Some(tag) = this
+            .write_aead
+            .encrypt_in_place(&nonce, &mut this.write_buf[body_start..body_start + n])?
+        {
+            this.write_buf.extend_from_slice(&tag);
+        }
 
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {

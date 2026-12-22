@@ -6,11 +6,12 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use nebula_core::{
     NebulaError, Network, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
 };
@@ -89,7 +90,7 @@ struct AcceptedTcpBridge {
     handle: SocketHandle,
     from_handler: mpsc::Receiver<Vec<u8>>,
     to_handler: mpsc::Sender<Vec<u8>>,
-    pending_tx: VecDeque<u8>,
+    pending_tx: BytesMut,
     src_addr: SocketAddr,
     dst_addr: SocketAddr,
     eof_sent: bool,
@@ -131,11 +132,15 @@ pub async fn run_tun_stack(
 
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     let mut udp_gc_tick = tokio::time::interval(Duration::from_secs(10));
+    let io_notify = Arc::new(tokio::sync::Notify::new());
+    let rx_backpressure = Arc::new(AtomicBool::new(false));
+    let mut rx_scratch = vec![0u8; 16 * 1024];
     const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = io_notify.notified() => {}
             _ = tick.tick() => {}
             _ = udp_gc_tick.tick() => {
                 let now = Instant::now();
@@ -191,7 +196,7 @@ pub async fn run_tun_stack(
                                 handle,
                                 from_handler: app_from,
                                 to_handler: to_app,
-                                pending_tx: VecDeque::new(),
+                                pending_tx: BytesMut::new(),
                                 src_addr: src,
                                 dst_addr: dst,
                                 eof_sent: false,
@@ -199,6 +204,8 @@ pub async fn run_tun_stack(
                             let stream: ProxyStream = Box::new(TunChannelStream {
                                 tx: app_tx,
                                 rx: app_rx,
+                                io_notify: Arc::clone(&io_notify),
+                                rx_backpressure: Arc::clone(&rx_backpressure),
                                 read_buf: BytesMut::new(),
                                 reserve_fut: std::sync::Mutex::new(None),
                             });
@@ -227,33 +234,37 @@ pub async fn run_tun_stack(
             }
         }
 
-        // Pump handler -> smoltcp TCP sockets
+        // Pump handler -> smoltcp TCP sockets (contiguous BytesMut avoids VecDeque collect copies)
         for b in &mut tcp_bridges {
             while let Ok(chunk) = b.from_handler.try_recv() {
-                b.pending_tx.extend(chunk);
+                b.pending_tx.extend_from_slice(&chunk);
             }
             let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
             if s.can_send() && !b.pending_tx.is_empty() {
-                let slice: Vec<u8> = b.pending_tx.iter().copied().collect();
-                if let Ok(sent) = s.send_slice(&slice) {
-                    b.pending_tx.drain(..sent);
+                if let Ok(sent) = s.send_slice(&b.pending_tx) {
+                    b.pending_tx.advance(sent);
                 }
             }
         }
 
         let _ = iface.poll(SmolInstant::now(), &mut device, &mut sockets);
 
-        // Pump smoltcp TCP sockets -> handler
+        // Pump smoltcp TCP sockets -> handler with lossless try_reserve backpressure
         let mut to_remove = Vec::new();
+        let mut drained_rx = false;
         for (idx, b) in tcp_bridges.iter_mut().enumerate() {
             let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
-            if s.can_recv() {
-                let mut tmp = vec![0u8; 4096];
-                if let Ok(n) = s.recv_slice(&mut tmp)
-                    && n > 0
-                {
-                    tmp.truncate(n);
-                    let _ = b.to_handler.try_send(tmp);
+            while s.can_recv() {
+                let Ok(permit) = b.to_handler.try_reserve() else {
+                    rx_backpressure.store(true, Ordering::Release);
+                    break;
+                };
+                match s.recv_slice(&mut rx_scratch) {
+                    Ok(n) if n > 0 => {
+                        permit.send(rx_scratch[..n].to_vec());
+                        drained_rx = true;
+                    }
+                    _ => break,
                 }
             }
             if !s.is_active() && b.eof_sent {
@@ -269,6 +280,10 @@ pub async fn run_tun_stack(
             let removed = tcp_bridges.swap_remove(idx);
             active_tcp_flows.remove(&(removed.src_addr, removed.dst_addr));
             sockets.remove(removed.handle);
+        }
+
+        if drained_rx {
+            let _ = iface.poll(SmolInstant::now(), &mut device, &mut sockets);
         }
 
         // Flush smoltcp TX IP packets back to TUN transport
@@ -327,6 +342,8 @@ type PermitFuture = Pin<
 struct TunChannelStream {
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Vec<u8>>,
+    io_notify: Arc<tokio::sync::Notify>,
+    rx_backpressure: Arc<AtomicBool>,
     read_buf: BytesMut,
     reserve_fut: std::sync::Mutex<Option<PermitFuture>>,
 }
@@ -345,6 +362,11 @@ impl AsyncRead for TunChannelStream {
         }
         match self.rx.poll_recv(cx) {
             Poll::Ready(Some(chunk)) => {
+                if self.rx_backpressure.load(Ordering::Relaxed)
+                    && self.rx_backpressure.swap(false, Ordering::AcqRel)
+                {
+                    self.io_notify.notify_one();
+                }
                 let n = buf.remaining().min(chunk.len());
                 buf.put_slice(&chunk[..n]);
                 if n < chunk.len() {
@@ -367,6 +389,7 @@ impl AsyncWrite for TunChannelStream {
         let this = self.get_mut();
         if let Ok(permit) = this.tx.clone().try_reserve_owned() {
             permit.send(buf.to_vec());
+            this.io_notify.notify_one();
             return Poll::Ready(Ok(buf.len()));
         }
         if this.tx.is_closed() {
@@ -382,6 +405,7 @@ impl AsyncWrite for TunChannelStream {
             Poll::Ready(Ok(permit)) => {
                 *guard = None;
                 permit.send(buf.to_vec());
+                this.io_notify.notify_one();
                 Poll::Ready(Ok(buf.len()))
             }
             Poll::Ready(Err(_)) => {

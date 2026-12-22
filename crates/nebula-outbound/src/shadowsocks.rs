@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, generic_array::GenericArray};
 use aes::{Aes128, Aes256};
-use aes_gcm::aead::Aead;
+use aes_gcm::aead::{Aead, AeadInPlace};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce};
 use async_trait::async_trait;
 use base64::Engine;
@@ -170,6 +170,33 @@ impl AeadBox {
             Self::Aes128(c) => c.decrypt(n, ciphertext),
             Self::Aes256(c) => c.decrypt(n, ciphertext),
             Self::ChaCha20(c) => c.decrypt(n, ciphertext),
+        }
+        .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD decrypt failed".into()))
+    }
+
+    fn encrypt_in_place(&self, nonce: &[u8; 12], buf: &mut [u8]) -> Result<[u8; TAG_LEN]> {
+        let n = Nonce::from_slice(nonce);
+        let tag = match self {
+            Self::Aes128(c) => c.encrypt_in_place_detached(n, b"", buf),
+            Self::Aes256(c) => c.encrypt_in_place_detached(n, b"", buf),
+            Self::ChaCha20(c) => c.encrypt_in_place_detached(n, b"", buf),
+        }
+        .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD encrypt failed".into()))?;
+        Ok(tag.into())
+    }
+
+    fn decrypt_in_place(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+        tag: &[u8; TAG_LEN],
+    ) -> Result<()> {
+        let n = Nonce::from_slice(nonce);
+        let t = aes_gcm::Tag::from_slice(tag);
+        match self {
+            Self::Aes128(c) => c.decrypt_in_place_detached(n, b"", buf, t),
+            Self::Aes256(c) => c.decrypt_in_place_detached(n, b"", buf, t),
+            Self::ChaCha20(c) => c.decrypt_in_place_detached(n, b"", buf, t),
         }
         .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD decrypt failed".into()))
     }
@@ -460,13 +487,17 @@ impl SsTcpStream {
                     if self.raw_in.len() < 2 + TAG_LEN {
                         break;
                     }
-                    let ct_len = self.raw_in.split_to(2 + TAG_LEN);
-                    let len_bytes = aead.decrypt(&self.read_nonce, &ct_len).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "SS chunk len decrypt failed")
-                    })?;
+                    let mut ct_len = self.raw_in.split_to(2 + TAG_LEN);
+                    let len_tag: [u8; TAG_LEN] = ct_len[2..2 + TAG_LEN].try_into().unwrap();
+                    aead.decrypt_in_place(&self.read_nonce, &mut ct_len[..2], &len_tag)
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SS chunk len decrypt failed",
+                            )
+                        })?;
                     inc_nonce_le(&mut self.read_nonce);
-                    let l =
-                        (u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize) & MAX_CHUNK_LEN;
+                    let l = (u16::from_be_bytes([ct_len[0], ct_len[1]]) as usize) & MAX_CHUNK_LEN;
                     self.pending_chunk_len = Some(l);
                     l
                 }
@@ -474,12 +505,20 @@ impl SsTcpStream {
             if self.raw_in.len() < chunk_len + TAG_LEN {
                 break;
             }
-            let ct_body = self.raw_in.split_to(chunk_len + TAG_LEN);
-            let body = aead.decrypt(&self.read_nonce, &ct_body).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "SS chunk body decrypt failed")
-            })?;
+            let mut ct_body = self.raw_in.split_to(chunk_len + TAG_LEN);
+            let body_tag: [u8; TAG_LEN] =
+                ct_body[chunk_len..chunk_len + TAG_LEN].try_into().unwrap();
+            aead.decrypt_in_place(&self.read_nonce, &mut ct_body[..chunk_len], &body_tag)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "SS chunk body decrypt failed")
+                })?;
             inc_nonce_le(&mut self.read_nonce);
-            self.plain_in.extend_from_slice(&body);
+            ct_body.truncate(chunk_len);
+            if self.plain_in.is_empty() {
+                self.plain_in = ct_body;
+            } else {
+                self.plain_in.extend_from_slice(&ct_body);
+            }
             self.pending_chunk_len = None;
         }
         Ok(())
@@ -540,18 +579,31 @@ impl AsyncWrite for SsTcpStream {
         }
 
         let n = buf.len().min(MAX_CHUNK_LEN);
-        let len_ct = this
+        this.write_buf.reserve(2 + TAG_LEN + n + TAG_LEN);
+
+        let len_start = this.write_buf.len();
+        this.write_buf.extend_from_slice(&(n as u16).to_be_bytes());
+        let len_tag = this
             .write_aead
-            .encrypt(&this.write_nonce, &(n as u16).to_be_bytes())
+            .encrypt_in_place(
+                &this.write_nonce,
+                &mut this.write_buf[len_start..len_start + 2],
+            )
             .map_err(|e| io::Error::other(e.to_string()))?;
         inc_nonce_le(&mut this.write_nonce);
-        let body_ct = this
+        this.write_buf.extend_from_slice(&len_tag);
+
+        let body_start = this.write_buf.len();
+        this.write_buf.extend_from_slice(&buf[..n]);
+        let body_tag = this
             .write_aead
-            .encrypt(&this.write_nonce, &buf[..n])
+            .encrypt_in_place(
+                &this.write_nonce,
+                &mut this.write_buf[body_start..body_start + n],
+            )
             .map_err(|e| io::Error::other(e.to_string()))?;
         inc_nonce_le(&mut this.write_nonce);
-        this.write_buf.extend_from_slice(&len_ct);
-        this.write_buf.extend_from_slice(&body_ct);
+        this.write_buf.extend_from_slice(&body_tag);
 
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {

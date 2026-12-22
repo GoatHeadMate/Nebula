@@ -277,4 +277,34 @@ mod tests {
         assert!(bad_srv.await.unwrap().is_err());
         let _ = bad_cli_task.await;
     }
+
+    #[tokio::test]
+    async fn direct_dialer_reuses_resolved_ips_with_fallback() {
+        // Bind strictly on 127.0.0.1 so [::1]:port fails and forces multi-IP fallback.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+        });
+
+        let dialer = DirectDialer::new(None, None, None, false, Duration::from_secs(5));
+        // Unresolvable .invalid domain proves DirectDialer used meta.resolved_ips without DNS.
+        let dst = TargetAddr::from_domain("cached-route.invalid", ok_addr.port());
+        let mut meta = test_meta(&dst);
+        meta.resolved_ips = vec![
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ];
+        let mut stream = dialer.dial_tcp(&dst, &meta).await.unwrap();
+        stream.write_all(b"pong").await.unwrap();
+        let mut got = [0u8; 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pong");
+        drop(stream);
+        srv.await.unwrap();
+    }
 }

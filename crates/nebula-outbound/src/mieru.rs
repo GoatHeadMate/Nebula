@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use nebula_core::{
@@ -75,43 +75,55 @@ struct MieruRecord {
 fn encode_mieru_record(cipher: &ChaCha20Poly1305, rec: &MieruRecord) -> Result<Vec<u8>> {
     let payload_len = rec.payload.len().min(MAX_PAYLOAD_LEN);
     let suffix_len = (rand::random::<u8>() % 32) as usize;
+    let body_wire = if payload_len > 0 {
+        NONCE_LEN + payload_len + AEAD_TAG_LEN
+    } else {
+        0
+    };
+    let mut out =
+        Vec::with_capacity(NONCE_LEN + META_PLAIN_LEN + AEAD_TAG_LEN + body_wire + suffix_len);
+
+    let mut meta_nonce = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut meta_nonce);
+    out.extend_from_slice(&meta_nonce);
+    let meta_start = out.len();
     let mut meta_plain = [0u8; META_PLAIN_LEN];
     meta_plain[0] = rec.proto;
     meta_plain[1..5].copy_from_slice(&rec.session_id.to_be_bytes());
     meta_plain[5..9].copy_from_slice(&rec.seq.to_be_bytes());
     meta_plain[9..11].copy_from_slice(&(payload_len as u16).to_be_bytes());
     meta_plain[11] = suffix_len as u8;
-
-    let mut meta_nonce = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut meta_nonce);
-    let enc_meta = cipher
-        .encrypt(Nonce::from_slice(&meta_nonce), meta_plain.as_slice())
+    out.extend_from_slice(&meta_plain);
+    let meta_tag = cipher
+        .encrypt_in_place_detached(
+            Nonce::from_slice(&meta_nonce),
+            b"",
+            &mut out[meta_start..meta_start + META_PLAIN_LEN],
+        )
         .map_err(|_| NebulaError::Protocol("Mieru meta encrypt failed".into()))?;
+    out.extend_from_slice(&meta_tag);
 
-    let mut body_nonce = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut body_nonce);
-    let enc_body = if payload_len > 0 {
-        cipher
-            .encrypt(Nonce::from_slice(&body_nonce), &rec.payload[..payload_len])
-            .map_err(|_| NebulaError::Protocol("Mieru payload encrypt failed".into()))?
-    } else {
-        Vec::new()
-    };
-
-    let mut pad = vec![0u8; suffix_len];
-    if suffix_len > 0 {
-        rand::thread_rng().fill_bytes(&mut pad);
-    }
-
-    let mut out =
-        Vec::with_capacity(NONCE_LEN + enc_meta.len() + NONCE_LEN + enc_body.len() + suffix_len);
-    out.extend_from_slice(&meta_nonce);
-    out.extend_from_slice(&enc_meta);
     if payload_len > 0 {
+        let mut body_nonce = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut body_nonce);
         out.extend_from_slice(&body_nonce);
-        out.extend_from_slice(&enc_body);
+        let body_start = out.len();
+        out.extend_from_slice(&rec.payload[..payload_len]);
+        let body_tag = cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&body_nonce),
+                b"",
+                &mut out[body_start..body_start + payload_len],
+            )
+            .map_err(|_| NebulaError::Protocol("Mieru payload encrypt failed".into()))?;
+        out.extend_from_slice(&body_tag);
     }
-    out.extend_from_slice(&pad);
+
+    if suffix_len > 0 {
+        let pad_start = out.len();
+        out.resize(pad_start + suffix_len, 0);
+        rand::thread_rng().fill_bytes(&mut out[pad_start..]);
+    }
     Ok(out)
 }
 
@@ -123,32 +135,49 @@ async fn read_mieru_record<R: AsyncRead + Unpin>(
     rd.read_exact(&mut meta_nonce).await?;
     let mut enc_meta = [0u8; META_PLAIN_LEN + AEAD_TAG_LEN];
     rd.read_exact(&mut enc_meta).await?;
-    let meta_plain = cipher
-        .decrypt(Nonce::from_slice(&meta_nonce), enc_meta.as_slice())
+    let meta_tag: [u8; AEAD_TAG_LEN] = enc_meta[META_PLAIN_LEN..].try_into().unwrap();
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(&meta_nonce),
+            b"",
+            &mut enc_meta[..META_PLAIN_LEN],
+            chacha20poly1305::Tag::from_slice(&meta_tag),
+        )
         .map_err(|_| NebulaError::Auth("Mieru metadata auth failed".into()))?;
 
-    let proto = meta_plain[0];
-    let session_id =
-        u32::from_be_bytes([meta_plain[1], meta_plain[2], meta_plain[3], meta_plain[4]]);
-    let seq = u32::from_be_bytes([meta_plain[5], meta_plain[6], meta_plain[7], meta_plain[8]]);
-    let payload_len = u16::from_be_bytes([meta_plain[9], meta_plain[10]]) as usize;
-    let suffix_len = meta_plain[11] as usize;
+    let proto = enc_meta[0];
+    let session_id = u32::from_be_bytes([enc_meta[1], enc_meta[2], enc_meta[3], enc_meta[4]]);
+    let seq = u32::from_be_bytes([enc_meta[5], enc_meta[6], enc_meta[7], enc_meta[8]]);
+    let payload_len = u16::from_be_bytes([enc_meta[9], enc_meta[10]]) as usize;
+    let suffix_len = enc_meta[11] as usize;
 
     let payload = if payload_len > 0 {
         let mut body_nonce = [0u8; NONCE_LEN];
         rd.read_exact(&mut body_nonce).await?;
         let mut enc_body = vec![0u8; payload_len + AEAD_TAG_LEN];
         rd.read_exact(&mut enc_body).await?;
-        let plain = cipher
-            .decrypt(Nonce::from_slice(&body_nonce), enc_body.as_slice())
+        let body_tag: [u8; AEAD_TAG_LEN] = enc_body[payload_len..].try_into().unwrap();
+        cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&body_nonce),
+                b"",
+                &mut enc_body[..payload_len],
+                chacha20poly1305::Tag::from_slice(&body_tag),
+            )
             .map_err(|_| NebulaError::Auth("Mieru payload auth failed".into()))?;
-        Bytes::from(plain)
+        enc_body.truncate(payload_len);
+        Bytes::from(enc_body)
     } else {
         Bytes::new()
     };
     if suffix_len > 0 {
-        let mut pad = vec![0u8; suffix_len];
-        rd.read_exact(&mut pad).await?;
+        let mut pad = [0u8; 32];
+        let mut rem = suffix_len;
+        while rem > 0 {
+            let take = rem.min(pad.len());
+            rd.read_exact(&mut pad[..take]).await?;
+            rem -= take;
+        }
     }
     Ok(MieruRecord {
         proto,

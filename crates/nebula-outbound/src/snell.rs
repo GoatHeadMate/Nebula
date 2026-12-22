@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use blake2::{Blake2b512, Digest};
 use bytes::{BufMut, Bytes, BytesMut};
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use nebula_core::{
     NebulaError, Outbound, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
@@ -135,6 +135,42 @@ fn make_nonce(counter: u64) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[0..8].copy_from_slice(&counter.to_le_bytes());
     n
+}
+
+fn snell_seal_in_place(
+    cipher: &ChaCha20Poly1305,
+    nonce_ctr: &mut u64,
+    data: &mut [u8],
+) -> Result<[u8; AEAD_TAG_LEN]> {
+    let n = make_nonce(*nonce_ctr);
+    *nonce_ctr = nonce_ctr.wrapping_add(1);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&n), b"", data)
+        .map_err(|_| NebulaError::Protocol("Snell AEAD encrypt failed".into()))?;
+    Ok(tag.into())
+}
+
+fn snell_open_in_place(
+    cipher: &ChaCha20Poly1305,
+    nonce_ctr: &mut u64,
+    buf: &mut [u8],
+) -> Result<usize> {
+    if buf.len() < AEAD_TAG_LEN {
+        return Err(NebulaError::Auth("Snell AEAD frame too short".into()));
+    }
+    let n = make_nonce(*nonce_ctr);
+    *nonce_ctr = nonce_ctr.wrapping_add(1);
+    let pt_len = buf.len() - AEAD_TAG_LEN;
+    let tag: [u8; AEAD_TAG_LEN] = buf[pt_len..].try_into().unwrap();
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(&n),
+            b"",
+            &mut buf[..pt_len],
+            chacha20poly1305::Tag::from_slice(&tag),
+        )
+        .map_err(|_| NebulaError::Auth("Snell AEAD decrypt/auth failed".into()))?;
+    Ok(pt_len)
 }
 
 fn snell_seal(cipher: &ChaCha20Poly1305, nonce_ctr: &mut u64, plain: &[u8]) -> Result<Vec<u8>> {
@@ -410,9 +446,10 @@ impl AsyncRead for SnellTcpStream {
                             Poll::Pending => return Poll::Pending,
                         }
                     }
-                    let len_plain = snell_open(&this.rx_cipher, &mut this.rx_nonce, buf)
+                    let pt_len = snell_open_in_place(&this.rx_cipher, &mut this.rx_nonce, buf)
                         .map_err(|e| io::Error::other(e.to_string()))?;
-                    let plen = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+                    debug_assert_eq!(pt_len, 2);
+                    let plen = u16::from_be_bytes([buf[0], buf[1]]) as usize;
                     this.rx_state = SnellRxState::ReadBody {
                         buf: vec![0u8; plen + AEAD_TAG_LEN],
                         pos: 0,
@@ -436,17 +473,17 @@ impl AsyncRead for SnellTcpStream {
                             Poll::Pending => return Poll::Pending,
                         }
                     }
-                    let plain = snell_open(&this.rx_cipher, &mut this.rx_nonce, buf)
+                    let pt_len = snell_open_in_place(&this.rx_cipher, &mut this.rx_nonce, buf)
                         .map_err(|e| io::Error::other(e.to_string()))?;
+                    let n = out.remaining().min(pt_len);
+                    out.put_slice(&buf[..n]);
+                    if n < pt_len {
+                        this.read_buf.extend_from_slice(&buf[n..pt_len]);
+                    }
                     this.rx_state = SnellRxState::ReadLen {
                         buf: [0u8; 2 + AEAD_TAG_LEN],
                         pos: 0,
                     };
-                    let n = out.remaining().min(plain.len());
-                    out.put_slice(&plain[..n]);
-                    if n < plain.len() {
-                        this.read_buf.extend_from_slice(&plain[n..]);
-                    }
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -469,13 +506,28 @@ impl AsyncWrite for SnellTcpStream {
             }
         }
         let len = buf.len().min(MAX_CHUNK_SIZE);
-        let len_bytes = (len as u16).to_be_bytes();
-        let enc_len = snell_seal(&this.tx_cipher, &mut this.tx_nonce, &len_bytes)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let enc_body = snell_seal(&this.tx_cipher, &mut this.tx_nonce, &buf[..len])
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        this.tx_pending.extend_from_slice(&enc_len);
-        this.tx_pending.extend_from_slice(&enc_body);
+        this.tx_pending
+            .reserve(2 + AEAD_TAG_LEN + len + AEAD_TAG_LEN);
+        let len_start = this.tx_pending.len();
+        this.tx_pending
+            .extend_from_slice(&(len as u16).to_be_bytes());
+        let len_tag = snell_seal_in_place(
+            &this.tx_cipher,
+            &mut this.tx_nonce,
+            &mut this.tx_pending[len_start..len_start + 2],
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        this.tx_pending.extend_from_slice(&len_tag);
+
+        let body_start = this.tx_pending.len();
+        this.tx_pending.extend_from_slice(&buf[..len]);
+        let body_tag = snell_seal_in_place(
+            &this.tx_cipher,
+            &mut this.tx_nonce,
+            &mut this.tx_pending[body_start..body_start + len],
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        this.tx_pending.extend_from_slice(&body_tag);
         let _ = this.flush_pending(cx)?;
         Poll::Ready(Ok(len))
     }

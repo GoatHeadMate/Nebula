@@ -103,3 +103,7 @@ nebula-runtime = { path = "crates/nebula-runtime" }
 
 [workspace.lints.clippy]
 all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -135,7 +135,8 @@ impl Sniffer {
         })
     }
 
-    fn should_sniff(&self, meta: &SessionMetadata) -> bool {
+    /// Returns `true` if sniffing is enabled and applicable for `meta`.
+    pub fn should_sniff(&self, meta: &SessionMetadata) -> bool {
         if !self.config.enabled {
             return false;
         }
@@ -152,6 +153,27 @@ impl Sniffer {
                 return true;
             }
             if matches_any_pattern(&norm, &self.config.skip_domains) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when sniffing can still influence routing or destination override.
+    ///
+    /// Skips peeking when a real domain is already known and neither the router nor
+    /// `override_destination`/`force_domains` needs sniffed metadata.
+    pub fn should_sniff_for(&self, meta: &SessionMetadata, router_needs_sniff: bool) -> bool {
+        if !self.should_sniff(meta) {
+            return false;
+        }
+        if let Some(dom) = meta.dst.as_domain()
+            && meta.fake_ip_domain.is_none()
+            && !router_needs_sniff
+            && !self.config.override_destination
+        {
+            let norm = normalize_domain(dom);
+            if !matches_any_pattern(&norm, &self.config.force_domains) {
                 return false;
             }
         }
@@ -400,5 +422,30 @@ mod tests {
         let mut drained = Vec::new();
         peek.read_to_end(&mut drained).await.unwrap();
         assert_eq!(drained, expected);
+    }
+
+    #[test]
+    fn should_sniff_for_skips_known_domain_when_not_needed() {
+        let sniffer = Sniffer::new(SnifferConfig {
+            enabled: true,
+            override_destination: false,
+            ..SnifferConfig::default()
+        });
+        let dom_meta = SessionMetadata::new(
+            "mixed",
+            "mixed",
+            Network::Tcp,
+            "127.0.0.1:50000".parse().unwrap(),
+            TargetAddr::from_domain("example.com", 443),
+        );
+        assert!(!sniffer.should_sniff_for(&dom_meta, false));
+        assert!(sniffer.should_sniff_for(&dom_meta, true));
+
+        let sniffer_override = Sniffer::new(SnifferConfig {
+            enabled: true,
+            override_destination: true,
+            ..SnifferConfig::default()
+        });
+        assert!(sniffer_override.should_sniff_for(&dom_meta, false));
     }
 }

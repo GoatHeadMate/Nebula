@@ -110,6 +110,9 @@ pub struct SessionMetadata {
     pub dst: TargetAddr,
     /// Real IP resolved by DNS or router lazy resolution.
     pub resolved_ip: Option<IpAddr>,
+    /// All IPs returned by router lazy resolution (reused by dialer for multi-IP fallback).
+    #[serde(skip)]
+    pub resolved_ips: Vec<IpAddr>,
     /// Synthetic Fake-IP if the client targeted a Fake-IP pool address.
     pub fake_ip: Option<IpAddr>,
     /// Domain associated with `fake_ip`.
@@ -144,6 +147,7 @@ impl SessionMetadata {
             src_addr,
             dst,
             resolved_ip: None,
+            resolved_ips: Vec::new(),
             fake_ip: None,
             fake_ip_domain: None,
             sniff: None,

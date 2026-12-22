@@ -178,6 +178,15 @@ impl CompiledMatcher {
         }
     }
 
+    fn needs_sniff(&self) -> bool {
+        match self {
+            Self::SniffedProtocol(_) => true,
+            Self::And(items) | Self::Or(items) => items.iter().any(Self::needs_sniff),
+            Self::Not(inner) => inner.needs_sniff(),
+            _ => false,
+        }
+    }
+
     fn needs_ip(&self, rule_sets: &HashMap<String, Arc<CompiledRuleSet>>) -> bool {
         match self {
             Self::IpCidr(_) | Self::GeoIp(_) => true,
@@ -228,6 +237,7 @@ struct CompiledRule {
 pub struct CompiledRouter {
     mode: AtomicU8,
     needs_process: bool,
+    needs_sniff: bool,
     default_outbound: String,
     main_rules: Vec<CompiledRule>,
     sub_rules: HashMap<String, Vec<CompiledRule>>,
@@ -276,6 +286,10 @@ impl CompiledRouter {
                 .iter()
                 .chain(sub_rules.values().flatten())
                 .any(|rule| rule.matcher.needs_process()),
+            needs_sniff: main_rules
+                .iter()
+                .chain(sub_rules.values().flatten())
+                .any(|rule| rule.matcher.needs_sniff()),
             mode: AtomicU8::new(encode_mode(config.kernel.mode)),
             default_outbound,
             main_rules,
@@ -293,6 +307,11 @@ impl CompiledRouter {
             FindProcessMode::Always => true,
             FindProcessMode::Strict => self.needs_process && self.mode() == KernelMode::Rule,
         }
+    }
+
+    /// Returns `true` if any compiled rule inspects `sniffed_protocol`.
+    pub fn needs_sniff(&self) -> bool {
+        self.needs_sniff && self.mode() == KernelMode::Rule
     }
 
     /// Returns the active routing mode (`rule`, `global`, or `direct`).

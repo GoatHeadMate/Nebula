@@ -79,6 +79,14 @@ impl DirectDialer {
     }
 
     async fn connect_one(&self, addr: SocketAddr) -> Result<TcpStream> {
+        if self.routing_mark.is_none() && self.interface.is_none() {
+            let stream = timeout(self.connect_timeout, TcpStream::connect(addr))
+                .await
+                .map_err(|_| NebulaError::Timeout(format!("TCP connect timeout to {addr}")))??;
+            let _ = stream.set_nodelay(true);
+            return Ok(stream);
+        }
+
         let domain = if addr.is_ipv4() {
             Domain::IPV4
         } else {
@@ -155,8 +163,20 @@ fn udp_bind_addr(ipv6: bool, loopback: bool) -> SocketAddr {
 
 #[async_trait]
 impl Dialer for DirectDialer {
-    async fn dial_tcp(&self, dst: &TargetAddr, _meta: &SessionMetadata) -> Result<ProxyStream> {
-        let addrs = self.resolve_target(dst).await?;
+    async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
+        // Reuse router-resolved IPs (preserving full multi-IP fallback and racing)
+        // when dialing the exact domain already resolved in this session.
+        let addrs = if dst.as_domain().is_some()
+            && !meta.resolved_ips.is_empty()
+            && meta.effective_domain() == dst.as_domain()
+        {
+            meta.resolved_ips
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, dst.port))
+                .collect()
+        } else {
+            self.resolve_target(dst).await?
+        };
         if !self.tcp_concurrent || addrs.len() == 1 {
             let mut last_err = NebulaError::Io(std::io::Error::other("no addresses to connect"));
             for addr in addrs {

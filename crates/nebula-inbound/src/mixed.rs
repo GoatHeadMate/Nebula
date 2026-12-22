@@ -5,21 +5,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::BytesMut;
 use nebula_config::UserCredential;
 use nebula_core::{Inbound, Result};
-use nebula_sniffer::PeekStream;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::handler::SessionHandler;
-use crate::http::handle_http_stream;
-use crate::socks5::handle_socks5_stream;
+use crate::http::handle_http_stream_with_buf;
+use crate::socks5::handle_socks5_stream_with_buf;
 
 /// Single-port inbound that auto-detects SOCKS5 (leading `0x05`) vs HTTP proxy traffic.
 pub struct MixedInbound {
-    tag: String,
+    tag: Arc<str>,
     listen: SocketAddr,
-    users: Vec<UserCredential>,
+    users: Arc<[UserCredential]>,
     udp: bool,
     handler: Arc<dyn SessionHandler>,
 }
@@ -34,9 +36,9 @@ impl MixedInbound {
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
         Self {
-            tag,
+            tag: Arc::from(tag),
             listen,
-            users,
+            users: Arc::from(users),
             udp,
             handler,
         }
@@ -49,23 +51,29 @@ impl MixedInbound {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 res = listener.accept() => {
-                    let Ok((stream, peer)) = res else { continue };
+                    let Ok((mut stream, peer)) = res else { continue };
                     let _ = stream.set_nodelay(true);
-                    let tag = self.tag.clone();
-                    let users = self.users.clone();
+                    let tag = Arc::clone(&self.tag);
+                    let users = Arc::clone(&self.users);
                     let udp = self.udp;
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
-                        let mut peek = PeekStream::new(stream);
-                        let Ok(first) = peek.peek_bytes(1024, Duration::from_secs(5)).await else {
+                        let mut buf = BytesMut::with_capacity(2048);
+                        let Ok(Ok(n)) = timeout(
+                            Duration::from_secs(5),
+                            (&mut stream).take(1024).read_buf(&mut buf),
+                        )
+                        .await
+                        else {
                             return;
                         };
-                        if first.is_empty() {
+                        if n == 0 || buf.is_empty() {
                             return;
                         }
-                        if first[0] == 0x05 {
-                            let _ = handle_socks5_stream(
-                                Box::new(peek),
+                        if buf[0] == 0x05 {
+                            let _ = handle_socks5_stream_with_buf(
+                                stream,
+                                buf,
                                 peer,
                                 local_ip,
                                 &tag,
@@ -75,8 +83,9 @@ impl MixedInbound {
                             )
                             .await;
                         } else {
-                            let _ = handle_http_stream(
-                                Box::new(peek),
+                            let _ = handle_http_stream_with_buf(
+                                stream,
+                                buf,
                                 peer,
                                 &tag,
                                 &users,

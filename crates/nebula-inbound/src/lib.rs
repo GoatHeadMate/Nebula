@@ -12,9 +12,9 @@ pub mod tunnel;
 
 pub use dns_in::DnsInbound;
 pub use handler::SessionHandler;
-pub use http::{HttpInbound, handle_http_stream};
+pub use http::{HttpInbound, handle_http_stream, handle_http_stream_with_buf};
 pub use mixed::MixedInbound;
-pub use socks5::{Socks5Inbound, handle_socks5_stream};
+pub use socks5::{Socks5Inbound, handle_socks5_stream, handle_socks5_stream_with_buf};
 pub use tproxy::{
     RedirectInbound, TproxyInbound, TproxyUdpPacketConn, TproxyUdpReplyFn,
     generate_tproxy_nftables, parse_orig_dst_v4, parse_orig_dst_v6,

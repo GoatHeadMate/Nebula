@@ -10,17 +10,29 @@ use tokio_util::sync::CancellationToken;
 
 use crate::metadata::{ConnId, SessionMetadata};
 
-/// Atomic counters tracking aggregate kernel traffic and connection counts.
+const TRAFFIC_SHARDS: usize = 16;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CachePadded<T>(T);
+
+fn current_shard() -> usize {
+    thread_local! {
+        static THREAD_SHARD: usize = {
+            static NEXT_SHARD: AtomicU64 = AtomicU64::new(0);
+            NEXT_SHARD.fetch_add(1, Ordering::Relaxed) as usize & (TRAFFIC_SHARDS - 1)
+        };
+    }
+    THREAD_SHARD.with(|s| *s)
+}
+
+/// Cache-line-padded, sharded atomic counters tracking aggregate kernel traffic and connections.
 #[derive(Debug, Default)]
 pub struct TrafficStats {
-    /// Total uploaded bytes across all connections.
-    pub upload_total: AtomicU64,
-    /// Total downloaded bytes across all connections.
-    pub download_total: AtomicU64,
-    /// Current number of active connections.
-    pub active_connections: AtomicU64,
-    /// Cumulative count of connections opened since kernel start.
-    pub total_connections: AtomicU64,
+    upload_shards: [CachePadded<AtomicU64>; TRAFFIC_SHARDS],
+    download_shards: [CachePadded<AtomicU64>; TRAFFIC_SHARDS],
+    active_connections: CachePadded<AtomicU64>,
+    total_connections: CachePadded<AtomicU64>,
 }
 
 impl TrafficStats {
@@ -29,23 +41,51 @@ impl TrafficStats {
         Self::default()
     }
 
-    /// Records uploaded bytes.
+    /// Records uploaded bytes on the calling thread's shard.
+    #[inline]
     pub fn add_upload(&self, bytes: u64) {
-        self.upload_total.fetch_add(bytes, Ordering::Relaxed);
+        self.add_upload_sharded(current_shard(), bytes);
     }
 
-    /// Records downloaded bytes.
+    /// Records downloaded bytes on the calling thread's shard.
+    #[inline]
     pub fn add_download(&self, bytes: u64) {
-        self.download_total.fetch_add(bytes, Ordering::Relaxed);
+        self.add_download_sharded(current_shard(), bytes);
     }
 
-    /// Takes a consistent snapshot of all counters.
+    /// Records uploaded bytes on an explicit shard index.
+    #[inline]
+    pub fn add_upload_sharded(&self, shard: usize, bytes: u64) {
+        self.upload_shards[shard & (TRAFFIC_SHARDS - 1)]
+            .0
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Records downloaded bytes on an explicit shard index.
+    #[inline]
+    pub fn add_download_sharded(&self, shard: usize, bytes: u64) {
+        self.download_shards[shard & (TRAFFIC_SHARDS - 1)]
+            .0
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Takes a consistent snapshot of all counters summed across shards.
     pub fn snapshot(&self) -> TrafficSnapshot {
+        let upload_total = self
+            .upload_shards
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum();
+        let download_total = self
+            .download_shards
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum();
         TrafficSnapshot {
-            upload_total: self.upload_total.load(Ordering::Relaxed),
-            download_total: self.download_total.load(Ordering::Relaxed),
-            active_connections: self.active_connections.load(Ordering::Relaxed),
-            total_connections: self.total_connections.load(Ordering::Relaxed),
+            upload_total,
+            download_total,
+            active_connections: self.active_connections.0.load(Ordering::Relaxed),
+            total_connections: self.total_connections.0.load(Ordering::Relaxed),
         }
     }
 }
@@ -70,10 +110,10 @@ pub struct TrackedConnection {
     pub id: ConnId,
     /// Session metadata snapshot.
     pub metadata: SessionMetadata,
-    /// Per-connection uploaded bytes.
-    pub upload_bytes: Arc<AtomicU64>,
-    /// Per-connection downloaded bytes.
-    pub download_bytes: Arc<AtomicU64>,
+    /// Per-connection uploaded bytes (inlined to save a heap allocation per connection).
+    pub upload_bytes: AtomicU64,
+    /// Per-connection downloaded bytes (inlined to save a heap allocation per connection).
+    pub download_bytes: AtomicU64,
     /// Cancellation token used to forcibly terminate this connection.
     pub cancel: CancellationToken,
 }
@@ -144,15 +184,19 @@ impl ConnTracker {
         let conn = Arc::new(TrackedConnection {
             id,
             metadata,
-            upload_bytes: Arc::new(AtomicU64::new(0)),
-            download_bytes: Arc::new(AtomicU64::new(0)),
+            upload_bytes: AtomicU64::new(0),
+            download_bytes: AtomicU64::new(0),
             cancel: CancellationToken::new(),
         });
         self.connections.insert(id, Arc::clone(&conn));
         self.stats
             .active_connections
+            .0
             .fetch_add(1, Ordering::Relaxed);
-        self.stats.total_connections.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .total_connections
+            .0
+            .fetch_add(1, Ordering::Relaxed);
         if self.events.receiver_count() != 0 {
             let _ = self
                 .events
@@ -171,6 +215,7 @@ impl ConnTracker {
         let (_, conn) = self.connections.remove(&id)?;
         self.stats
             .active_connections
+            .0
             .fetch_sub(1, Ordering::Relaxed);
         let _ = self.events.send(ConnEvent::Closed {
             id,
@@ -224,6 +269,11 @@ impl ConnTracker {
     /// Returns a shared handle to aggregate traffic statistics.
     pub fn stats(&self) -> Arc<TrafficStats> {
         Arc::clone(&self.stats)
+    }
+
+    /// Returns a borrowed reference to aggregate traffic statistics without cloning an `Arc`.
+    pub fn stats_ref(&self) -> &TrafficStats {
+        &self.stats
     }
 
     /// Returns the number of currently tracked connections.

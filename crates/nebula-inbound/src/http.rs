@@ -8,7 +8,7 @@ use base64::Engine;
 use bytes::BytesMut;
 use nebula_config::UserCredential;
 use nebula_core::{
-    Inbound, NebulaError, Network, ProxyStream, Result, SessionMetadata, TargetAddr,
+    AsyncStream, Inbound, NebulaError, Network, ProxyStream, Result, SessionMetadata, TargetAddr,
 };
 use nebula_transport::PrefixedStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,13 +19,33 @@ use crate::handler::SessionHandler;
 
 /// Handles a single accepted HTTP proxy client stream (CONNECT or plain forward proxy).
 pub async fn handle_http_stream(
-    mut stream: ProxyStream,
+    stream: ProxyStream,
     peer: SocketAddr,
     tag: &str,
     users: &[UserCredential],
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
-    let mut buf = BytesMut::with_capacity(2048);
+    handle_http_stream_with_buf(
+        stream,
+        BytesMut::with_capacity(2048),
+        peer,
+        tag,
+        users,
+        handler,
+    )
+    .await
+}
+
+/// Handles an HTTP proxy client stream starting from any pre-read bytes in `buf`,
+/// avoiding an outer `PeekStream` wrapper and duplicate header buffer allocation.
+pub async fn handle_http_stream_with_buf<S: AsyncStream>(
+    mut stream: S,
+    mut buf: BytesMut,
+    peer: SocketAddr,
+    tag: &str,
+    users: &[UserCredential],
+    handler: Arc<dyn SessionHandler>,
+) -> Result<()> {
     let mut scan_from = 0;
     let header_end = loop {
         if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
@@ -85,9 +105,12 @@ pub async fn handle_http_stream(
             .await?;
         stream.flush().await?;
         let wrapped: ProxyStream = if leftover.is_empty() {
-            stream
+            Box::new(stream)
         } else {
-            Box::new(PrefixedStream::new(stream, buf.split_off(header_end)))
+            Box::new(PrefixedStream::new(
+                Box::new(stream),
+                buf.split_off(header_end),
+            ))
         };
         let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
         return handler.handle_tcp(wrapped, meta).await;
@@ -113,7 +136,7 @@ pub async fn handle_http_stream(
     rewritten.extend_from_slice(b"\r\n");
     rewritten.extend_from_slice(leftover);
 
-    let wrapped: ProxyStream = Box::new(PrefixedStream::new(stream, rewritten));
+    let wrapped: ProxyStream = Box::new(PrefixedStream::new(Box::new(stream), rewritten));
     let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
     handler.handle_tcp(wrapped, meta).await
 }
@@ -174,9 +197,9 @@ fn parse_forward_target(target_raw: &str, head: &str) -> Result<(TargetAddr, Str
 
 /// Standalone HTTP proxy inbound listener.
 pub struct HttpInbound {
-    tag: String,
+    tag: Arc<str>,
     listen: SocketAddr,
-    users: Vec<UserCredential>,
+    users: Arc<[UserCredential]>,
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -189,9 +212,9 @@ impl HttpInbound {
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
         Self {
-            tag,
+            tag: Arc::from(tag),
             listen,
-            users,
+            users: Arc::from(users),
             handler,
         }
     }
@@ -204,11 +227,19 @@ impl HttpInbound {
                 res = listener.accept() => {
                     let Ok((stream, peer)) = res else { continue };
                     let _ = stream.set_nodelay(true);
-                    let tag = self.tag.clone();
-                    let users = self.users.clone();
+                    let tag = Arc::clone(&self.tag);
+                    let users = Arc::clone(&self.users);
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
-                        let _ = handle_http_stream(Box::new(stream), peer, &tag, &users, handler).await;
+                        let _ = handle_http_stream_with_buf(
+                            stream,
+                            BytesMut::with_capacity(2048),
+                            peer,
+                            &tag,
+                            &users,
+                            handler,
+                        )
+                        .await;
                     });
                 }
             }
