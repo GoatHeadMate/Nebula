@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nebula-core",
+    "crates/nebula-config",
+    "crates/nebula-sniffer",
+    "crates/nebula-dns",
+    "crates/nebula-router",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+futures = "0.3"
+async-trait = "0.1"
+bytes = "1"
+dashmap = "6"
+arc-swap = "1"
+parking_lot = "0.12"
+lru = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+serde_yaml_ng = "0.10"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+ipnet = { version = "2", features = ["serde"] }
+aho-corasick = "1"
+regex = "1"
+maxminddb = "0.24"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1"
+aes = "0.8"
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = "1"
+rustls-pemfile = "2"
+webpki-roots = "0.26"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+hickory-proto = "0.24"
+http = "1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2"] }
+http-body-util = "0.1"
+rand = "0.8"
+rcgen = "0.13"
+
+nebula-core = { path = "crates/nebula-core" }
+nebula-config = { path = "crates/nebula-config" }
+nebula-sniffer = { path = "crates/nebula-sniffer" }
+nebula-dns = { path = "crates/nebula-dns" }
+nebula-router = { path = "crates/nebula-router" }
+
+[workspace.lints.clippy]
+all = "warn"

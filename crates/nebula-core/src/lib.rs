@@ -1,0 +1,185 @@
+//! Core primitives and abstractions for the Nebula proxy kernel.
+
+#![forbid(unsafe_code)]
+
+pub mod address;
+pub mod error;
+pub mod metadata;
+pub mod stream;
+pub mod tracker;
+pub mod traits;
+
+pub use address::{Host, Network, TargetAddr, normalize_domain};
+pub use error::{NebulaError, Result};
+pub use metadata::{
+    ConnId, ProcessInfo, ResolveStrategy, SessionMetadata, SniffProtocol, SniffResult,
+};
+pub use stream::{
+    AsyncStream, CountingStream, Packet, PacketConn, ProxyStream, copy_bidirectional_counted,
+};
+pub use tracker::{
+    ConnEvent, ConnTracker, ConnectionSnapshot, TrackedConnection, TrafficSnapshot, TrafficStats,
+};
+pub use traits::{DnsResolver, Inbound, Outbound};
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use bytes::BytesMut;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn target_addr_parse_display_and_socks5_roundtrip() {
+        let cases = [
+            TargetAddr::from_socket_addr(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+                443,
+            )),
+            TargetAddr::from_socket_addr(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                8443,
+            )),
+            TargetAddr::from_domain("Example.COM.", 8080),
+        ];
+
+        for addr in cases {
+            let parsed: TargetAddr = addr.to_string().parse().expect("parse display");
+            assert_eq!(parsed, addr);
+
+            let mut buf = BytesMut::new();
+            addr.encode_socks5(&mut buf).expect("encode socks5");
+            let mut cursor = Cursor::new(buf.freeze());
+            let decoded = TargetAddr::decode_socks5(&mut cursor)
+                .await
+                .expect("decode socks5");
+            assert_eq!(decoded, addr);
+        }
+    }
+
+    #[test]
+    fn session_metadata_effective_fields() {
+        let fake_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10));
+        let real_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let mut meta = SessionMetadata::new(
+            "mixed-in",
+            "mixed",
+            Network::Tcp,
+            "127.0.0.1:50000".parse().unwrap(),
+            TargetAddr::from_socket_addr(SocketAddr::new(fake_ip, 443)),
+        );
+        assert_eq!(meta.effective_domain(), None);
+        assert_eq!(meta.effective_ip(), Some(fake_ip));
+
+        meta.fake_ip = Some(fake_ip);
+        meta.fake_ip_domain = Some("fake.example.com".into());
+        assert_eq!(meta.effective_domain(), Some("fake.example.com"));
+        assert_eq!(meta.effective_ip(), None);
+
+        meta.sniff = Some(SniffResult {
+            protocol: SniffProtocol::Tls,
+            host: Some("sniffed.example.com".into()),
+            alpn: Some("h2".into()),
+        });
+        meta.resolved_ip = Some(real_ip);
+        assert_eq!(meta.effective_domain(), Some("sniffed.example.com"));
+        assert_eq!(meta.effective_ip(), Some(real_ip));
+        assert_eq!(
+            meta.effective_target(),
+            TargetAddr::from_domain("sniffed.example.com", 443)
+        );
+    }
+
+    #[tokio::test]
+    async fn counting_stream_and_bidirectional_copy() {
+        let (client_end, client_peer) = tokio::io::duplex(4096);
+        let (upstream_peer, upstream_end) = tokio::io::duplex(4096);
+        let stats = Arc::new(TrafficStats::new());
+        let up = Arc::new(AtomicU64::new(0));
+        let down = Arc::new(AtomicU64::new(0));
+        let cancel = CancellationToken::new();
+
+        let stats_clone = Arc::clone(&stats);
+        let up_clone = Arc::clone(&up);
+        let down_clone = Arc::clone(&down);
+        let relay = tokio::spawn(async move {
+            copy_bidirectional_counted(
+                client_peer,
+                upstream_peer,
+                Duration::from_secs(5),
+                up_clone,
+                down_clone,
+                Some(stats_clone),
+                cancel,
+            )
+            .await
+        });
+
+        let mut c = client_end;
+        let mut u = upstream_end;
+        let req = b"hello nebula";
+        let resp = b"world response payload";
+
+        c.write_all(req).await.unwrap();
+        c.shutdown().await.unwrap();
+        let mut got_req = Vec::new();
+        u.read_to_end(&mut got_req).await.unwrap();
+        assert_eq!(got_req, req);
+
+        u.write_all(resp).await.unwrap();
+        u.shutdown().await.unwrap();
+        let mut got_resp = Vec::new();
+        c.read_to_end(&mut got_resp).await.unwrap();
+        assert_eq!(got_resp, resp);
+
+        let (sent, recv) = relay.await.unwrap().unwrap();
+        assert_eq!(sent, req.len() as u64);
+        assert_eq!(recv, resp.len() as u64);
+        assert_eq!(up.load(Ordering::Relaxed), req.len() as u64);
+        assert_eq!(down.load(Ordering::Relaxed), resp.len() as u64);
+        let snap = stats.snapshot();
+        assert_eq!(snap.upload_total, req.len() as u64);
+        assert_eq!(snap.download_total, resp.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn conn_tracker_lifecycle_and_events() {
+        let tracker = ConnTracker::new(16);
+        let mut rx = tracker.subscribe_events();
+        let meta = SessionMetadata::new(
+            "socks-in",
+            "socks5",
+            Network::Tcp,
+            "127.0.0.1:41000".parse().unwrap(),
+            TargetAddr::from_domain("example.com", 443),
+        );
+        let tracked = tracker.register(meta);
+        assert_eq!(tracker.active_count(), 1);
+        assert!(matches!(rx.recv().await.unwrap(), ConnEvent::Opened(_)));
+
+        tracked.upload_bytes.store(128, Ordering::Relaxed);
+        tracked.download_bytes.store(512, Ordering::Relaxed);
+        assert!(tracker.close(tracked.id));
+        assert!(tracked.cancel.is_cancelled());
+
+        let closed = tracker.unregister(tracked.id).expect("unregister existing");
+        assert_eq!(closed.upload_bytes, 128);
+        assert_eq!(closed.download_bytes, 512);
+        assert_eq!(tracker.active_count(), 0);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            ConnEvent::Closed {
+                upload_bytes: 128,
+                download_bytes: 512,
+                ..
+            }
+        ));
+    }
+}

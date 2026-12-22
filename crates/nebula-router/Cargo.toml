@@ -1,0 +1,25 @@
+[package]
+name = "nebula-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-performance compiled rule engine, radix CIDR trie, .nrs binary rule-sets, GeoIP/GeoSite, and Linux /proc matcher for Nebula"
+
+[dependencies]
+aho-corasick.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+ipnet.workspace = true
+maxminddb.workspace = true
+nebula-config.workspace = true
+nebula-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,200 @@
+//! Built-in UDP and TCP DNS server backed by [`NebulaDnsResolver`].
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::rr::rdata::{A, AAAA};
+use hickory_proto::rr::{RData, Record, RecordType};
+use nebula_core::{DnsResolver, NebulaError, Result, normalize_domain};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_util::sync::CancellationToken;
+
+use crate::engine::{NebulaDnsResolver, resolve_with_swr};
+
+/// Built-in DNS server answering `A`/`AAAA` (with optional Fake-IP) and forwarding other qtypes.
+pub struct DnsServer {
+    resolver: Arc<NebulaDnsResolver>,
+    listen: SocketAddr,
+    enable_tcp: bool,
+}
+
+impl DnsServer {
+    /// Creates a new DNS server bound to `listen`.
+    pub fn new(resolver: Arc<NebulaDnsResolver>, listen: SocketAddr, enable_tcp: bool) -> Self {
+        Self {
+            resolver,
+            listen,
+            enable_tcp,
+        }
+    }
+
+    /// Runs the UDP (and optional TCP) DNS server until `cancel` is triggered.
+    pub async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        let udp = Arc::new(UdpSocket::bind(self.listen).await?);
+        let tcp = if self.enable_tcp {
+            Some(TcpListener::bind(self.listen).await?)
+        } else {
+            None
+        };
+        self.serve_sockets(udp, tcp, cancel).await
+    }
+
+    /// Serves DNS traffic on already-bound sockets (useful for ephemeral port tests).
+    pub async fn serve_sockets(
+        &self,
+        udp: Arc<UdpSocket>,
+        tcp: Option<TcpListener>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let resolver_udp = Arc::clone(&self.resolver);
+        let cancel_udp = cancel.clone();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                tokio::select! {
+                    _ = cancel_udp.cancelled() => break,
+                    res = udp.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = res else { continue };
+                        let query = buf[..n].to_vec();
+                        let resolver = Arc::clone(&resolver_udp);
+                        let sock = Arc::clone(&udp);
+                        tokio::spawn(async move {
+                            if let Ok(reply) = handle_dns_query(&resolver, &query).await {
+                                let _ = sock.send_to(&reply, peer).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let tcp_task = tcp.map(|listener| {
+            let resolver_tcp = Arc::clone(&self.resolver);
+            let cancel_tcp = cancel.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel_tcp.cancelled() => break,
+                        res = listener.accept() => {
+                            let Ok((stream, _)) = res else { continue };
+                            let resolver = Arc::clone(&resolver_tcp);
+                            tokio::spawn(async move {
+                                let _ = handle_tcp_conn(resolver, stream).await;
+                            });
+                        }
+                    }
+                }
+            })
+        });
+
+        let _ = udp_task.await;
+        if let Some(t) = tcp_task {
+            let _ = t.await;
+        }
+        Ok(())
+    }
+}
+
+async fn handle_tcp_conn(resolver: Arc<NebulaDnsResolver>, mut stream: TcpStream) -> Result<()> {
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await?;
+    let qlen = u16::from_be_bytes(len_buf) as usize;
+    let mut query = vec![0u8; qlen];
+    stream.read_exact(&mut query).await?;
+
+    let reply = handle_dns_query(&resolver, &query).await?;
+    let rlen = u16::try_from(reply.len())
+        .map_err(|_| NebulaError::Dns("DNS reply exceeds 65535 bytes".into()))?;
+    stream.write_all(&rlen.to_be_bytes()).await?;
+    stream.write_all(&reply).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Processes a single wire-format DNS query and returns a wire-format DNS response.
+pub async fn handle_dns_query(
+    resolver: &Arc<NebulaDnsResolver>,
+    query_wire: &[u8],
+) -> Result<Vec<u8>> {
+    let req = Message::from_vec(query_wire)
+        .map_err(|e| NebulaError::Dns(format!("malformed DNS query: {e}")))?;
+    let Some(question) = req.queries().first() else {
+        return resolver.exchange_raw(query_wire).await;
+    };
+
+    let qtype = question.query_type();
+    if qtype != RecordType::A && qtype != RecordType::AAAA {
+        return resolver.exchange_raw(query_wire).await;
+    }
+
+    let domain = normalize_domain(&question.name().to_utf8());
+    let mut resp = Message::new();
+    resp.set_id(req.id());
+    resp.set_message_type(MessageType::Response);
+    resp.set_op_code(req.op_code());
+    resp.set_recursion_desired(req.recursion_desired());
+    resp.set_recursion_available(true);
+    resp.add_query(question.clone());
+
+    // 1. Static hosts always win.
+    if let Some(host_ips) = resolver.lookup_host(&domain) {
+        for ip in host_ips {
+            push_ip_answer(&mut resp, question.name().clone(), ip, 60, qtype);
+        }
+        return resp
+            .to_vec()
+            .map_err(|e| NebulaError::Dns(format!("encode DNS reply: {e}")));
+    }
+
+    // 2. Fake-IP allocation if enabled and not skipped.
+    let pool = resolver.fake_ip_pool();
+    if pool.is_enabled() && !pool.should_skip(&domain) {
+        let synthetic = match qtype {
+            RecordType::A => pool.allocate_v4(&domain).map(IpAddr::V4),
+            RecordType::AAAA => pool.allocate_v6(&domain).map(IpAddr::V6),
+            _ => None,
+        };
+        if let Some(ip) = synthetic {
+            push_ip_answer(&mut resp, question.name().clone(), ip, 1, qtype);
+            return resp
+                .to_vec()
+                .map_err(|e| NebulaError::Dns(format!("encode Fake-IP reply: {e}")));
+        }
+    }
+
+    // 3. Normal upstream resolution with caching and SWR.
+    match resolve_with_swr(resolver, &domain, qtype).await {
+        Ok(ips) => {
+            for ip in ips {
+                push_ip_answer(&mut resp, question.name().clone(), ip, 60, qtype);
+            }
+            resp.set_response_code(ResponseCode::NoError);
+        }
+        Err(_) => {
+            resp.set_response_code(ResponseCode::ServFail);
+        }
+    }
+
+    resp.to_vec()
+        .map_err(|e| NebulaError::Dns(format!("encode DNS reply: {e}")))
+}
+
+fn push_ip_answer(
+    resp: &mut Message,
+    name: hickory_proto::rr::Name,
+    ip: IpAddr,
+    ttl: u32,
+    qtype: RecordType,
+) {
+    match (qtype, ip) {
+        (RecordType::A, IpAddr::V4(v4)) => {
+            resp.add_answer(Record::from_rdata(name, ttl, RData::A(A(v4))));
+        }
+        (RecordType::AAAA, IpAddr::V6(v6)) => {
+            resp.add_answer(Record::from_rdata(name, ttl, RData::AAAA(AAAA(v6))));
+        }
+        _ => {}
+    }
+}

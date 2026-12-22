@@ -1,0 +1,165 @@
+# Nebula Native Configuration Example
+
+rules = [
+    "domain_suffix:localhost -> direct",
+    "rule_set:private_ips -> direct [no_resolve]",
+    "and(network:tcp, port:443, geosite:openai) -> select",
+    "geoip:CN -> direct",
+    "match_all -> sub_rule:fallback",
+]
+
+[kernel]
+mode = "rule"
+ipv6 = true
+tcp_concurrent = true
+unified_delay = true
+max_connections = 16384
+idle_timeout_secs = 300
+find_process_mode = "strict"
+default_outbound = "auto"
+
+[logging]
+level = "info"
+format = "pretty"
+ring_buffer_size = 1024
+
+[api]
+enabled = true
+listen = "127.0.0.1:9090"
+secret = "${NEBULA_API_SECRET:-dev-secret}"
+cors_origins = ["*"]
+enable_ws = true
+
+[dns]
+enabled = true
+listen = "127.0.0.1:1053"
+enable_tcp = true
+strategy = "prefer_ipv4"
+cache_size = 4096
+min_ttl = 30
+max_ttl = 3600
+stale_while_revalidate_secs = 60
+default_upstreams = ["cf_doh", "local_udp"]
+fallback_upstreams = ["google_dot"]
+
+[dns.hosts]
+"localhost" = ["127.0.0.1", "::1"]
+
+[[dns.upstreams]]
+tag = "local_udp"
+type = "udp"
+address = "223.5.5.5:53"
+timeout_ms = 2000
+
+[[dns.upstreams]]
+tag = "cf_doh"
+type = "doh"
+url = "https://1.1.1.1/dns-query"
+server_name = "cloudflare-dns.com"
+timeout_ms = 3000
+
+[[dns.upstreams]]
+tag = "google_dot"
+type = "dot"
+address = "8.8.8.8:853"
+server_name = "dns.google"
+timeout_ms = 3000
+
+[[dns.policies]]
+domains = [".cn", "*.baidu.com"]
+upstreams = ["local_udp"]
+
+[dns.fake_ip]
+enabled = true
+ipv4_cidr = "198.18.0.0/15"
+ipv6_cidr = "fc00::/18"
+pool_size = 65536
+skip_domains = ["localhost", "*.local", "*.lan"]
+
+[sniffer]
+enabled = true
+override_destination = true
+parse_pure_ip = true
+timeout_ms = 300
+protocols = ["tls", "http", "quic"]
+skip_domains = ["*.push.apple.com"]
+skip_ports = [22]
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen = "127.0.0.1:7890"
+udp = true
+
+[[inbounds]]
+tag = "tun-in"
+type = "tun"
+interface_name = "nebula0"
+ipv4_cidr = "198.19.0.1/30"
+mtu = 1500
+auto_route = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "reject"
+type = "reject"
+
+[[outbounds]]
+tag = "hk-vless"
+type = "vless"
+server = "hk.example.com"
+port = 443
+uuid = "00000000-0000-4000-8000-000000000001"
+flow = "xtls-rprx-vision"
+
+[outbounds.tls]
+enabled = true
+server_name = "cdn.example.com"
+alpn = ["h2", "http/1.1"]
+
+[outbounds.tls.reality]
+public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+short_id = "01234567"
+
+[[outbounds]]
+tag = "sg-hy2"
+type = "hysteria2"
+server = "sg.example.com"
+port = 8443
+password = "${HY2_PASSWORD:-change-me}"
+up_mbps = 100
+down_mbps = 500
+
+[outbounds.tls]
+enabled = true
+server_name = "sg.example.com"
+
+[[groups]]
+tag = "auto"
+type = "url_test"
+members = ["hk-vless", "sg-hy2"]
+url = "https://www.gstatic.com/generate_204"
+interval_secs = 300
+tolerance_ms = 50
+
+[[groups]]
+tag = "select"
+type = "selector"
+default = "auto"
+members = ["auto", "hk-vless", "sg-hy2", "direct"]
+
+[[providers.rules]]
+tag = "private_ips"
+format = "nrs"
+behavior = "ip_cidr"
+source = "https://example.com/private.nrs"
+interval_secs = 86400
+
+[sub_rules]
+fallback = [
+    "ip_cidr:10.0.0.0/8 -> direct [no_resolve]",
+    "match_all -> select",
+]

@@ -1,0 +1,454 @@
+//! Policy-aware DNS resolver engine with caching, SWR, fallback filtering, and Fake-IP.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::future::select_all;
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{Name, RData, RecordType};
+use ipnet::IpNet;
+use nebula_config::{DnsConfig, DnsPolicyRule};
+use nebula_core::{DnsResolver, NebulaError, ResolveStrategy, Result, normalize_domain};
+use rustls::RootCertStore;
+
+use crate::cache::{CacheLookup, DnsCache};
+use crate::fakeip::FakeIpPool;
+use crate::upstream::{DnsUpstream, build_upstream};
+
+/// Full async DNS resolver implementing [`nebula_core::DnsResolver`].
+pub struct NebulaDnsResolver {
+    strategy: ResolveStrategy,
+    hosts: HashMap<String, Vec<IpAddr>>,
+    upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
+    default_upstreams: Vec<String>,
+    fallback_upstreams: Vec<String>,
+    fallback_ip_cidrs: Vec<IpNet>,
+    fallback_domains: Vec<String>,
+    policies: Vec<DnsPolicyRule>,
+    cache: Arc<DnsCache>,
+    fake_ip: Arc<FakeIpPool>,
+}
+
+impl NebulaDnsResolver {
+    /// Builds a resolver from [`DnsConfig`], optionally supplying custom TLS roots for testing.
+    pub fn from_config(
+        config: &DnsConfig,
+        custom_roots: Option<RootCertStore>,
+    ) -> Result<Arc<Self>> {
+        let mut upstreams = HashMap::new();
+        for u in &config.upstreams {
+            let built = build_upstream(u, custom_roots.clone())?;
+            upstreams.insert(u.tag.clone(), built);
+        }
+        Self::with_upstreams(config, upstreams)
+    }
+
+    /// Builds a resolver with explicitly injected upstream implementations.
+    pub fn with_upstreams(
+        config: &DnsConfig,
+        upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
+    ) -> Result<Arc<Self>> {
+        let fake_ip = Arc::new(FakeIpPool::new(&config.fake_ip)?);
+        if let Some(path) = &config.fake_ip.persistence_path
+            && path.exists()
+        {
+            let _ = fake_ip.load_from_file(path);
+        }
+
+        let hosts = config
+            .hosts
+            .iter()
+            .map(|(k, v)| (normalize_domain(k), v.clone()))
+            .collect();
+
+        let (fallback_ip_cidrs, fallback_domains) = match &config.fallback_filter {
+            Some(filter) => (
+                filter.ip_cidrs.clone(),
+                filter.domains.iter().map(|d| normalize_domain(d)).collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        let default_upstreams = if !config.default_upstreams.is_empty() {
+            config.default_upstreams.clone()
+        } else {
+            upstreams.keys().cloned().collect()
+        };
+
+        Ok(Arc::new(Self {
+            strategy: config.strategy,
+            hosts,
+            upstreams,
+            default_upstreams,
+            fallback_upstreams: config.fallback_upstreams.clone(),
+            fallback_ip_cidrs,
+            fallback_domains,
+            policies: config.policies.clone(),
+            cache: Arc::new(DnsCache::new(
+                config.cache_size,
+                config.min_ttl,
+                config.max_ttl,
+                config.stale_while_revalidate_secs,
+            )),
+            fake_ip,
+        }))
+    }
+
+    /// Returns the shared Fake-IP pool.
+    pub fn fake_ip_pool(&self) -> Arc<FakeIpPool> {
+        Arc::clone(&self.fake_ip)
+    }
+
+    /// Returns the shared DNS cache.
+    pub fn cache(&self) -> Arc<DnsCache> {
+        Arc::clone(&self.cache)
+    }
+
+    /// Flushes all cached DNS records.
+    pub fn flush_cache(&self) {
+        self.cache.flush();
+    }
+
+    /// Looks up a static host override.
+    pub fn lookup_host(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.hosts.get(&normalize_domain(host)).cloned()
+    }
+
+    async fn resolve_record_type(
+        self: &Arc<Self>,
+        host: &str,
+        rtype: RecordType,
+    ) -> Result<Vec<IpAddr>> {
+        let norm = normalize_domain(host);
+        if let Ok(ip) = norm.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        if let Some(ips) = self.hosts.get(&norm) {
+            return Ok(filter_by_rtype(ips, rtype));
+        }
+
+        let qtype_u16: u16 = rtype.into();
+        match self.cache.get(&norm, qtype_u16) {
+            CacheLookup::Hit(entry) => return Ok(entry.ips),
+            CacheLookup::Stale(entry) => {
+                let this = Arc::clone(self);
+                let host_owned = norm.clone();
+                tokio::spawn(async move {
+                    let _ = this.query_upstream_and_cache(&host_owned, rtype).await;
+                });
+                return Ok(entry.ips);
+            }
+            CacheLookup::Miss => {}
+        }
+
+        self.query_upstream_and_cache(&norm, rtype).await
+    }
+
+    async fn query_upstream_and_cache(
+        &self,
+        domain: &str,
+        rtype: RecordType,
+    ) -> Result<Vec<IpAddr>> {
+        let query_bytes = build_query_wire(domain, rtype)?;
+        let selected_tags = self.select_upstreams_for_domain(domain);
+        let resp_bytes = self.race_upstreams(&selected_tags, &query_bytes).await?;
+        let (mut ips, mut ttl) = parse_ips_and_ttl(&resp_bytes, rtype)?;
+
+        let should_fallback = !self.fallback_upstreams.is_empty()
+            && (matches_any_pattern(domain, &self.fallback_domains)
+                || ips
+                    .iter()
+                    .any(|ip| self.fallback_ip_cidrs.iter().any(|c| c.contains(ip))));
+
+        if should_fallback
+            && let Ok(fb_bytes) = self
+                .race_upstreams(&self.fallback_upstreams, &query_bytes)
+                .await
+            && let Ok((fb_ips, fb_ttl)) = parse_ips_and_ttl(&fb_bytes, rtype)
+            && !fb_ips.is_empty()
+        {
+            ips = fb_ips;
+            ttl = fb_ttl;
+        }
+
+        if !ips.is_empty() {
+            self.cache.insert(domain, rtype.into(), ips.clone(), ttl);
+        }
+        Ok(ips)
+    }
+
+    fn select_upstreams_for_domain(&self, domain: &str) -> Vec<String> {
+        for policy in &self.policies {
+            if matches_any_pattern(domain, &policy.domains) {
+                return policy.upstreams.clone();
+            }
+        }
+        self.default_upstreams.clone()
+    }
+
+    async fn race_upstreams(&self, tags: &[String], query_wire: &[u8]) -> Result<Vec<u8>> {
+        let mut futs = Vec::new();
+        for tag in tags {
+            if let Some(upstream) = self.upstreams.get(tag) {
+                let u = Arc::clone(upstream);
+                let q = query_wire.to_vec();
+                futs.push(Box::pin(async move { u.exchange(&q).await }));
+            }
+        }
+        if futs.is_empty() {
+            return Err(NebulaError::Dns("no DNS upstreams configured".into()));
+        }
+
+        let mut last_err = NebulaError::Dns("all DNS upstreams failed".into());
+        while !futs.is_empty() {
+            let (res, _idx, remaining) = select_all(futs).await;
+            futs = remaining;
+            match res {
+                Ok(bytes) => {
+                    if let Ok(msg) = Message::from_vec(&bytes)
+                        && msg.response_code() != ResponseCode::ServFail
+                    {
+                        return Ok(bytes);
+                    }
+                    last_err = NebulaError::Dns("upstream returned SERVFAIL".into());
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+}
+
+#[async_trait]
+impl DnsResolver for NebulaDnsResolver {
+    async fn resolve_ips(&self, host: &str, strategy: ResolveStrategy) -> Result<Vec<IpAddr>> {
+        let effective = match strategy {
+            ResolveStrategy::PreferIpv4 => self.strategy,
+            other => other,
+        };
+        let norm = normalize_domain(host);
+        if let Ok(ip) = norm.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        if let Some(ips) = self.hosts.get(&norm) {
+            return Ok(apply_strategy(ips.clone(), effective));
+        }
+
+        let (v4_res, v6_res) = match effective {
+            ResolveStrategy::Ipv4Only => (Some(self.resolve_v4(&norm).await), None),
+            ResolveStrategy::Ipv6Only => (None, Some(self.resolve_v6(&norm).await)),
+            ResolveStrategy::PreferIpv4
+            | ResolveStrategy::PreferIpv6
+            | ResolveStrategy::DualStack => {
+                let (a, b) = tokio::join!(self.resolve_v4(&norm), self.resolve_v6(&norm));
+                (Some(a), Some(b))
+            }
+        };
+
+        let mut combined = Vec::new();
+        let mut last_err = None;
+        if let Some(res) = v4_res {
+            match res {
+                Ok(v4s) => combined.extend(v4s.into_iter().map(IpAddr::V4)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(res) = v6_res {
+            match res {
+                Ok(v6s) => combined.extend(v6s.into_iter().map(IpAddr::V6)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if combined.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                NebulaError::Dns(format!("no DNS records found for '{norm}'"))
+            }));
+        }
+        Ok(apply_strategy(combined, effective))
+    }
+
+    async fn resolve_v4(&self, host: &str) -> Result<Vec<Ipv4Addr>> {
+        let norm = normalize_domain(host);
+        if let Ok(IpAddr::V4(ip)) = norm.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        if let Some(ips) = self.hosts.get(&norm) {
+            return Ok(ips
+                .iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(*v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect());
+        }
+        let qtype_u16: u16 = RecordType::A.into();
+        if let CacheLookup::Hit(entry) | CacheLookup::Stale(entry) =
+            self.cache.get(&norm, qtype_u16)
+        {
+            return Ok(entry
+                .ips
+                .into_iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect());
+        }
+        let ips = self.query_upstream_and_cache(&norm, RecordType::A).await?;
+        Ok(ips
+            .into_iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            })
+            .collect())
+    }
+
+    async fn resolve_v6(&self, host: &str) -> Result<Vec<Ipv6Addr>> {
+        let norm = normalize_domain(host);
+        if let Ok(IpAddr::V6(ip)) = norm.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        if let Some(ips) = self.hosts.get(&norm) {
+            return Ok(ips
+                .iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V6(v6) => Some(*v6),
+                    IpAddr::V4(_) => None,
+                })
+                .collect());
+        }
+        let qtype_u16: u16 = RecordType::AAAA.into();
+        if let CacheLookup::Hit(entry) | CacheLookup::Stale(entry) =
+            self.cache.get(&norm, qtype_u16)
+        {
+            return Ok(entry
+                .ips
+                .into_iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V6(v6) => Some(v6),
+                    IpAddr::V4(_) => None,
+                })
+                .collect());
+        }
+        let ips = self
+            .query_upstream_and_cache(&norm, RecordType::AAAA)
+            .await?;
+        Ok(ips
+            .into_iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V6(v6) => Some(v6),
+                IpAddr::V4(_) => None,
+            })
+            .collect())
+    }
+
+    fn lookup_fake_ip(&self, ip: IpAddr) -> Option<String> {
+        self.fake_ip.lookup(ip)
+    }
+
+    fn is_fake_ip(&self, ip: IpAddr) -> bool {
+        self.fake_ip.contains(ip)
+    }
+
+    async fn exchange_raw(&self, query: &[u8]) -> Result<Vec<u8>> {
+        let domain = Message::from_vec(query).ok().and_then(|m| {
+            m.queries()
+                .first()
+                .map(|q| normalize_domain(&q.name().to_utf8()))
+        });
+        let tags = match domain.as_deref() {
+            Some(d) => self.select_upstreams_for_domain(d),
+            None => self.default_upstreams.clone(),
+        };
+        self.race_upstreams(&tags, query).await
+    }
+}
+
+/// Resolves a domain using an `Arc<NebulaDnsResolver>` enabling background SWR refreshes.
+pub async fn resolve_with_swr(
+    resolver: &Arc<NebulaDnsResolver>,
+    host: &str,
+    rtype: RecordType,
+) -> Result<Vec<IpAddr>> {
+    resolver.resolve_record_type(host, rtype).await
+}
+
+fn build_query_wire(domain: &str, rtype: RecordType) -> Result<Vec<u8>> {
+    let fqdn = format!("{}.", domain.trim_end_matches('.'));
+    let name = Name::from_str(&fqdn)
+        .map_err(|e| NebulaError::Dns(format!("invalid domain '{domain}': {e}")))?;
+    let mut msg = Message::new();
+    msg.set_id(rand::random());
+    msg.set_message_type(MessageType::Query);
+    msg.set_op_code(OpCode::Query);
+    msg.set_recursion_desired(true);
+    msg.add_query(Query::query(name, rtype));
+    msg.to_vec()
+        .map_err(|e| NebulaError::Dns(format!("failed to encode DNS query: {e}")))
+}
+
+fn parse_ips_and_ttl(resp_bytes: &[u8], rtype: RecordType) -> Result<(Vec<IpAddr>, u32)> {
+    let msg = Message::from_vec(resp_bytes)
+        .map_err(|e| NebulaError::Dns(format!("invalid DNS response wire format: {e}")))?;
+    let mut ips = Vec::new();
+    let mut min_ttl: Option<u32> = None;
+
+    for ans in msg.answers() {
+        let maybe_ip = match (rtype, ans.data()) {
+            (RecordType::A, Some(RData::A(a))) => Some(IpAddr::V4(a.0)),
+            (RecordType::AAAA, Some(RData::AAAA(aaaa))) => Some(IpAddr::V6(aaaa.0)),
+            _ => None,
+        };
+        if let Some(ip) = maybe_ip {
+            ips.push(ip);
+            min_ttl = Some(min_ttl.map_or(ans.ttl(), |cur| cur.min(ans.ttl())));
+        }
+    }
+    Ok((ips, min_ttl.unwrap_or(60)))
+}
+
+fn filter_by_rtype(ips: &[IpAddr], rtype: RecordType) -> Vec<IpAddr> {
+    ips.iter()
+        .copied()
+        .filter(|ip| match rtype {
+            RecordType::A => ip.is_ipv4(),
+            RecordType::AAAA => ip.is_ipv6(),
+            _ => true,
+        })
+        .collect()
+}
+
+fn apply_strategy(mut ips: Vec<IpAddr>, strategy: ResolveStrategy) -> Vec<IpAddr> {
+    match strategy {
+        ResolveStrategy::PreferIpv4 => {
+            ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
+            ips
+        }
+        ResolveStrategy::PreferIpv6 => {
+            ips.sort_by_key(|ip| if ip.is_ipv6() { 0 } else { 1 });
+            ips
+        }
+        ResolveStrategy::Ipv4Only => ips.into_iter().filter(IpAddr::is_ipv4).collect(),
+        ResolveStrategy::Ipv6Only => ips.into_iter().filter(IpAddr::is_ipv6).collect(),
+        ResolveStrategy::DualStack => ips,
+    }
+}
+
+fn matches_any_pattern(domain: &str, patterns: &[String]) -> bool {
+    let norm = normalize_domain(domain);
+    patterns.iter().any(|raw| {
+        let pat = normalize_domain(raw);
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            norm == suffix || norm.ends_with(&format!(".{suffix}"))
+        } else if let Some(suffix) = pat.strip_prefix('.') {
+            norm == suffix || norm.ends_with(&format!(".{suffix}"))
+        } else {
+            norm == pat
+        }
+    })
+}

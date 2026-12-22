@@ -1,0 +1,150 @@
+//! Native strongly-typed configuration schema, validation, and atomic manager for Nebula.
+
+#![forbid(unsafe_code)]
+
+pub mod env;
+pub mod manager;
+pub mod rule;
+pub mod schema;
+pub mod validate;
+
+pub use env::interpolate_env;
+pub use manager::{ConfigFormat, ConfigManager, load_from_file, load_from_str};
+pub use rule::{PortSpec, RuleAction, RuleConfig, RuleMatcher, parse_shorthand_rule};
+pub use schema::*;
+pub use validate::ValidationReport;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn empty_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn example_toml_parses_and_validates() {
+        let raw = include_str!("../../../configs/nebula.example.toml");
+        let (cfg, report) = load_from_str(raw, ConfigFormat::Toml, empty_env)
+            .expect("example config must parse and validate");
+        assert!(
+            report.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(cfg.api.secret.as_deref(), Some("dev-secret"));
+        assert_eq!(cfg.rules.len(), 5);
+        assert!(cfg.sub_rules.contains_key("fallback"));
+    }
+
+    #[test]
+    fn env_interpolation_works_and_escapes() {
+        let vars: HashMap<&str, &str> = [("TOKEN", "s3cr3t")].into_iter().collect();
+        let out = interpolate_env(
+            "secret=${TOKEN} fallback=${MISSING:-abc} literal=$$FOO",
+            |k| vars.get(k).map(|v| (*v).to_string()),
+        )
+        .unwrap();
+        assert_eq!(out, "secret=s3cr3t fallback=abc literal=$FOO");
+
+        let err = interpolate_env("${MISSING}", |_| None).unwrap_err();
+        assert!(err.to_string().contains("MISSING"));
+    }
+
+    #[test]
+    fn shorthand_rule_parsing() {
+        let r1 = parse_shorthand_rule("domain_suffix:google.com -> select").unwrap();
+        assert_eq!(r1.matcher, RuleMatcher::DomainSuffix("google.com".into()));
+        assert_eq!(r1.action, RuleAction::Outbound("select".into()));
+        assert!(!r1.no_resolve);
+
+        let r2 = parse_shorthand_rule("ip_cidr:10.0.0.0/8 -> direct [no_resolve]").unwrap();
+        assert!(r2.no_resolve);
+        assert_eq!(r2.action, RuleAction::Direct);
+
+        let r3 =
+            parse_shorthand_rule("and(network:tcp, not(port:8000-9000)) -> sub_rule:alt").unwrap();
+        assert!(matches!(r3.matcher, RuleMatcher::And(_)));
+        assert_eq!(r3.action, RuleAction::SubRule("alt".into()));
+    }
+
+    #[test]
+    fn validator_rejects_duplicates_dangling_and_cycles() {
+        // Duplicate outbound tag
+        let dup_toml = r#"
+[[outbounds]]
+tag = "a"
+type = "direct"
+
+[[outbounds]]
+tag = "a"
+type = "reject"
+"#;
+        assert!(load_from_str(dup_toml, ConfigFormat::Toml, empty_env).is_err());
+
+        // Dangling rule target
+        let dangling_toml = r#"
+rules = ["match_all -> missing"]
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        assert!(load_from_str(dangling_toml, ConfigFormat::Toml, empty_env).is_err());
+
+        // Group cycle
+        let group_cycle = r#"
+[[groups]]
+tag = "g1"
+type = "selector"
+members = ["g2"]
+
+[[groups]]
+tag = "g2"
+type = "selector"
+members = ["g1"]
+"#;
+        let err = load_from_str(group_cycle, ConfigFormat::Toml, empty_env).unwrap_err();
+        assert!(err.to_string().contains("cycle"), "got: {err}");
+
+        // dialer_proxy cycle
+        let dp_cycle = r#"
+[[outbounds]]
+tag = "o1"
+type = "direct"
+dialer_proxy = "o2"
+
+[[outbounds]]
+tag = "o2"
+type = "direct"
+dialer_proxy = "o1"
+"#;
+        let err = load_from_str(dp_cycle, ConfigFormat::Toml, empty_env).unwrap_err();
+        assert!(err.to_string().contains("cycle"), "got: {err}");
+
+        // sub_rule cycle
+        let sub_cycle = r#"
+[sub_rules]
+s1 = ["match_all -> sub_rule:s2"]
+s2 = ["match_all -> sub_rule:s1"]
+"#;
+        let err = load_from_str(sub_cycle, ConfigFormat::Toml, empty_env).unwrap_err();
+        assert!(err.to_string().contains("cycle"), "got: {err}");
+
+        // Invalid Fake-IP CIDR
+        let bad_fakeip = r#"
+[dns.fake_ip]
+enabled = true
+ipv4_cidr = "198.18.0.0/30"
+"#;
+        assert!(load_from_str(bad_fakeip, ConfigFormat::Toml, empty_env).is_err());
+
+        // Invalid regex
+        let bad_regex = r#"
+rules = ["domain_regex:[unclosed -> direct"]
+"#;
+        assert!(load_from_str(bad_regex, ConfigFormat::Toml, empty_env).is_err());
+    }
+}
