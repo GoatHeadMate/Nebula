@@ -19,6 +19,12 @@ find_process_mode = "strict"
 default_outbound = "auto"
 # store_selected = "/var/lib/nebula/selected.json"
 
+[kernel.geodata]
+auto_update = false
+update_interval_hours = 24
+# geoip_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/country.mmdb"
+# geosite_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat"
+
 [logging]
 level = "info"
 format = "pretty"

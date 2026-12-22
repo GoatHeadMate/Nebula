@@ -59,7 +59,8 @@ pub fn build_router_with_compat(
         .route("/v1/dns/flush", post(routes::dns_flush))
         .route("/v1/dns/fakeip/flush", post(routes::dns_flush_fakeip))
         .route("/v1/providers", get(routes::list_providers))
-        .route("/v1/providers/refresh", post(routes::refresh_providers));
+        .route("/v1/providers/refresh", post(routes::refresh_providers))
+        .route("/v1/geodata/update", post(routes::update_geodata));
 
     if enable_ws {
         authed = authed
@@ -73,6 +74,7 @@ pub fn build_router_with_compat(
             .route("/version", get(clash::version))
             .route("/configs", get(clash::get_configs))
             .route("/configs", patch(clash::patch_configs))
+            .route("/configs/geo", post(clash::update_geo))
             .route("/proxies", get(clash::get_proxies))
             .route("/proxies/{name}", get(clash::get_proxy))
             .route("/proxies/{name}", put(clash::put_proxy))

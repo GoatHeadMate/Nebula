@@ -689,6 +689,51 @@ fn parse_clash_yaml(raw: &str) -> Result<Vec<OutboundConfig>> {
                     ..TlsConfig::default()
                 },
             },
+            "snell" => {
+                let obfs = p.get("obfs-opts");
+                OutboundKind::Snell {
+                    server,
+                    port,
+                    psk: p.get("psk").and_then(|v| v.as_str()).unwrap_or("").into(),
+                    version: p.get("version").and_then(|v| v.as_u64()).unwrap_or(4) as u8,
+                    obfs_mode: obfs
+                        .and_then(|o| o.get("mode"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    obfs_host: obfs
+                        .and_then(|o| o.get("host"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                }
+            }
+            "mieru" => OutboundKind::Mieru {
+                server,
+                port,
+                port_range: p
+                    .get("port-range")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                username: p
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                password: p
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                transport: p
+                    .get("transport")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("TCP")
+                    .into(),
+                multiplexing: p
+                    .get("multiplexing")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("MULTIPLEXING_LOW")
+                    .into(),
+            },
             _ => continue,
         };
 

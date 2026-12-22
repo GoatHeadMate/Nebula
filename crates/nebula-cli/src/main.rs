@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use nebula_config::load_from_file;
 use nebula_core::{Network, TargetAddr};
 use nebula_inbound::generate_tproxy_nftables;
+use nebula_provider::update_geodata;
 use nebula_router::{
     CompiledRouter, DomainMatcher, ExplainQuery, IpCidrTrie, RuleSetKind, compile_nrs, decode_nrs,
     parse_text_ruleset,
@@ -87,6 +88,22 @@ enum Commands {
         /// Payload size in KiB for encrypted loopback throughput test.
         #[arg(long, default_value_t = 512)]
         payload_kb: usize,
+    },
+    /// Manage remote GeoIP MMDB and GeoSite `.dat` databases.
+    Geodata {
+        #[command(subcommand)]
+        action: GeodataAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum GeodataAction {
+    /// Download, validate, and atomically save `GeoIP.mmdb` and `geosite.dat`.
+    Update {
+        #[arg(short, long, default_value = "configs/nebula.example.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
 }
 
@@ -318,6 +335,23 @@ async fn main() -> Result<()> {
         } => {
             run_benchmarks(iterations, payload_kb).await?;
         }
+        Commands::Geodata { action } => match action {
+            GeodataAction::Update { config, dir } => {
+                let (cfg, _) = load_from_file(&config)?;
+                let target_dir = dir
+                    .or(cfg.kernel.geodata_dir)
+                    .unwrap_or_else(|| PathBuf::from("geodata"));
+                let summary = update_geodata(&target_dir, &cfg.kernel.geodata).await?;
+                println!(
+                    "GeoData update complete ({}): geoip_updated={} ({}B), geosite_updated={} ({}B)",
+                    summary.dir,
+                    summary.geoip_updated,
+                    summary.geoip_bytes,
+                    summary.geosite_updated,
+                    summary.geosite_bytes
+                );
+            }
+        },
     }
 
     Ok(())

@@ -417,6 +417,9 @@ max_connections = 1
 [sniffer]
 enabled = false
 
+[dns]
+enabled = false
+
 [[inbounds]]
 tag = "mixed"
 type = "mixed"
@@ -454,4 +457,129 @@ type = "direct"
 
     drop(c1);
     kernel.shutdown();
+}
+
+#[tokio::test]
+async fn geodata_update_api_and_clash_endpoint() {
+    use bytes::Bytes;
+    use http::{Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    // Serve a minimal valid geosite.dat with TEST -> example.com
+    let mut dom = vec![0x08, 0x02, 0x12, 11];
+    dom.extend_from_slice(b"example.com");
+    let mut gs = vec![0x0A, 4];
+    gs.extend_from_slice(b"TEST");
+    gs.push(0x12);
+    gs.push(dom.len() as u8);
+    gs.extend_from_slice(&dom);
+    let mut dat = vec![0x0A, gs.len() as u8];
+    dat.extend_from_slice(&gs);
+
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = srv_listener.accept().await else {
+                break;
+            };
+            let payload = dat.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let inm = req
+                        .headers()
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    let d = payload.clone();
+                    async move {
+                        if inm.as_deref() == Some("\"e2e-g1\"") {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        } else {
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::ETAG, "\"e2e-g1\"")
+                                .body(Full::new(Bytes::from(d)))
+                                .unwrap())
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join("nebula-e2e-geodata");
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_toml = format!(
+        r#"
+rules = ["geosite:test -> direct", "match_all -> reject"]
+
+[kernel]
+mode = "rule"
+geodata_dir = "{}"
+
+[kernel.geodata]
+auto_update = false
+geoip_url = ""
+geosite_url = "http://127.0.0.1:{}/geosite.dat"
+
+[api]
+enabled = true
+listen = "127.0.0.1:0"
+clash_compat = true
+
+[dns]
+enabled = false
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "reject"
+type = "reject"
+"#,
+        dir.display(),
+        srv_addr.port()
+    );
+    let (cfg, _) = load_from_str(&cfg_toml, ConfigFormat::Toml, |_| None).unwrap();
+    let kernel = NebulaKernel::start(cfg).await.unwrap();
+    let api_addr = kernel.bound_addresses().api.unwrap();
+
+    // 1. Trigger /v1/geodata/update -> downloads geosite.dat and hot-reloads router
+    let (st, body) = http_request(api_addr, Method::POST, "/v1/geodata/update", None, None).await;
+    assert_eq!(st, 200, "body={body}");
+    let json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["geosite_updated"], true);
+
+    // 2. Now explain api.example.com:443 must match geosite:test -> direct!
+    let (es, ebody) = http_request(
+        api_addr,
+        Method::POST,
+        "/v1/rules/explain",
+        None,
+        Some(r#"{"target":"api.example.com:443","network":"tcp"}"#),
+    )
+    .await;
+    assert_eq!(es, 200);
+    let ej: Value = serde_json::from_str(&ebody).unwrap();
+    assert_eq!(ej["action"]["action"], "direct");
+
+    // 3. Clash-compatible POST /configs/geo returns 204 (ETag 304 Not Modified)
+    let (cst, _) = http_request(api_addr, Method::POST, "/configs/geo", None, None).await;
+    assert_eq!(cst, 204);
+
+    kernel.shutdown();
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

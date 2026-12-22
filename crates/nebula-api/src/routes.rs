@@ -339,3 +339,14 @@ pub async fn refresh_providers(State(state): State<ApiState>) -> Response {
             .into_response(),
     }
 }
+
+pub async fn update_geodata(State(state): State<ApiState>) -> Response {
+    match state.control.update_geodata().await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}

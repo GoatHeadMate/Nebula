@@ -187,4 +187,54 @@ rules = ["domain_regex:[unclosed -> direct"]
 "#;
         assert!(load_from_str(bad_regex, ConfigFormat::Toml, empty_env).is_err());
     }
+
+    #[test]
+    fn snell_mieru_mux_and_geodata_config_parse() {
+        let toml = r#"
+[kernel.geodata]
+auto_update = true
+update_interval_hours = 12
+geoip_url = "https://example.com/country.mmdb"
+geosite_url = "https://example.com/geosite.dat"
+
+[[outbounds]]
+tag = "snell-node"
+type = "snell"
+server = "snell.example.com"
+port = 8443
+psk = "snell-secret"
+version = 4
+obfs_mode = "http"
+obfs_host = "bing.com"
+
+[outbounds.mux]
+enabled = true
+protocol = "smux"
+max_connections = 2
+max_streams = 8
+
+[[outbounds]]
+tag = "mieru-node"
+type = "mieru"
+server = "mieru.example.com"
+port = 9000
+port_range = "9000-9010"
+username = "alice"
+password = "secret"
+transport = "TCP"
+multiplexing = "MULTIPLEXING_HIGH"
+"#;
+        let (cfg, _) = load_from_str(toml, ConfigFormat::Toml, empty_env).unwrap();
+        assert!(cfg.kernel.geodata.auto_update);
+        assert_eq!(cfg.kernel.geodata.update_interval_hours, 12);
+        assert!(matches!(cfg.outbounds[0].kind, OutboundKind::Snell { .. }));
+        assert!(
+            cfg.outbounds[0]
+                .common
+                .mux
+                .as_ref()
+                .is_some_and(|m| m.enabled && m.max_streams == 8)
+        );
+        assert!(matches!(cfg.outbounds[1].kind, OutboundKind::Mieru { .. }));
+    }
 }

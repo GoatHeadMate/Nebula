@@ -15,8 +15,11 @@ use crate::direct::DirectOutbound;
 use crate::dns_out::DnsOutbound;
 use crate::http::HttpOutbound;
 use crate::hysteria2::Hysteria2Outbound;
+use crate::mieru::MieruOutbound;
+use crate::mux::MuxOutbound;
 use crate::reject::{RejectDropOutbound, RejectOutbound};
 use crate::shadowsocks::ShadowsocksOutbound;
+use crate::snell::SnellOutbound;
 use crate::socks5::Socks5Outbound;
 use crate::ssh::SshOutbound;
 use crate::trojan::TrojanOutbound;
@@ -398,9 +401,69 @@ fn build_one(
                 *idle_session_timeout_secs,
                 *min_idle_session,
                 tls.clone(),
+                cfg.common.udp,
                 dialer,
             ))
         }
+        OutboundKind::Snell {
+            server,
+            port,
+            psk,
+            version,
+            obfs_mode,
+            obfs_host,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(SnellOutbound::new(
+                cfg.tag.clone(),
+                target,
+                psk.as_bytes(),
+                *version,
+                obfs_mode.clone(),
+                obfs_host.clone(),
+                cfg.common.udp,
+                dialer,
+            ))
+        }
+        OutboundKind::Mieru {
+            server,
+            port,
+            port_range,
+            username,
+            password,
+            transport,
+            multiplexing,
+        } => {
+            let target = format!("{server}:{port}").parse::<TargetAddr>()?;
+            Arc::new(MieruOutbound::new(
+                cfg.tag.clone(),
+                target,
+                port_range.clone(),
+                username.clone(),
+                password.clone(),
+                transport.clone(),
+                multiplexing.clone(),
+                cfg.common.udp,
+                dialer,
+            ))
+        }
+    };
+
+    let outbound = if let Some(mux_cfg) = &cfg.common.mux
+        && mux_cfg.enabled
+        && matches!(
+            cfg.kind,
+            OutboundKind::Socks5 { .. }
+                | OutboundKind::Http { .. }
+                | OutboundKind::Shadowsocks { .. }
+                | OutboundKind::Trojan { .. }
+                | OutboundKind::Vmess { .. }
+                | OutboundKind::Vless { .. }
+                | OutboundKind::Snell { .. }
+        ) {
+        Arc::new(MuxOutbound::new(outbound, mux_cfg.clone())) as Arc<dyn Outbound>
+    } else {
+        outbound
     };
 
     visiting.remove(tag);

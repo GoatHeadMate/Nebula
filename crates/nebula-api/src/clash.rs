@@ -366,6 +366,18 @@ pub async fn flush_fakeip(State(state): State<ApiState>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+/// `POST /configs/geo`
+pub async fn update_geo(State(state): State<ApiState>) -> Response {
+    match state.control.update_geodata().await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "message": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// `GET /memory`
 pub async fn get_memory(State(state): State<ApiState>) -> impl IntoResponse {
     let mem = state.control.memory_info();
@@ -399,6 +411,8 @@ fn clash_proxy_type(kind: &str) -> &'static str {
         "wireguard" => "WireGuard",
         "ssh" => "SSH",
         "anytls" => "AnyTLS",
+        "snell" => "Snell",
+        "mieru" => "Mieru",
         "socks5" => "Socks5",
         "http" => "Http",
         _ => "Unknown",

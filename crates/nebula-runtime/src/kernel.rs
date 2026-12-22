@@ -452,6 +452,33 @@ impl NebulaKernel {
             });
         }
 
+        // Spawn background GeoIP/GeoSite auto-update scheduler if enabled.
+        if config.kernel.geodata.auto_update {
+            let k = Arc::clone(&final_kernel);
+            let c = cancel.clone();
+            let geo_dir = config
+                .kernel
+                .geodata_dir
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from("geodata"));
+            let interval_hours = config.kernel.geodata.update_interval_hours.max(1);
+            tokio::spawn(async move {
+                if !geo_dir.join("GeoIP.mmdb").exists() || !geo_dir.join("geosite.dat").exists() {
+                    let _ = k.update_geodata().await;
+                }
+                let mut tick = tokio::time::interval(Duration::from_secs(interval_hours * 3600));
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = c.cancelled() => break,
+                        _ = tick.tick() => {
+                            let _ = k.update_geodata().await;
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(final_kernel)
     }
 
@@ -1014,6 +1041,37 @@ impl ControlPlane for NebulaKernel {
             "proxies_loaded": proxy_loaded,
             "rule_sets_loaded": rules_loaded,
         }))
+    }
+
+    async fn update_geodata(&self) -> Result<serde_json::Value> {
+        let prev = self.state();
+        let mut cfg = prev.config.clone();
+        let geo_dir = cfg
+            .kernel
+            .geodata_dir
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("geodata"));
+        let summary = nebula_provider::update_geodata(&geo_dir, &cfg.kernel.geodata).await?;
+        if summary.geoip_updated || summary.geosite_updated {
+            let prev_mode = prev.router.mode();
+            let saved_sel = collect_selections(&prev.groups);
+            cfg.kernel.geodata_dir = Some(geo_dir);
+            let next_state = RuntimeState::build(cfg)?;
+            next_state.router.set_mode(prev_mode);
+            apply_saved_selections(&next_state.groups, &saved_sel);
+            let next_dns = Arc::clone(&next_state.dns);
+            self.state.store(Arc::new(next_state));
+            self.dns_slot.store(next_dns);
+            self.log_bus.publish(
+                "INFO",
+                "geodata",
+                format!(
+                    "geodata updated (geoip={}, geosite={})",
+                    summary.geoip_updated, summary.geosite_updated
+                ),
+            );
+        }
+        Ok(serde_json::to_value(summary).unwrap_or(serde_json::Value::Null))
     }
 
     fn tracker(&self) -> Arc<ConnTracker> {

@@ -88,6 +88,41 @@ pub struct KernelConfig {
     pub default_outbound: Option<String>,
     /// Optional JSON file path persisting manual selector group choices across restarts/reloads.
     pub store_selected: Option<PathBuf>,
+    /// Remote GeoIP/GeoSite auto-update configuration.
+    #[serde(default)]
+    pub geodata: GeoDataConfig,
+}
+
+/// Remote `GeoIP.mmdb` / `geosite.dat` automatic update settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeoDataConfig {
+    /// Periodically download and atomically swap GeoIP/GeoSite databases.
+    pub auto_update: bool,
+    /// Update interval in hours (minimum 1).
+    pub update_interval_hours: u64,
+    /// Remote GeoIP MMDB download URL.
+    pub geoip_url: String,
+    /// Remote GeoSite `.dat` download URL.
+    pub geosite_url: String,
+    /// Per-file HTTP download timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for GeoDataConfig {
+    fn default() -> Self {
+        Self {
+            auto_update: false,
+            update_interval_hours: 24,
+            geoip_url:
+                "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/country.mmdb"
+                    .into(),
+            geosite_url:
+                "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat"
+                    .into(),
+            timeout_secs: 60,
+        }
+    }
 }
 
 impl Default for KernelConfig {
@@ -103,6 +138,7 @@ impl Default for KernelConfig {
             geodata_dir: None,
             default_outbound: None,
             store_selected: None,
+            geodata: GeoDataConfig::default(),
         }
     }
 }
@@ -578,6 +614,37 @@ fn default_ws_path() -> String {
     "/".into()
 }
 
+/// Stream multiplexing configuration (`sing-mux` / `smux`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MuxConfig {
+    /// Enable stream multiplexing over this outbound.
+    pub enabled: bool,
+    /// Multiplexing protocol (`"smux"`).
+    pub protocol: String,
+    /// Maximum number of pooled underlying multiplexed connections.
+    pub max_connections: usize,
+    /// Target minimum streams before opening additional connections.
+    pub min_streams: usize,
+    /// Maximum concurrent logical streams per underlying connection (`0` = unlimited).
+    pub max_streams: usize,
+    /// Enable padding flag negotiation.
+    pub padding: bool,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protocol: "smux".into(),
+            max_connections: 4,
+            min_streams: 4,
+            max_streams: 0,
+            padding: false,
+        }
+    }
+}
+
 /// Common socket/dialer options shared by outbounds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -590,6 +657,8 @@ pub struct OutboundCommon {
     pub routing_mark: Option<u32>,
     /// Enable UDP relay on this outbound.
     pub udp: bool,
+    /// Optional `sing-mux` / `smux` multiplexing wrapper settings.
+    pub mux: Option<MuxConfig>,
 }
 
 impl Default for OutboundCommon {
@@ -599,6 +668,7 @@ impl Default for OutboundCommon {
             interface: None,
             routing_mark: None,
             udp: true,
+            mux: None,
         }
     }
 }
@@ -826,6 +896,56 @@ pub enum OutboundKind {
         #[serde(default)]
         tls: TlsConfig,
     },
+    /// Snell v4 encrypted proxy outbound (Argon2id + ChaCha20-Poly1305 + optional simple-obfs).
+    Snell {
+        /// Server hostname or IP.
+        server: String,
+        /// Server port.
+        port: u16,
+        /// Pre-shared key.
+        psk: String,
+        /// Snell protocol version (default `4`).
+        #[serde(default = "default_snell_version")]
+        version: u8,
+        /// Optional obfuscation mode (`"http"`).
+        #[serde(default)]
+        obfs_mode: Option<String>,
+        /// Optional obfuscation `Host` header.
+        #[serde(default)]
+        obfs_host: Option<String>,
+    },
+    /// Mieru v3 encrypted TCP/UDP multiplexed outbound.
+    Mieru {
+        /// Server hostname or IP.
+        server: String,
+        /// Server port.
+        port: u16,
+        /// Optional port range (`"start-end"`).
+        #[serde(default)]
+        port_range: Option<String>,
+        /// Account username.
+        username: String,
+        /// Account password.
+        password: String,
+        /// Transport protocol (`"TCP"` or `"UDP"`).
+        #[serde(default = "default_mieru_transport")]
+        transport: String,
+        /// Multiplexing profile (`"MULTIPLEXING_OFF"`, `"MULTIPLEXING_LOW"`, `"MULTIPLEXING_MIDDLE"`, `"MULTIPLEXING_HIGH"`).
+        #[serde(default = "default_mieru_mux")]
+        multiplexing: String,
+    },
+}
+
+fn default_snell_version() -> u8 {
+    4
+}
+
+fn default_mieru_transport() -> String {
+    "TCP".into()
+}
+
+fn default_mieru_mux() -> String {
+    "MULTIPLEXING_LOW".into()
 }
 
 fn default_anytls_idle_check() -> u64 {

@@ -102,7 +102,7 @@ fn fallback_from_cache(cache_path: Option<&Path>, err: NebulaError) -> Result<Fe
     Err(err)
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -114,88 +114,155 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Outcome of an ETag-conditional remote byte fetch.
+#[derive(Debug, Clone)]
+pub enum FetchOutcome {
+    /// Server responded `304 Not Modified`.
+    NotModified,
+    /// Server returned `2xx` fresh bytes and optional ETag.
+    Updated {
+        /// Fresh payload bytes.
+        bytes: Vec<u8>,
+        /// New ETag header value if supplied.
+        etag: Option<String>,
+    },
+}
+
+/// Fetches raw bytes over HTTP/HTTPS following up to 5 redirects with `If-None-Match` ETag support.
+pub async fn fetch_bytes_with_etag(
+    url: &str,
+    etag: Option<&str>,
+    insecure_tls: bool,
+    wait: Duration,
+) -> Result<FetchOutcome> {
+    let (status, new_etag, body) = timeout(wait, http_get(url, etag, insecure_tls))
+        .await
+        .map_err(|_| NebulaError::Timeout(format!("fetch timeout for '{url}'")))??;
+    if status == StatusCode::NOT_MODIFIED {
+        Ok(FetchOutcome::NotModified)
+    } else if status.is_success() {
+        Ok(FetchOutcome::Updated {
+            bytes: body,
+            etag: new_etag,
+        })
+    } else {
+        Err(NebulaError::Config(format!("HTTP {status} for '{url}'")))
+    }
+}
+
 async fn http_get(
     url: &str,
     etag: Option<&str>,
     insecure_tls: bool,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
-    let uri: Uri = url
-        .parse()
-        .map_err(|e| NebulaError::Config(format!("invalid provider URL '{url}': {e}")))?;
-    let is_https = uri.scheme_str() == Some("https");
-    let host = uri
-        .host()
-        .ok_or_else(|| NebulaError::Config(format!("provider URL missing host: {url}")))?
-        .to_string();
-    let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
-    let authority = uri
-        .authority()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| host.clone());
-    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let mut current_url = url.to_string();
+    for _ in 0..6 {
+        let uri: Uri = current_url.parse().map_err(|e| {
+            NebulaError::Config(format!("invalid provider URL '{current_url}': {e}"))
+        })?;
+        let is_https = uri.scheme_str() == Some("https");
+        let scheme = uri.scheme_str().unwrap_or("http");
+        let host = uri
+            .host()
+            .ok_or_else(|| {
+                NebulaError::Config(format!("provider URL missing host: {current_url}"))
+            })?
+            .to_string();
+        let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+        let authority = uri
+            .authority()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| host.clone());
+        let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
 
-    let tcp = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
-    let mut builder = Request::builder()
-        .method(http::Method::GET)
-        .uri(path_and_query)
-        .header(header::HOST, authority)
-        .header(header::USER_AGENT, "Nebula/0.1");
-    if let Some(tag) = etag {
-        builder = builder.header(header::IF_NONE_MATCH, tag);
+        let tcp = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
+        let mut builder = Request::builder()
+            .method(http::Method::GET)
+            .uri(path_and_query)
+            .header(header::HOST, &authority)
+            .header(header::USER_AGENT, "Nebula/0.1");
+        if let Some(tag) = etag {
+            builder = builder.header(header::IF_NONE_MATCH, tag);
+        }
+        let req = builder
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| NebulaError::Config(format!("provider request build: {e}")))?;
+
+        let resp = if is_https {
+            let tls_cfg = Arc::new(build_tls_client_config(
+                insecure_tls,
+                None,
+                vec![b"http/1.1".to_vec()],
+            )?);
+            let sni = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
+                .map_err(|_| NebulaError::Tls(format!("invalid provider SNI '{host}'")))?;
+            let tls = TlsConnector::from(tls_cfg)
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| NebulaError::Tls(format!("provider TLS handshake failed: {e}")))?;
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .map_err(|e| NebulaError::Config(format!("provider HTTP handshake: {e}")))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?
+        } else {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .map_err(|e| NebulaError::Config(format!("provider HTTP handshake: {e}")))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?
+        };
+
+        let status = resp.status();
+        if matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        ) && let Some(loc) = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            current_url = if loc.starts_with("http://") || loc.starts_with("https://") {
+                loc.to_string()
+            } else if loc.starts_with('/') {
+                format!("{scheme}://{authority}{loc}")
+            } else {
+                format!("{scheme}://{authority}/{loc}")
+            };
+            continue;
+        }
+
+        let new_etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| NebulaError::Config(format!("provider body read: {e}")))?
+            .to_bytes()
+            .to_vec();
+        return Ok((status, new_etag, body));
     }
-    let req = builder
-        .body(Empty::<Bytes>::new())
-        .map_err(|e| NebulaError::Config(format!("provider request build: {e}")))?;
-
-    let resp = if is_https {
-        let tls_cfg = Arc::new(build_tls_client_config(
-            insecure_tls,
-            None,
-            vec![b"http/1.1".to_vec()],
-        )?);
-        let sni = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
-            .map_err(|_| NebulaError::Tls(format!("invalid provider SNI '{host}'")))?;
-        let tls = TlsConnector::from(tls_cfg)
-            .connect(sni, tcp)
-            .await
-            .map_err(|e| NebulaError::Tls(format!("provider TLS handshake failed: {e}")))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .map_err(|e| NebulaError::Config(format!("provider HTTP handshake: {e}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
-            .send_request(req)
-            .await
-            .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?
-    } else {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-            .await
-            .map_err(|e| NebulaError::Config(format!("provider HTTP handshake: {e}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
-            .send_request(req)
-            .await
-            .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?
-    };
-
-    let status = resp.status();
-    let new_etag = resp
-        .headers()
-        .get(header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-    let body = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| NebulaError::Config(format!("provider body read: {e}")))?
-        .to_bytes()
-        .to_vec();
-    Ok((status, new_etag, body))
+    Err(NebulaError::Config(format!(
+        "too many redirects fetching '{url}'"
+    )))
 }
 
 /// Loads and parses a configured proxy provider.

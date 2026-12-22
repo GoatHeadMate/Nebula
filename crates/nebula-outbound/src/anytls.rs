@@ -21,6 +21,8 @@ use nebula_core::{
     NebulaError, Outbound, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
 };
 use nebula_transport::{Dialer, wrap_tls};
+
+use crate::uot::{UOT_V2_MAGIC_HOST, UotPacketConn};
 use parking_lot::Mutex;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -195,6 +197,7 @@ pub struct AnyTlsOutbound {
     idle_timeout: Duration,
     #[allow(dead_code)]
     min_idle_session: usize,
+    udp: bool,
     tls: TlsConfig,
     dialer: Arc<dyn Dialer>,
     pool: tokio::sync::Mutex<Option<Arc<PooledSession>>>,
@@ -210,6 +213,7 @@ impl AnyTlsOutbound {
         idle_session_timeout_secs: u64,
         min_idle_session: usize,
         mut tls: TlsConfig,
+        udp: bool,
         dialer: Arc<dyn Dialer>,
     ) -> Self {
         tls.enabled = true;
@@ -220,6 +224,7 @@ impl AnyTlsOutbound {
             password_hash: hash,
             idle_timeout: Duration::from_secs(idle_session_timeout_secs),
             min_idle_session,
+            udp,
             tls,
             dialer,
             pool: tokio::sync::Mutex::new(None),
@@ -255,7 +260,7 @@ impl Outbound for AnyTlsOutbound {
     }
 
     fn supports_udp(&self) -> bool {
-        false
+        self.udp
     }
 
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
@@ -313,12 +318,19 @@ impl Outbound for AnyTlsOutbound {
 
     async fn dial_udp(
         &self,
-        _dst: &TargetAddr,
-        _meta: &SessionMetadata,
+        dst: &TargetAddr,
+        meta: &SessionMetadata,
     ) -> Result<Box<dyn PacketConn>> {
-        Err(NebulaError::Unsupported(
-            "AnyTLS UDP relay requires UDP-over-TCP encapsulation".into(),
-        ))
+        if !self.udp {
+            return Err(NebulaError::Unsupported(
+                "UDP disabled on AnyTLS outbound".into(),
+            ));
+        }
+        // Open a multiplexed stream addressed to UoT v2 magic destination over the pooled TLS session.
+        let uot_target = TargetAddr::from_domain(UOT_V2_MAGIC_HOST, 0);
+        let stream = self.dial_tcp(&uot_target, meta).await?;
+        let pc = UotPacketConn::new_v2(stream, dst, false).await?;
+        Ok(Box::new(pc))
     }
 }
 
@@ -476,6 +488,10 @@ mod tests {
                     rd.read_exact(&mut pad).await.unwrap();
 
                     let mut addr_seen: HashMap<u32, bool> = HashMap::new();
+                    let mut uot_sids: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
+                    let mut uot_hdr_seen: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
                     while let Ok(frame) = AnyTlsFrame::read_from(&mut rd).await {
                         match frame.cmd {
                             CMD_SETTINGS | CMD_WASTE | CMD_HEART_RESPONSE => {}
@@ -494,10 +510,15 @@ mod tests {
                                 let seen = addr_seen.entry(frame.sid).or_insert(false);
                                 if !*seen {
                                     let mut cur = std::io::Cursor::new(&frame.payload[..]);
-                                    let _ = TargetAddr::decode_socks5(&mut cur).await.unwrap();
+                                    let target = TargetAddr::decode_socks5(&mut cur).await.unwrap();
                                     let consumed = cur.position() as usize;
                                     *seen = true;
-                                    if consumed < frame.payload.len() {
+                                    if target.as_domain() == Some(UOT_V2_MAGIC_HOST) {
+                                        uot_sids.insert(frame.sid);
+                                        if consumed < frame.payload.len() {
+                                            uot_hdr_seen.insert(frame.sid);
+                                        }
+                                    } else if consumed < frame.payload.len() {
                                         let echo = AnyTlsFrame {
                                             cmd: CMD_PSH,
                                             sid: frame.sid,
@@ -506,6 +527,10 @@ mod tests {
                                         let _ = wr.write_all(&echo.encode()).await;
                                         let _ = wr.flush().await;
                                     }
+                                } else if uot_sids.contains(&frame.sid)
+                                    && uot_hdr_seen.insert(frame.sid)
+                                {
+                                    // Consume the 2-byte UoT v2 header ([is_connect=0][empty_addr=0]).
                                 } else {
                                     let echo = AnyTlsFrame {
                                         cmd: CMD_PSH,
@@ -518,6 +543,8 @@ mod tests {
                             }
                             CMD_FIN => {
                                 addr_seen.remove(&frame.sid);
+                                uot_sids.remove(&frame.sid);
+                                uot_hdr_seen.remove(&frame.sid);
                             }
                             _ => {}
                         }
@@ -545,6 +572,7 @@ mod tests {
                 insecure: true,
                 ..TlsConfig::default()
             },
+            true,
             dialer.clone(),
         );
         let dst = TargetAddr::from_domain("example.com", 443);
@@ -556,7 +584,7 @@ mod tests {
             dst.clone(),
         );
 
-        // Two concurrent logical streams multiplexed over ONE TLS connection.
+        // Two concurrent logical TCP streams + 1 UoT v2 UDP session multiplexed over ONE TLS connection.
         let mut s1 = ob.dial_tcp(&dst, &meta).await.unwrap();
         let mut s2 = ob.dial_tcp(&dst, &meta).await.unwrap();
         s1.write_all(b"stream-one").await.unwrap();
@@ -567,6 +595,18 @@ mod tests {
         s2.read_exact(&mut b2).await.unwrap();
         assert_eq!(&b1, b"stream-one");
         assert_eq!(&b2, b"stream-two");
+
+        let udp_pc = ob.dial_udp(&dst, &meta).await.unwrap();
+        udp_pc
+            .send_packet(nebula_core::Packet {
+                src: None,
+                dst: dst.clone(),
+                payload: Bytes::from_static(b"anytls-uot-ok"),
+            })
+            .await
+            .unwrap();
+        let udp_reply = udp_pc.recv_packet().await.unwrap();
+        assert_eq!(&udp_reply.payload[..], b"anytls-uot-ok");
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
 
         // Wrong password must fail to echo data.
@@ -582,6 +622,7 @@ mod tests {
                 insecure: true,
                 ..TlsConfig::default()
             },
+            true,
             dialer,
         );
         let mut sb = bad_ob.dial_tcp(&dst, &meta).await.unwrap();

@@ -3,9 +3,14 @@
 #![forbid(unsafe_code)]
 
 pub mod fetcher;
+pub mod geodata;
 pub mod parser;
 
-pub use fetcher::{FetchedContent, fetch_source, load_proxy_provider, load_rule_provider};
+pub use fetcher::{
+    FetchOutcome, FetchedContent, fetch_bytes_with_etag, fetch_source, load_proxy_provider,
+    load_rule_provider,
+};
+pub use geodata::{GeoUpdateSummary, update_geodata};
 pub use parser::parse_proxy_subscription;
 
 #[cfg(test)]
@@ -77,13 +82,35 @@ proxies:
     password: secret
     sni: at.example.com
     skip-cert-verify: true
+  - name: "Node-Snell"
+    type: snell
+    server: snell.example.com
+    port: 8443
+    psk: snell-psk
+    version: 4
+    obfs-opts:
+      mode: http
+      host: bing.com
+  - name: "Node-Mieru"
+    type: mieru
+    server: mieru.example.com
+    port: 9000
+    port-range: 9000-9010
+    username: alice
+    password: pw
+    transport: TCP
+    multiplexing: MULTIPLEXING_HIGH
 "#;
         let out = parse_proxy_subscription(yaml).unwrap();
-        assert_eq!(out.len(), 3);
+        assert_eq!(out.len(), 5);
         assert_eq!(out[0].tag, "Node-SS");
         assert_eq!(out[1].tag, "Node-Hy2");
         assert_eq!(out[2].tag, "Node-AnyTLS");
         assert!(matches!(out[2].kind, OutboundKind::AnyTls { .. }));
+        assert_eq!(out[3].tag, "Node-Snell");
+        assert!(matches!(out[3].kind, OutboundKind::Snell { .. }));
+        assert_eq!(out[4].tag, "Node-Mieru");
+        assert!(matches!(out[4].kind, OutboundKind::Mieru { .. }));
     }
 
     #[tokio::test]
@@ -171,5 +198,110 @@ proxies:
         assert!(f3.not_modified);
         assert_eq!(f3.bytes, f1.bytes);
         let _ = std::fs::remove_file(&cache_file);
+    }
+
+    fn sample_geosite_dat_bytes() -> Vec<u8> {
+        // Minimal valid GeoSiteList { entry: GeoSite { country_code: "TEST", domain: { type: 2, value: "example.com" } } }
+        let mut dom = vec![0x08, 0x02, 0x12, 11];
+        dom.extend_from_slice(b"example.com");
+        let mut gs = vec![0x0A, 4];
+        gs.extend_from_slice(b"TEST");
+        gs.push(0x12);
+        gs.push(dom.len() as u8);
+        gs.extend_from_slice(&dom);
+        let mut list = vec![0x0A, gs.len() as u8];
+        list.extend_from_slice(&gs);
+        list
+    }
+
+    #[tokio::test]
+    async fn geodata_updater_follows_redirect_validates_etag_304_and_rejects_corrupt() {
+        let valid_dat = sample_geosite_dat_bytes();
+        let corrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let corrupt_srv = Arc::clone(&corrupt);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = valid_dat.clone();
+                let cflag = Arc::clone(&corrupt_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let path = req.uri().path().to_string();
+                        let inm = req
+                            .headers()
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from);
+                        let d = data.clone();
+                        let is_corrupt = cflag.load(Ordering::SeqCst);
+                        async move {
+                            if path == "/redirect/geosite.dat" {
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(header::LOCATION, "/real/geosite.dat")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            } else if is_corrupt {
+                                Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::ETAG, "\"bad\"")
+                                    .body(Full::new(Bytes::from_static(b"\xff\xff\xff\xff")))
+                                    .unwrap())
+                            } else if inm.as_deref() == Some("\"g1\"") {
+                                Ok(Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            } else {
+                                Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::ETAG, "\"g1\"")
+                                    .body(Full::new(Bytes::from(d)))
+                                    .unwrap())
+                            }
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join("nebula-geodata-update-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = nebula_config::GeoDataConfig {
+            auto_update: false,
+            update_interval_hours: 24,
+            geoip_url: String::new(),
+            geosite_url: format!("http://127.0.0.1:{}/redirect/geosite.dat", addr.port()),
+            timeout_secs: 5,
+        };
+
+        // 1. Follows 302 redirect, validates protobuf, writes atomically
+        let s1 = update_geodata(&dir, &cfg).await.unwrap();
+        assert!(s1.geosite_updated);
+        assert!(s1.geosite_bytes > 0);
+        let saved_path = dir.join("geosite.dat");
+        let orig_bytes = std::fs::read(&saved_path).unwrap();
+
+        // 2. Subsequent call sends saved ETag -> 304 Not Modified
+        let s2 = update_geodata(&dir, &cfg).await.unwrap();
+        assert!(!s2.geosite_updated);
+
+        // 3. Corrupt server response fails validation and does NOT overwrite existing file
+        corrupt.store(true, Ordering::SeqCst);
+        assert!(update_geodata(&dir, &cfg).await.is_err());
+        assert_eq!(std::fs::read(&saved_path).unwrap(), orig_bytes);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -157,6 +157,8 @@ pub trait ControlPlane: Send + Sync {
     fn list_providers(&self) -> Vec<ProviderInfo>;
     /// Refreshes external proxy and rule-set providers.
     async fn refresh_providers(&self) -> Result<serde_json::Value>;
+    /// Downloads and atomically reloads remote `GeoIP.mmdb` / `geosite.dat` databases.
+    async fn update_geodata(&self) -> Result<serde_json::Value>;
     /// Returns current process memory usage snapshot.
     fn memory_info(&self) -> MemoryInfo;
     /// Returns the shared connection tracker for WebSocket streaming.

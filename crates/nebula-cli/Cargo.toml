@@ -18,6 +18,7 @@ data-encoding.workspace = true
 nebula-config.workspace = true
 nebula-core.workspace = true
 nebula-inbound.workspace = true
+nebula-provider.workspace = true
 nebula-router.workspace = true
 nebula-runtime.workspace = true
 nebula-sniffer.workspace = true

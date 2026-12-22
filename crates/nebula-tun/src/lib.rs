@@ -1,9 +1,12 @@
-//! Linux `/dev/net/tun` virtual network interface inbound and `smoltcp` `any_ip` stack.
+//! Cross-platform TUN virtual network interface inbound (Linux `/dev/net/tun`,
+//! macOS `utun`, Windows `Wintun`) and userspace `smoltcp` `any_ip` stack.
 
 #![deny(unsafe_code)]
 
 pub mod device;
+pub mod macos;
 pub mod stack;
+pub mod windows;
 
 use std::sync::Arc;
 
@@ -20,7 +23,15 @@ pub use device::{
     ChannelTunTransport, PacketTransport, configure_interface_commands, peek_packet_dst_ip,
     teardown_interface_commands,
 };
+#[cfg(target_os = "macos")]
+pub use macos::MacosUtunDevice;
+pub use macos::{
+    decode_utun_packet, encode_utun_packet, macos_configure_commands, macos_teardown_commands,
+};
 pub use stack::run_tun_stack;
+#[cfg(target_os = "windows")]
+pub use windows::WindowsWintunDevice;
+pub use windows::{windows_configure_commands, windows_teardown_commands};
 
 /// Linux TUN virtual device inbound implementing [`nebula_core::Inbound`].
 pub struct TunInbound {
@@ -61,24 +72,70 @@ impl TunInbound {
 
     /// Returns the shell commands required to bring up the TUN interface and routes.
     pub fn setup_commands(&self) -> Vec<Vec<String>> {
-        configure_interface_commands(
-            &self.interface_name,
-            self.ipv4_cidr,
-            self.ipv6_cidr,
-            self.mtu,
-            self.auto_route,
-            self.strict_route,
-        )
+        #[cfg(target_os = "macos")]
+        {
+            macos_configure_commands(
+                &self.interface_name,
+                self.ipv4_cidr,
+                self.ipv6_cidr,
+                self.mtu,
+                self.auto_route,
+                self.strict_route,
+            )
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows_configure_commands(
+                &self.interface_name,
+                self.ipv4_cidr,
+                self.ipv6_cidr,
+                self.mtu,
+                self.auto_route,
+                self.strict_route,
+            )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            configure_interface_commands(
+                &self.interface_name,
+                self.ipv4_cidr,
+                self.ipv6_cidr,
+                self.mtu,
+                self.auto_route,
+                self.strict_route,
+            )
+        }
     }
 
     /// Returns the best-effort shell commands to remove routes installed by [`Self::setup_commands`].
     pub fn teardown_commands(&self) -> Vec<Vec<String>> {
-        teardown_interface_commands(
-            &self.interface_name,
-            self.ipv6_cidr,
-            self.auto_route,
-            self.strict_route,
-        )
+        #[cfg(target_os = "macos")]
+        {
+            macos_teardown_commands(
+                &self.interface_name,
+                self.ipv6_cidr,
+                self.auto_route,
+                self.strict_route,
+            )
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows_teardown_commands(
+                &self.interface_name,
+                self.ipv6_cidr,
+                self.auto_route,
+                self.strict_route,
+            )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            teardown_interface_commands(
+                &self.interface_name,
+                self.ipv6_cidr,
+                self.auto_route,
+                self.strict_route,
+            )
+        }
     }
 }
 
@@ -94,9 +151,25 @@ impl Inbound for TunInbound {
 
     async fn start(&self, cancel: CancellationToken) -> Result<()> {
         #[cfg(target_os = "linux")]
+        let dev: Arc<dyn PacketTransport> = {
+            let d = Arc::new(LinuxTunDevice::open(&self.interface_name)?);
+            info!(iface = %d.name(), mtu = self.mtu, "opened Linux TUN device");
+            d
+        };
+        #[cfg(target_os = "macos")]
+        let dev: Arc<dyn PacketTransport> = {
+            let d = Arc::new(MacosUtunDevice::open(&self.interface_name)?);
+            info!(iface = %d.name(), mtu = self.mtu, "opened macOS utun device");
+            d
+        };
+        #[cfg(target_os = "windows")]
+        let dev: Arc<dyn PacketTransport> = {
+            let d = Arc::new(WindowsWintunDevice::open(&self.interface_name)?);
+            info!(iface = %d.name(), mtu = self.mtu, "opened Windows Wintun adapter");
+            d
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
-            let dev = Arc::new(LinuxTunDevice::open(&self.interface_name)?);
-            info!(iface = %dev.name(), mtu = self.mtu, "opened Linux TUN device");
             if self.auto_route {
                 for cmd in self.setup_commands() {
                     if let Some((bin, args)) = cmd.split_first() {
@@ -121,11 +194,11 @@ impl Inbound for TunInbound {
             }
             res
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = cancel;
             Err(nebula_core::NebulaError::Unsupported(
-                "TUN device is only supported on Linux".into(),
+                "TUN device is unsupported on this OS".into(),
             ))
         }
     }
@@ -408,5 +481,53 @@ mod tests {
         let _ = srv.await;
         assert_eq!(got.len(), payload.len());
         assert_eq!(got, payload);
+    }
+
+    #[test]
+    fn macos_utun_framing_and_cross_platform_commands() {
+        let v4_pkt = [
+            0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 2, 1, 1, 1, 1,
+        ];
+        let enc_v4 = encode_utun_packet(&v4_pkt).unwrap();
+        assert_eq!(&enc_v4[..4], &[0, 0, 0, 2]);
+        assert_eq!(decode_utun_packet(&enc_v4), Some(v4_pkt.as_slice()));
+
+        let v6_pkt = [0x60u8, 0, 0, 0, 0, 0, 6, 64];
+        let enc_v6 = encode_utun_packet(&v6_pkt).unwrap();
+        assert_eq!(&enc_v6[..4], &[0, 0, 0, 30]);
+        assert_eq!(decode_utun_packet(&enc_v6), Some(v6_pkt.as_slice()));
+        assert!(decode_utun_packet(&[0, 0, 0, 99, 0x45]).is_none());
+
+        let mac_up = macos_configure_commands(
+            "utun9",
+            "198.19.0.1/30".parse().unwrap(),
+            Some("fd00::1/126".parse().unwrap()),
+            1500,
+            true,
+            true,
+        );
+        assert!(mac_up.iter().any(|c| c[0] == "ifconfig" && c[1] == "utun9"));
+        assert!(mac_up.iter().any(|c| c.contains(&"0.0.0.0/1".to_string())));
+        let mac_down =
+            macos_teardown_commands("utun9", Some("fd00::1/126".parse().unwrap()), true, true);
+        assert!(mac_down.iter().any(|c| c.contains(&"delete".to_string())));
+
+        let win_up = windows_configure_commands(
+            "NebulaTun",
+            "198.19.0.1/30".parse().unwrap(),
+            Some("fd00::1/126".parse().unwrap()),
+            1500,
+            true,
+            true,
+        );
+        assert!(win_up.iter().any(|c| c[0] == "netsh"));
+        assert!(win_up.iter().any(|c| c.contains(&"128.0.0.0".to_string())));
+        let win_down = windows_teardown_commands(
+            "NebulaTun",
+            Some("fd00::1/126".parse().unwrap()),
+            true,
+            true,
+        );
+        assert!(win_down.iter().any(|c| c.contains(&"delete".to_string())));
     }
 }

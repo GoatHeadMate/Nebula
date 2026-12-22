@@ -6,6 +6,7 @@ pub mod dialer;
 pub mod grpc;
 pub mod httpupgrade;
 pub mod reality;
+pub mod smux;
 pub mod tls;
 pub mod ws;
 
@@ -20,6 +21,7 @@ pub use httpupgrade::{PrefixedStream, connect_httpupgrade};
 pub use reality::{
     RealityClientConfig, RealityServerConfig, RealityStream, accept_reality, connect_reality,
 };
+pub use smux::{SmuxConfig, SmuxSession, SmuxStream};
 pub use tls::{build_client_config, wrap_tls, wrap_tls_with_config};
 pub use ws::{WsProxyStream, connect_ws};
 

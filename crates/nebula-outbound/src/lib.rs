@@ -7,13 +7,17 @@ pub mod direct;
 pub mod dns_out;
 pub mod http;
 pub mod hysteria2;
+pub mod mieru;
+pub mod mux;
 pub mod registry;
 pub mod reject;
 pub mod shadowsocks;
+pub mod snell;
 pub mod socks5;
 pub mod ssh;
 pub mod trojan;
 pub mod tuic;
+pub mod uot;
 pub mod vision;
 pub mod vless;
 pub mod vmess;
@@ -27,13 +31,17 @@ pub use hysteria2::{
     BrutalConfig, BrutalController, Hysteria2Outbound, QuinnBiStream, SalamanderObfs,
     SalamanderUdpSocket,
 };
+pub use mieru::{MieruOutbound, derive_mieru_key};
+pub use mux::{MuxOutbound, SING_MUX_MAGIC_HOST};
 pub use registry::OutboundRegistry;
 pub use reject::{RejectDropOutbound, RejectOutbound};
 pub use shadowsocks::{ShadowsocksOutbound, SsCipher, evp_bytes_to_key};
+pub use snell::{SnellOutbound, argon2id_snell_key};
 pub use socks5::Socks5Outbound;
 pub use ssh::SshOutbound;
 pub use trojan::TrojanOutbound;
 pub use tuic::{TuicOutbound, TuicUdpMode};
+pub use uot::{UOT_V2_MAGIC_HOST, UotPacketConn};
 pub use vision::VisionStream;
 pub use vless::VlessOutbound;
 pub use vmess::{VmessCipher, VmessOutbound, vmess_kdf};
