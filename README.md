@@ -1,5 +1,7 @@
 # Nebula
 
+English | [简体中文](README_CN.md)
+
 **Nebula** is a high-performance, pure-Rust, mihomo-class proxy kernel built for Linux / WSL2 with a clean native TOML/JSON/YAML configuration format, modern Axum REST + WebSocket control API, and zero OpenSSL / BoringSSL / CMake dependencies.
 
 ## Features
