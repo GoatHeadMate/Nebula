@@ -14,6 +14,7 @@ import socket
 import statistics as st
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -123,6 +124,8 @@ enable_tcp = true
 default_upstreams = ["mock"]
 min_ttl = 600
 max_ttl = 600
+[dns.hosts]
+"bench.test" = ["127.0.0.1"]
 [[dns.upstreams]]
 tag = "mock"
 type = "tcp"
@@ -199,11 +202,12 @@ def make_mihomo_cfg(
   enable: true
   listen: {IP}:{dns_port}
   ipv6: false
+  use-hosts: true
   nameserver:
     - tcp://{addrs['dns_tcp']}
 """
         if dns_enabled
-        else "dns:\n  enable: false\n"
+        else "dns:\n  enable: false\n  use-hosts: true\n"
     )
     return f"""mixed-port: {port}
 allow-lan: false
@@ -212,6 +216,8 @@ log-level: silent
 mode: rule
 ipv6: false
 find-process-mode: off
+hosts:
+  bench.test: 127.0.0.1
 {api_block}sniffer:
   enable: false
 {dns_block}proxies:
@@ -345,26 +351,33 @@ def bench_socks5_cps(port, target_host, target_port, count=300, workers=8):
 
 
 def bench_sustained_download(port, target, proc, streams, duration_s):
-    gate = threading.Barrier(streams + 1, timeout=60)
+    timing = {"t0": 0.0, "c0": 0.0, "end": 0.0}
+
+    def start_clock():
+        timing["c0"] = get_cpu_secs(proc)
+        timing["t0"] = time.perf_counter()
+        timing["end"] = timing["t0"] + duration_s
+
+    gate = threading.Barrier(streams, timeout=60, action=start_clock)
     totals = [0] * streams
-    end_ref = [0.0]
 
     def worker(idx):
         buf = bytearray(256 * 1024)
         with http_connect(port, target) as s:
             s.settimeout(10.0)
+            # Exclude TCP/CONNECT handshake time: clock starts once every stream is ready.
             gate.wait()
             s.sendall(b"F")
             n_total = 0
-            while time.perf_counter() < end_ref[0]:
+            while time.perf_counter() < timing["end"]:
                 try:
                     n = s.recv_into(buf)
                 except OSError:
-                    if time.perf_counter() >= end_ref[0]:
+                    if time.perf_counter() >= timing["end"]:
                         break
                     raise
                 if not n:
-                    if time.perf_counter() >= end_ref[0]:
+                    if time.perf_counter() >= timing["end"]:
                         break
                     raise EOFError(f"stream {idx} closed early after {n_total} bytes")
                 n_total += n
@@ -372,14 +385,10 @@ def bench_sustained_download(port, target, proc, streams, duration_s):
 
     with ThreadPoolExecutor(streams) as pool:
         jobs = [pool.submit(worker, i) for i in range(streams)]
-        c0 = get_cpu_secs(proc)
-        t0 = time.perf_counter()
-        end_ref[0] = t0 + duration_s
-        gate.wait()
         for j in jobs:
             j.result()
-        dt = time.perf_counter() - t0
-        cpu_dt = get_cpu_secs(proc) - c0
+        dt = time.perf_counter() - timing["t0"]
+        cpu_dt = get_cpu_secs(proc) - timing["c0"]
     gib = sum(totals) / (1024.0 ** 3)
     mib_s = (sum(totals) / 1048576.0) / max(dt, 1e-6)
     cpu_per_gib = cpu_dt / max(gib, 1e-6)
@@ -486,12 +495,12 @@ def bench_hot_reloads(kind, api_port, api_secret, cfg_path, cfg_text, proc, tota
     return samples
 
 
-def run_trial(kind, exe, addrs, duration_s, quick):
+def run_trial(kind, exe, addrs, duration_s, quick, safe_mode=False):
     plain_host, plain_port_s = addrs["plain"].split(":")
     plain_port = int(plain_port_s)
     out = {}
 
-    # 1. Core direct suite (CONNECT latency, SOCKS5 cps, 1/16/128 sustained download, 1000 idle)
+    # 1. Core direct suite
     port = free_port()
     with tempfile.TemporaryDirectory() as td:
         cfg = (
@@ -502,25 +511,31 @@ def run_trial(kind, exe, addrs, duration_s, quick):
         p, log_f, _ = launch_kernel(kind, exe, td, cfg, port)
         try:
             out["connect_lat"] = bench_connect_latency(
-                port, addrs["plain"], 100 if quick else 300
+                port, addrs["plain"], 60 if (quick or safe_mode) else 300
             )
             out["socks5_cps"] = bench_socks5_cps(
-                port, plain_host, plain_port, 120 if quick else 400
+                port, plain_host, plain_port, 60 if (quick or safe_mode) else 400
             )
             out["dl_1"] = bench_sustained_download(port, addrs["plain"], p, 1, duration_s)
-            out["dl_16"] = bench_sustained_download(port, addrs["plain"], p, 16, duration_s)
-            out["dl_128"] = bench_sustained_download(
-                port, addrs["plain"], p, 64 if quick else 128, duration_s
-            )
-            out["idle_1000"] = bench_idle_conns(
-                port, addrs["plain"], p, 200 if quick else 1000
-            )
+            if safe_mode:
+                out["dl_4"] = bench_sustained_download(port, addrs["plain"], p, 4, duration_s)
+                idle_n = 100
+            else:
+                out["dl_16"] = bench_sustained_download(
+                    port, addrs["plain"], p, 4 if quick else 16, duration_s
+                )
+                out["dl_128"] = bench_sustained_download(
+                    port, addrs["plain"], p, 8 if quick else 128, duration_s
+                )
+                idle_n = 100 if quick else 1000
+            idle_res = bench_idle_conns(port, addrs["plain"], p, idle_n)
+            out["idle_conns"] = {"count": idle_n, **idle_res}
         finally:
             p.terminate()
             p.wait(5)
             log_f.close()
 
-    # 2. DNS cache hit QPS/latency (DNS over TCP for Windows loopback reliability)
+    # 2. DNS cache hit QPS/latency (DNS over TCP)
     port = free_port()
     dns_port = free_port(udp=False)
     with tempfile.TemporaryDirectory() as td:
@@ -537,7 +552,7 @@ def run_trial(kind, exe, addrs, duration_s, quick):
             p.wait(5)
             log_f.close()
 
-    # 3. 100k routing rules lookup latency & memory
+    # 3. 100k routing rules lookup latency & memory (domain target exercises DOMAIN-SUFFIX!)
     rules_n = 10_000 if quick else 100_000
     port = free_port()
     with tempfile.TemporaryDirectory() as td:
@@ -549,8 +564,15 @@ def run_trial(kind, exe, addrs, duration_s, quick):
         p, log_f, _ = launch_kernel(kind, exe, td, cfg, port)
         try:
             ws, priv = get_mem_mib(p)
-            lat = bench_connect_latency(port, addrs["plain"], 80 if quick else 200)
-            out["rules_100k"] = {"rules": rules_n, "ws_mib": ws, "priv_mib": priv, **lat}
+            domain_target = f"bench.test:{plain_port}"
+            lat = bench_connect_latency(port, domain_target, 60 if quick else 200)
+            out["rules_100k"] = {
+                "rules": rules_n,
+                "target": domain_target,
+                "ws_mib": ws,
+                "priv_mib": priv,
+                **lat,
+            }
         finally:
             p.terminate()
             p.wait(5)
@@ -618,15 +640,15 @@ def summarize(trials):
     def agg(key, field):
         return med([t[key][field] for t in trials])
 
-    return {
+    out = {
         "connect_lat": {
             f: agg("connect_lat", f) for f in ("p50_us", "p95_us", "p99_us")
         },
         "socks5_cps": med([t["socks5_cps"] for t in trials]),
         "dl_1": {f: agg("dl_1", f) for f in ("mib_s", "cpu_s_per_gib")},
-        "dl_16": {f: agg("dl_16", f) for f in ("mib_s", "cpu_s_per_gib")},
-        "dl_128": {f: agg("dl_128", f) for f in ("mib_s", "cpu_s_per_gib")},
-        "idle_1000": {f: agg("idle_1000", f) for f in ("ws_mib", "priv_mib")},
+        "idle_conns": {
+            f: agg("idle_conns", f) for f in ("count", "ws_mib", "priv_mib")
+        },
         "dns_cache": {f: agg("dns_cache", f) for f in ("qps", "p50_us", "p95_us")},
         "rules_100k": {
             f: agg("rules_100k", f) for f in ("rules", "ws_mib", "priv_mib", "p50_us", "p95_us")
@@ -634,6 +656,10 @@ def summarize(trials):
         "ss_aes256": {f: agg("ss_aes256", f) for f in ("mib_s", "cpu_s_per_gib")},
         "vmess_aes128": {f: agg("vmess_aes128", f) for f in ("mib_s", "cpu_s_per_gib")},
     }
+    for key in ("dl_4", "dl_16", "dl_128"):
+        if all(key in t for t in trials):
+            out[key] = {f: agg(key, f) for f in ("mib_s", "cpu_s_per_gib")}
+    return out
 
 
 def main():
@@ -641,12 +667,26 @@ def main():
     ap.add_argument("--nebula", default=DEFAULT_NEBULA)
     ap.add_argument("--mihomo", default=DEFAULT_MIHOMO)
     ap.add_argument("--server", default=DEFAULT_SERVER)
-    ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--duration", type=float, default=5.0)
-    ap.add_argument("--reloads", type=int, default=1000)
+    ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument("--duration", type=float, default=3.0)
+    ap.add_argument("--reloads", type=int, default=100)
+    ap.add_argument("--retries", type=int, default=0)
     ap.add_argument("--quick", action="store_true")
-    ap.add_argument("--output", default="benchmarks/results_round4.json")
+    ap.add_argument(
+        "--allow-high-concurrency",
+        action="store_true",
+        help="Opt into 16/128-stream & 1000-conn stress tests (unsafe on Windows hosts with flaky WFP drivers).",
+    )
+    ap.add_argument("--output", default="benchmarks/results_round5.json")
     args = ap.parse_args()
+
+    safe_mode = sys.platform == "win32" and not args.allow_high_concurrency
+    if safe_mode:
+        print(
+            "[SAFETY] Windows detected without --allow-high-concurrency: "
+            "capping downloads to <=4 streams and idle conns to 100 to protect host NETIO.SYS.",
+            flush=True,
+        )
 
     neb_exe = Path(args.nebula).resolve()
     mih_exe = Path(args.mihomo).resolve()
@@ -671,9 +711,9 @@ def main():
                 exe = neb_exe if kind == "Nebula" else mih_exe
                 print(f"[run {r + 1}/{args.runs}] {kind} ...", flush=True)
                 last_err = None
-                for attempt in range(2):
+                for attempt in range(max(0, args.retries) + 1):
                     try:
-                        res = run_trial(kind, exe, addrs, args.duration, args.quick)
+                        res = run_trial(kind, exe, addrs, args.duration, args.quick, safe_mode=safe_mode)
                         trials[kind].append(res)
                         print(f"  {kind}: {json.dumps(res)}", flush=True)
                         last_err = None
@@ -686,8 +726,9 @@ def main():
                         threading.BrokenBarrierError,
                     ) as e:
                         last_err = e
-                        print(f"  [retry {attempt + 1}] {kind} transient error: {e!r}", flush=True)
-                        time.sleep(2.0)
+                        if attempt < args.retries:
+                            print(f"  [retry {attempt + 1}] {kind} transient error: {e!r}", flush=True)
+                            time.sleep(2.0)
                 if last_err is not None:
                     raise last_err
                 out_path.write_text(json.dumps({"partial": True, "raw": trials}, indent=2), encoding="utf-8")

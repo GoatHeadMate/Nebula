@@ -59,17 +59,25 @@ impl MixedInbound {
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
                         let mut first_buf = [0u8; 512];
-                        let Ok(Ok(n)) = timeout(
-                            Duration::from_secs(5),
-                            stream.read(&mut first_buf),
-                        )
-                        .await
-                        else {
-                            return;
+                        let n = match stream.try_read(&mut first_buf) {
+                            Ok(n) if n > 0 => n,
+                            Ok(_) => return,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                let Ok(Ok(n)) = timeout(
+                                    Duration::from_secs(5),
+                                    stream.read(&mut first_buf),
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                n
+                            }
+                            Err(_) => return,
                         };
-                        if n == 0 {
-                            return;
-                        }
                         if first_buf[0] == 0x05 {
                             let buf = BytesMut::from(&first_buf[..n]);
                             let _ = handle_socks5_stream_with_buf(

@@ -751,9 +751,241 @@ mod tests {
             resolver.lookup_fake_ip(IpAddr::V4(alpha)),
             Some("alpha.example".into())
         );
-        assert!(resolver.fake_ip_pool().should_skip("two.test"));
-        assert!(!resolver.fake_ip_pool().should_skip("one.test"));
-        let beta = resolver.fake_ip_pool().allocate_v4("beta.example").unwrap();
+        assert!(resolver.should_skip_fake_ip("two.test"));
+        assert!(!resolver.should_skip_fake_ip("one.test"));
+        // Original pool skip list remains immutable so failed reloads cannot mutate live state.
+        assert!(pool.should_skip("one.test"));
+        assert!(!pool.should_skip("two.test"));
+        let beta = resolver
+            .fake_ip_pool()
+            .allocate_v4_unchecked("beta.example")
+            .unwrap();
         assert_ne!(beta, alpha);
+    }
+
+    #[tokio::test]
+    async fn singleflight_coalesces_100_concurrent_misses_and_isolates_qtypes() {
+        use async_trait::async_trait;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let a_calls = Arc::new(AtomicUsize::new(0));
+        let aaaa_calls = Arc::new(AtomicUsize::new(0));
+
+        struct CountingUpstream {
+            a_calls: Arc<AtomicUsize>,
+            aaaa_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl DnsUpstream for CountingUpstream {
+            fn tag(&self) -> &str {
+                "counting"
+            }
+            async fn exchange(&self, query_wire: &[u8]) -> nebula_core::Result<Vec<u8>> {
+                let req = Message::from_vec(query_wire).unwrap();
+                let q = req.queries()[0].clone();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.add_query(q.clone());
+                match q.query_type() {
+                    RecordType::A => {
+                        self.a_calls.fetch_add(1, Ordering::SeqCst);
+                        resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(
+                                Ipv4Addr::new(1, 2, 3, 4),
+                            )),
+                        ));
+                    }
+                    RecordType::AAAA => {
+                        self.aaaa_calls.fetch_add(1, Ordering::SeqCst);
+                        resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            hickory_proto::rr::RData::AAAA(hickory_proto::rr::rdata::AAAA(
+                                "2001:db8::1".parse().unwrap(),
+                            )),
+                        ));
+                    }
+                    _ => {}
+                }
+                Ok(resp.to_vec().unwrap())
+            }
+        }
+
+        let mut upstreams: HashMap<String, Arc<dyn DnsUpstream>> = HashMap::new();
+        upstreams.insert(
+            "counting".into(),
+            Arc::new(CountingUpstream {
+                a_calls: Arc::clone(&a_calls),
+                aaaa_calls: Arc::clone(&aaaa_calls),
+            }),
+        );
+        let cfg = DnsConfig {
+            enabled: true,
+            default_upstreams: vec!["counting".into()],
+            ..DnsConfig::default()
+        };
+        let resolver = NebulaDnsResolver::with_upstreams(&cfg, upstreams).unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..100 {
+            let r = Arc::clone(&resolver);
+            let rtype = if i % 2 == 0 {
+                RecordType::A
+            } else {
+                RecordType::AAAA
+            };
+            tasks.push(tokio::spawn(async move {
+                r.resolve_record_with_ttl("coalesce.test", rtype).await
+            }));
+        }
+        for t in tasks {
+            let (ips, _) = t.await.unwrap().unwrap();
+            assert_eq!(ips.len(), 1);
+        }
+        assert_eq!(a_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(aaaa_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_cache_triggers_only_one_background_refresh() {
+        use async_trait::async_trait;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct SlowUpstream {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl DnsUpstream for SlowUpstream {
+            fn tag(&self) -> &str {
+                "slow"
+            }
+            async fn exchange(&self, query_wire: &[u8]) -> nebula_core::Result<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let req = Message::from_vec(query_wire).unwrap();
+                let q = req.queries()[0].clone();
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.add_query(q.clone());
+                resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+                        9, 9, 9, 9,
+                    ))),
+                ));
+                Ok(resp.to_vec().unwrap())
+            }
+        }
+
+        let mut upstreams: HashMap<String, Arc<dyn DnsUpstream>> = HashMap::new();
+        upstreams.insert(
+            "slow".into(),
+            Arc::new(SlowUpstream {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        let cfg = DnsConfig {
+            enabled: true,
+            min_ttl: 1,
+            max_ttl: 60,
+            stale_while_revalidate_secs: 60,
+            default_upstreams: vec!["slow".into()],
+            ..DnsConfig::default()
+        };
+        let resolver = NebulaDnsResolver::with_upstreams(&cfg, upstreams).unwrap();
+        let past = std::time::Instant::now() - Duration::from_secs(10);
+        resolver.cache().insert_at(
+            "swr.test",
+            RecordType::A.into(),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+            1,
+            past,
+        );
+
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let r = Arc::clone(&resolver);
+            tasks.push(tokio::spawn(async move {
+                r.resolve_v4("swr.test").await.unwrap()
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), vec![Ipv4Addr::new(1, 1, 1, 1)]);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            resolver.resolve_v4("swr.test").await.unwrap(),
+            vec![Ipv4Addr::new(9, 9, 9, 9)]
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_cleans_up_on_error_and_cancellation() {
+        use async_trait::async_trait;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct FlakyUpstream {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl DnsUpstream for FlakyUpstream {
+            fn tag(&self) -> &str {
+                "flaky"
+            }
+            async fn exchange(&self, query_wire: &[u8]) -> nebula_core::Result<Vec<u8>> {
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    return Err(nebula_core::NebulaError::Dns("boom".into()));
+                }
+                let req = Message::from_vec(query_wire).unwrap();
+                let q = req.queries()[0].clone();
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.add_query(q.clone());
+                resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+                        8, 8, 8, 8,
+                    ))),
+                ));
+                Ok(resp.to_vec().unwrap())
+            }
+        }
+
+        let mut upstreams: HashMap<String, Arc<dyn DnsUpstream>> = HashMap::new();
+        upstreams.insert(
+            "flaky".into(),
+            Arc::new(FlakyUpstream {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        let cfg = DnsConfig {
+            enabled: true,
+            default_upstreams: vec!["flaky".into()],
+            ..DnsConfig::default()
+        };
+        let resolver = NebulaDnsResolver::with_upstreams(&cfg, upstreams).unwrap();
+        let r1 = Arc::clone(&resolver);
+        let handle = tokio::spawn(async move { r1.resolve_v4("flaky.test").await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        handle.abort();
+        let _ = handle.await;
+        // Wait for cleanup and ensure subsequent query succeeds cleanly.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let ips = resolver.resolve_v4("flaky.test").await.unwrap();
+        assert_eq!(ips, vec![Ipv4Addr::new(8, 8, 8, 8)]);
     }
 }

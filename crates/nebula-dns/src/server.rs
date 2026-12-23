@@ -172,12 +172,12 @@ pub async fn handle_dns_query(
             .map_err(|e| NebulaError::Dns(format!("encode DNS reply: {e}")));
     }
 
-    // 2. Fake-IP allocation if enabled and not skipped.
+    // 2. Fake-IP allocation if enabled and not skipped by this resolver snapshot.
     let pool = resolver.fake_ip_pool();
-    if pool.is_enabled() && !pool.should_skip(&domain) {
+    if pool.is_enabled() && !resolver.should_skip_fake_ip(&domain) {
         let synthetic = match qtype {
-            RecordType::A => pool.allocate_v4(&domain).map(IpAddr::V4),
-            RecordType::AAAA => pool.allocate_v6(&domain).map(IpAddr::V6),
+            RecordType::A => pool.allocate_v4_unchecked(&domain).map(IpAddr::V4),
+            RecordType::AAAA => pool.allocate_v6_unchecked(&domain).map(IpAddr::V6),
             _ => None,
         };
         if let Some(ip) = synthetic {

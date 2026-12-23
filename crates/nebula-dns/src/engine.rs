@@ -1,10 +1,11 @@
-//! Policy-aware DNS resolver engine with caching, SWR, fallback filtering, and Fake-IP.
+//! Policy-aware DNS resolver engine with caching, deduplicated SWR, Singleflight coalescing,
+//! fallback filtering, and immutable-snapshot Fake-IP skip rules.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use futures::future::select_all;
@@ -13,8 +14,9 @@ use hickory_proto::rr::{Name, RData, RecordType};
 use ipnet::IpNet;
 use nebula_config::{DnsConfig, DnsPolicyRule};
 use nebula_core::{DnsResolver, NebulaError, ResolveStrategy, Result, normalize_domain};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustls::RootCertStore;
+use tokio::sync::Notify;
 
 use crate::cache::{CacheLookup, DnsCache};
 use crate::fakeip::FakeIpPool;
@@ -24,6 +26,52 @@ use crate::upstream::{
 
 /// Callback returning the uppercased ISO country code (e.g., `"CN"`) for an IP address.
 pub type GeoIpLookupFn = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
+
+type InflightResult = std::result::Result<(Vec<IpAddr>, u32), String>;
+
+struct InflightSlot {
+    notify: Notify,
+    result: Mutex<Option<InflightResult>>,
+}
+
+impl InflightSlot {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            result: Mutex::new(None),
+        }
+    }
+
+    fn complete(&self, res: InflightResult) {
+        *self.result.lock() = Some(res);
+        self.notify.notify_waiters();
+    }
+}
+
+struct InflightGuard<'a> {
+    map: &'a Mutex<HashMap<(String, u16), Arc<InflightSlot>>>,
+    key: (String, u16),
+    slot: Arc<InflightSlot>,
+    completed: bool,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn finish(mut self, res: InflightResult) {
+        self.completed = true;
+        self.map.lock().remove(&self.key);
+        self.slot.complete(res);
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.map.lock().remove(&self.key);
+            self.slot
+                .complete(Err("DNS singleflight leader cancelled".to_string()));
+        }
+    }
+}
 
 /// Full async DNS resolver implementing [`nebula_core::DnsResolver`].
 pub struct NebulaDnsResolver {
@@ -41,7 +89,11 @@ pub struct NebulaDnsResolver {
     policies: Vec<DnsPolicyRule>,
     cache: Arc<DnsCache>,
     fake_ip: Arc<FakeIpPool>,
+    /// Snapshot-local Fake-IP skip patterns so hot-reload never mutates a live resolver.
+    fake_ip_skip_domains: Vec<String>,
     fake_ip_persistence_path: Option<PathBuf>,
+    inflight: Mutex<HashMap<(String, u16), Arc<InflightSlot>>>,
+    self_weak: OnceLock<Weak<Self>>,
 }
 
 impl NebulaDnsResolver {
@@ -71,6 +123,26 @@ impl NebulaDnsResolver {
         ipv6_enabled: bool,
         reusable_fake_ip: Option<Arc<FakeIpPool>>,
     ) -> Result<Arc<Self>> {
+        Self::from_config_with_shared(
+            config,
+            custom_roots,
+            geoip_lookup,
+            ipv6_enabled,
+            reusable_fake_ip,
+            None,
+        )
+    }
+
+    /// Builds a resolver optionally reusing a compatible [`FakeIpPool`] and [`DnsCache`]
+    /// without mutating any previous resolver instance.
+    pub fn from_config_with_shared(
+        config: &DnsConfig,
+        custom_roots: Option<RootCertStore>,
+        geoip_lookup: Option<GeoIpLookupFn>,
+        ipv6_enabled: bool,
+        reusable_fake_ip: Option<Arc<FakeIpPool>>,
+        reusable_cache: Option<Arc<DnsCache>>,
+    ) -> Result<Arc<Self>> {
         let outbound_slot: OutboundLookupSlot = Arc::new(RwLock::new(None));
         let mut upstreams = HashMap::new();
         for u in &config.upstreams {
@@ -78,13 +150,14 @@ impl NebulaDnsResolver {
                 build_upstream_with_dialer(u, custom_roots.clone(), Arc::clone(&outbound_slot))?;
             upstreams.insert(u.tag.clone(), built);
         }
-        Self::with_upstreams_and_fake_ip(
+        Self::with_upstreams_shared(
             config,
             upstreams,
             geoip_lookup,
             outbound_slot,
             ipv6_enabled,
             reusable_fake_ip,
+            reusable_cache,
         )
     }
 
@@ -123,10 +196,33 @@ impl NebulaDnsResolver {
         ipv6_enabled: bool,
         reusable_fake_ip: Option<Arc<FakeIpPool>>,
     ) -> Result<Arc<Self>> {
+        Self::with_upstreams_shared(
+            config,
+            upstreams,
+            geoip_lookup,
+            outbound_slot,
+            ipv6_enabled,
+            reusable_fake_ip,
+            None,
+        )
+    }
+
+    /// Builds a resolver with injected upstreams and optional reusable [`FakeIpPool`] / [`DnsCache`].
+    ///
+    /// Never mutates `reusable_fake_ip`'s skip list: each resolver keeps its own immutable
+    /// `fake_ip_skip_domains` snapshot so a failed reload cannot affect live traffic.
+    pub fn with_upstreams_shared(
+        config: &DnsConfig,
+        upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
+        geoip_lookup: Option<GeoIpLookupFn>,
+        outbound_slot: OutboundLookupSlot,
+        ipv6_enabled: bool,
+        reusable_fake_ip: Option<Arc<FakeIpPool>>,
+        reusable_cache: Option<Arc<DnsCache>>,
+    ) -> Result<Arc<Self>> {
         let fake_ip = if let Some(existing) = reusable_fake_ip
             && existing.is_compatible(&config.fake_ip)
         {
-            existing.update_skip_domains(&config.fake_ip.skip_domains);
             existing
         } else {
             let pool = Arc::new(FakeIpPool::new(&config.fake_ip)?);
@@ -138,6 +234,13 @@ impl NebulaDnsResolver {
             }
             pool
         };
+
+        let fake_ip_skip_domains = config
+            .fake_ip
+            .skip_domains
+            .iter()
+            .map(|s| normalize_domain(s))
+            .collect();
 
         let hosts = config
             .hosts
@@ -165,7 +268,16 @@ impl NebulaDnsResolver {
             upstreams.keys().cloned().collect()
         };
 
-        Ok(Arc::new(Self {
+        let cache = reusable_cache.unwrap_or_else(|| {
+            Arc::new(DnsCache::new(
+                config.cache_size,
+                config.min_ttl,
+                config.max_ttl,
+                config.stale_while_revalidate_secs,
+            ))
+        });
+
+        let resolver = Arc::new(Self {
             strategy: config.strategy,
             ipv6_enabled,
             hosts,
@@ -178,20 +290,36 @@ impl NebulaDnsResolver {
             geoip_lookup,
             outbound_slot,
             policies: config.policies.clone(),
-            cache: Arc::new(DnsCache::new(
-                config.cache_size,
-                config.min_ttl,
-                config.max_ttl,
-                config.stale_while_revalidate_secs,
-            )),
+            cache,
             fake_ip,
+            fake_ip_skip_domains,
             fake_ip_persistence_path: config.fake_ip.persistence_path.clone(),
-        }))
+            inflight: Mutex::new(HashMap::new()),
+            self_weak: OnceLock::new(),
+        });
+        let _ = resolver.self_weak.set(Arc::downgrade(&resolver));
+        Ok(resolver)
     }
 
     /// Attaches an outbound/group lookup callback enabling `dialer_proxy` on DNS upstreams.
+    ///
+    /// Should only be called while constructing a new resolver snapshot before publishing it.
     pub fn attach_outbounds(&self, lookup: OutboundLookupFn) {
         *self.outbound_slot.write() = Some(lookup);
+    }
+
+    /// Returns `true` if `domain` is excluded from Fake-IP by this resolver snapshot.
+    pub fn should_skip_fake_ip(&self, domain: &str) -> bool {
+        let norm = normalize_domain(domain);
+        self.fake_ip_skip_domains.iter().any(|pat| {
+            if let Some(suffix) = pat.strip_prefix("*.") {
+                norm == suffix || norm.ends_with(&format!(".{suffix}"))
+            } else if let Some(suffix) = pat.strip_prefix('.') {
+                norm == suffix || norm.ends_with(&format!(".{suffix}"))
+            } else {
+                norm == *pat
+            }
+        })
     }
 
     /// Returns whether IPv6 (`AAAA`) DNS resolution is enabled.
@@ -233,9 +361,36 @@ impl NebulaDnsResolver {
         self.hosts.get(&normalize_domain(host)).cloned()
     }
 
-    /// Resolves records returning `(ips, ttl_secs)` with real cached/upstream TTL.
-    pub async fn resolve_record_with_ttl(
-        self: &Arc<Self>,
+    fn spawn_swr_refresh(&self, domain: String, rtype: RecordType) {
+        let Some(this) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let key = (domain.clone(), rtype.into());
+        let mut inflight = self.inflight.lock();
+        if inflight.contains_key(&key) {
+            return;
+        }
+        let slot = Arc::new(InflightSlot::new());
+        inflight.insert(key.clone(), Arc::clone(&slot));
+        drop(inflight);
+
+        tokio::spawn(async move {
+            let guard = InflightGuard {
+                map: &this.inflight,
+                key,
+                slot,
+                completed: false,
+            };
+            let res = this
+                .query_upstream_and_cache_with_ttl(&domain, rtype)
+                .await
+                .map_err(|e| e.to_string());
+            guard.finish(res);
+        });
+    }
+
+    async fn resolve_with_ttl_inner(
+        &self,
         host: &str,
         rtype: RecordType,
     ) -> Result<(Vec<IpAddr>, u32)> {
@@ -254,17 +409,23 @@ impl NebulaDnsResolver {
                 return Ok((entry.ips, ttl));
             }
             CacheLookup::Stale(entry) => {
-                let this = Arc::clone(self);
-                let host_owned = norm.clone();
-                tokio::spawn(async move {
-                    let _ = this.query_upstream_and_cache(&host_owned, rtype).await;
-                });
+                self.spawn_swr_refresh(norm, rtype);
                 return Ok((entry.ips, 1));
             }
             CacheLookup::Miss => {}
         }
 
-        self.query_upstream_and_cache_with_ttl(&norm, rtype).await
+        self.query_singleflight(&norm, rtype).await
+    }
+
+    /// Resolves records returning `(ips, ttl_secs)` with real cached/upstream TTL,
+    /// Singleflight coalescing on misses, and deduplicated SWR on stale entries.
+    pub async fn resolve_record_with_ttl(
+        self: &Arc<Self>,
+        host: &str,
+        rtype: RecordType,
+    ) -> Result<(Vec<IpAddr>, u32)> {
+        self.resolve_with_ttl_inner(host, rtype).await
     }
 
     async fn resolve_record_type(
@@ -272,18 +433,46 @@ impl NebulaDnsResolver {
         host: &str,
         rtype: RecordType,
     ) -> Result<Vec<IpAddr>> {
-        Ok(self.resolve_record_with_ttl(host, rtype).await?.0)
+        Ok(self.resolve_with_ttl_inner(host, rtype).await?.0)
     }
 
-    async fn query_upstream_and_cache(
+    async fn query_singleflight(
         &self,
         domain: &str,
         rtype: RecordType,
-    ) -> Result<Vec<IpAddr>> {
-        Ok(self
-            .query_upstream_and_cache_with_ttl(domain, rtype)
-            .await?
-            .0)
+    ) -> Result<(Vec<IpAddr>, u32)> {
+        let key = (domain.to_string(), rtype.into());
+        let (slot, is_leader) = {
+            let mut map = self.inflight.lock();
+            if let Some(existing) = map.get(&key) {
+                (Arc::clone(existing), false)
+            } else {
+                let s = Arc::new(InflightSlot::new());
+                map.insert(key.clone(), Arc::clone(&s));
+                (s, true)
+            }
+        };
+
+        if is_leader {
+            let guard = InflightGuard {
+                map: &self.inflight,
+                key,
+                slot,
+                completed: false,
+            };
+            let res = self.query_upstream_and_cache_with_ttl(domain, rtype).await;
+            let shared = res.as_ref().map(Clone::clone).map_err(|e| e.to_string());
+            guard.finish(shared);
+            return res;
+        }
+
+        loop {
+            let notified = slot.notify.notified();
+            if let Some(res) = slot.result.lock().clone() {
+                return res.map_err(NebulaError::Dns);
+            }
+            notified.await;
+        }
     }
 
     async fn query_upstream_and_cache_with_ttl(
@@ -423,33 +612,7 @@ impl DnsResolver for NebulaDnsResolver {
     }
 
     async fn resolve_v4(&self, host: &str) -> Result<Vec<Ipv4Addr>> {
-        let norm = normalize_domain(host);
-        if let Ok(IpAddr::V4(ip)) = norm.parse::<IpAddr>() {
-            return Ok(vec![ip]);
-        }
-        if let Some(ips) = self.hosts.get(&norm) {
-            return Ok(ips
-                .iter()
-                .filter_map(|ip| match ip {
-                    IpAddr::V4(v4) => Some(*v4),
-                    IpAddr::V6(_) => None,
-                })
-                .collect());
-        }
-        let qtype_u16: u16 = RecordType::A.into();
-        if let CacheLookup::Hit(entry) | CacheLookup::Stale(entry) =
-            self.cache.get(&norm, qtype_u16)
-        {
-            return Ok(entry
-                .ips
-                .into_iter()
-                .filter_map(|ip| match ip {
-                    IpAddr::V4(v4) => Some(v4),
-                    IpAddr::V6(_) => None,
-                })
-                .collect());
-        }
-        let ips = self.query_upstream_and_cache(&norm, RecordType::A).await?;
+        let (ips, _) = self.resolve_with_ttl_inner(host, RecordType::A).await?;
         Ok(ips
             .into_iter()
             .filter_map(|ip| match ip {
@@ -460,35 +623,7 @@ impl DnsResolver for NebulaDnsResolver {
     }
 
     async fn resolve_v6(&self, host: &str) -> Result<Vec<Ipv6Addr>> {
-        let norm = normalize_domain(host);
-        if let Ok(IpAddr::V6(ip)) = norm.parse::<IpAddr>() {
-            return Ok(vec![ip]);
-        }
-        if let Some(ips) = self.hosts.get(&norm) {
-            return Ok(ips
-                .iter()
-                .filter_map(|ip| match ip {
-                    IpAddr::V6(v6) => Some(*v6),
-                    IpAddr::V4(_) => None,
-                })
-                .collect());
-        }
-        let qtype_u16: u16 = RecordType::AAAA.into();
-        if let CacheLookup::Hit(entry) | CacheLookup::Stale(entry) =
-            self.cache.get(&norm, qtype_u16)
-        {
-            return Ok(entry
-                .ips
-                .into_iter()
-                .filter_map(|ip| match ip {
-                    IpAddr::V6(v6) => Some(v6),
-                    IpAddr::V4(_) => None,
-                })
-                .collect());
-        }
-        let ips = self
-            .query_upstream_and_cache(&norm, RecordType::AAAA)
-            .await?;
+        let (ips, _) = self.resolve_with_ttl_inner(host, RecordType::AAAA).await?;
         Ok(ips
             .into_iter()
             .filter_map(|ip| match ip {

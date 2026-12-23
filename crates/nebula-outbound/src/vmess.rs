@@ -9,19 +9,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, generic_array::GenericArray};
-use aes_gcm::aead::{Aead, AeadInPlace, Payload};
+use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use chacha20poly1305::ChaCha20Poly1305;
 use md5::{Digest as _, Md5};
 use nebula_config::{TlsConfig, TransportConfig};
 use nebula_core::{
     Host, NebulaError, Outbound, Packet, PacketConn, ProxyStream, Result, SessionMetadata,
-    TargetAddr,
+    TargetAddr, UdpBufPool,
 };
 use nebula_transport::{Dialer, connect_stream};
 use rand::RngCore;
+use ring::aead::{self as ring_aead, Aad, LessSafeKey, Nonce as RingNonce, UnboundKey};
 use sha2::Sha256;
 use sha3::Shake128;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
@@ -417,7 +417,7 @@ struct VmessUdpPacketConn {
 impl PacketConn for VmessUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
         let mut s = self.stream.lock().await;
-        let mut buf = vec![0u8; 65535];
+        let mut buf = UdpBufPool::global().checkout();
         let n = s.read(&mut buf).await?;
         if n == 0 {
             return Err(NebulaError::Closed("VMess UDP stream closed".into()));
@@ -448,8 +448,7 @@ impl PacketConn for VmessUdpPacketConn {
 }
 
 enum VmessAead {
-    Aes128(Box<Aes128Gcm>),
-    ChaCha20(Box<ChaCha20Poly1305>),
+    Key(Box<LessSafeKey>),
     None,
 }
 
@@ -457,11 +456,13 @@ impl VmessAead {
     fn new(cipher: VmessCipher, key: &[u8; 16]) -> Self {
         match cipher {
             VmessCipher::Aes128Gcm => {
-                Self::Aes128(Box::new(Aes128Gcm::new_from_slice(key).unwrap()))
+                let unbound = UnboundKey::new(&ring_aead::AES_128_GCM, key).unwrap();
+                Self::Key(Box::new(LessSafeKey::new(unbound)))
             }
             VmessCipher::ChaCha20Poly1305 => {
                 let k32 = derive_chacha_key(key);
-                Self::ChaCha20(Box::new(ChaCha20Poly1305::new_from_slice(&k32).unwrap()))
+                let unbound = UnboundKey::new(&ring_aead::CHACHA20_POLY1305, &k32).unwrap();
+                Self::Key(Box::new(LessSafeKey::new(unbound)))
             }
             VmessCipher::None => Self::None,
         }
@@ -470,71 +471,49 @@ impl VmessAead {
     fn tag_len(&self) -> usize {
         match self {
             Self::None => 0,
-            _ => TAG_LEN,
+            Self::Key(_) => TAG_LEN,
         }
     }
 
+    #[inline]
     fn encrypt_in_place(
         &self,
         nonce: &[u8; 12],
         data: &mut [u8],
     ) -> io::Result<Option<[u8; TAG_LEN]>> {
-        let n = Nonce::from_slice(nonce);
         match self {
-            Self::Aes128(c) => c
-                .encrypt_in_place_detached(n, b"", data)
-                .map(|t| Some(t.into()))
-                .map_err(|_| io::Error::other("VMess AES-GCM encrypt failed")),
-            Self::ChaCha20(c) => c
-                .encrypt_in_place_detached(n, b"", data)
-                .map(|t| Some(t.into()))
-                .map_err(|_| io::Error::other("VMess ChaCha20 encrypt failed")),
+            Self::Key(k) => k
+                .seal_in_place_separate_tag(
+                    RingNonce::assume_unique_for_key(*nonce),
+                    Aad::empty(),
+                    data,
+                )
+                .map(|t| {
+                    let mut out = [0u8; TAG_LEN];
+                    out.copy_from_slice(t.as_ref());
+                    Some(out)
+                })
+                .map_err(|_| io::Error::other("VMess AEAD encrypt failed")),
             Self::None => Ok(None),
         }
     }
 
+    #[inline]
     fn decrypt_in_place(&self, buf: &mut BytesMut, nonce: &[u8; 12]) -> io::Result<()> {
-        let n = Nonce::from_slice(nonce);
         match self {
-            Self::Aes128(c) => {
+            Self::Key(k) => {
                 if buf.len() < TAG_LEN {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "VMess chunk truncated",
                     ));
                 }
-                let pt_len = buf.len() - TAG_LEN;
-                let tag: [u8; TAG_LEN] = buf[pt_len..].try_into().unwrap();
-                c.decrypt_in_place_detached(
-                    n,
-                    b"",
-                    &mut buf[..pt_len],
-                    aes_gcm::Tag::from_slice(&tag),
-                )
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "VMess AES-GCM decrypt failed")
-                })?;
-                buf.truncate(pt_len);
-                Ok(())
-            }
-            Self::ChaCha20(c) => {
-                if buf.len() < TAG_LEN {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "VMess chunk truncated",
-                    ));
-                }
-                let pt_len = buf.len() - TAG_LEN;
-                let tag: [u8; TAG_LEN] = buf[pt_len..].try_into().unwrap();
-                c.decrypt_in_place_detached(
-                    n,
-                    b"",
-                    &mut buf[..pt_len],
-                    aes_gcm::Tag::from_slice(&tag),
-                )
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "VMess ChaCha20 decrypt failed")
-                })?;
+                let pt_len = k
+                    .open_in_place(RingNonce::assume_unique_for_key(*nonce), Aad::empty(), buf)
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "VMess AEAD decrypt failed")
+                    })?
+                    .len();
                 buf.truncate(pt_len);
                 Ok(())
             }
@@ -638,6 +617,9 @@ impl VmessStream {
             }
             self.pending_chunk_len = None;
         }
+        if self.raw_in.is_empty() && self.raw_in.capacity() > 64 * 1024 {
+            self.raw_in = BytesMut::new();
+        }
         Ok(())
     }
 }
@@ -648,11 +630,18 @@ impl AsyncRead for VmessStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        thread_local! {
+            static VMESS_READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                std::cell::RefCell::new(vec![0u8; 32 * 1024]);
+        }
         loop {
             if !self.plain_in.is_empty() {
                 let n = buf.remaining().min(self.plain_in.len());
                 buf.put_slice(&self.plain_in[..n]);
                 self.plain_in.advance(n);
+                if self.plain_in.is_empty() && self.plain_in.capacity() > 64 * 1024 {
+                    self.plain_in = BytesMut::new();
+                }
                 return Poll::Ready(Ok(()));
             }
             self.drain_incoming()?;
@@ -660,16 +649,24 @@ impl AsyncRead for VmessStream {
                 continue;
             }
 
-            let mut tmp = [0u8; 8192];
-            let mut rbuf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
-                Poll::Ready(Ok(())) => {
-                    let n = rbuf.filled().len();
-                    if n == 0 {
-                        return Poll::Ready(Ok(()));
+            let read_res = VMESS_READ_SCRATCH.with(|cell| {
+                let mut tmp = cell.borrow_mut();
+                let mut rbuf = ReadBuf::new(&mut tmp);
+                match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = rbuf.filled().len();
+                        if n > 0 {
+                            self.raw_in.extend_from_slice(rbuf.filled());
+                        }
+                        Poll::Ready(Ok(n))
                     }
-                    self.raw_in.extend_from_slice(rbuf.filled());
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
                 }
+            });
+            match read_res {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(_)) => continue,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
@@ -755,6 +752,7 @@ impl AsyncWrite for VmessStream {
 mod tests {
     use std::time::Duration;
 
+    use chacha20poly1305::ChaCha20Poly1305;
     use nebula_core::Network;
     use nebula_transport::DirectDialer;
     use tokio::net::TcpListener;

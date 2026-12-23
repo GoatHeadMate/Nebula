@@ -1,12 +1,16 @@
-//! Concurrent LRU DNS cache with TTL clamping and stale-while-revalidate support.
+//! Concurrent LRU DNS cache with TTL clamping, zero-alloc lowercase lookups,
+//! and stale-while-revalidate support.
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
-use nebula_core::normalize_domain;
 use parking_lot::Mutex;
+
+const QTYPE_A: u16 = 1;
+const QTYPE_AAAA: u16 = 28;
 
 /// Cached DNS resolution result.
 #[derive(Debug, Clone)]
@@ -42,9 +46,64 @@ pub enum CacheLookup {
     Miss,
 }
 
-/// Concurrent LRU DNS cache keyed by `(normalized_domain, qtype_u16)`.
+#[derive(Default)]
+struct DomainRecords {
+    a: Option<CachedEntry>,
+    aaaa: Option<CachedEntry>,
+    other: Vec<(u16, CachedEntry)>,
+}
+
+impl DomainRecords {
+    fn get_mut(&mut self, qtype: u16) -> Option<&mut Option<CachedEntry>> {
+        match qtype {
+            QTYPE_A => Some(&mut self.a),
+            QTYPE_AAAA => Some(&mut self.aaaa),
+            _ => None,
+        }
+    }
+
+    fn get_cloned(&self, qtype: u16) -> Option<CachedEntry> {
+        match qtype {
+            QTYPE_A => self.a.clone(),
+            QTYPE_AAAA => self.aaaa.clone(),
+            other => self
+                .other
+                .iter()
+                .find(|(t, _)| *t == other)
+                .map(|(_, e)| e.clone()),
+        }
+    }
+
+    fn remove(&mut self, qtype: u16) {
+        match qtype {
+            QTYPE_A => self.a = None,
+            QTYPE_AAAA => self.aaaa = None,
+            other => self.other.retain(|(t, _)| *t != other),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.a.is_none() && self.aaaa.is_none() && self.other.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.a.is_some()) + usize::from(self.aaaa.is_some()) + self.other.len()
+    }
+}
+
+#[inline]
+fn normalize_domain_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    }
+}
+
+/// Concurrent LRU DNS cache keyed by normalized domain string (zero-alloc on lowercase hits).
 pub struct DnsCache {
-    entries: Mutex<LruCache<(String, u16), CachedEntry>>,
+    entries: Mutex<LruCache<String, DomainRecords>>,
     min_ttl: u32,
     max_ttl: u32,
     swr_window: Duration,
@@ -70,9 +129,9 @@ impl DnsCache {
 
     /// Looks up a domain and record type at a caller-supplied instant (useful for deterministic tests).
     pub fn get_at(&self, domain: &str, qtype: u16, now: Instant) -> CacheLookup {
-        let key = (normalize_domain(domain), qtype);
+        let norm = normalize_domain_cow(domain);
         let mut cache = self.entries.lock();
-        let Some(entry) = cache.get(&key).cloned() else {
+        let Some(entry) = cache.get(norm.as_ref()).and_then(|r| r.get_cloned(qtype)) else {
             return CacheLookup::Miss;
         };
         if now <= entry.expires_at {
@@ -80,7 +139,12 @@ impl DnsCache {
         } else if now <= entry.stale_until {
             CacheLookup::Stale(entry)
         } else {
-            cache.pop(&key);
+            if let Some(rec) = cache.get_mut(norm.as_ref()) {
+                rec.remove(qtype);
+                if rec.is_empty() {
+                    cache.pop(norm.as_ref());
+                }
+            }
             CacheLookup::Miss
         }
     }
@@ -103,16 +167,31 @@ impl DnsCache {
         let ttl = Duration::from_secs(u64::from(clamped));
         let expires_at = now + ttl;
         let stale_until = expires_at + self.swr_window;
-        let key = (normalize_domain(domain), qtype);
-        self.entries.lock().put(
-            key,
-            CachedEntry {
-                ips,
-                ttl,
-                expires_at,
-                stale_until,
-            },
-        );
+        let record = CachedEntry {
+            ips,
+            ttl,
+            expires_at,
+            stale_until,
+        };
+        let norm = normalize_domain_cow(domain);
+        let mut cache = self.entries.lock();
+        if let Some(rec) = cache.get_mut(norm.as_ref()) {
+            if let Some(slot) = rec.get_mut(qtype) {
+                *slot = Some(record);
+            } else if let Some((_, existing)) = rec.other.iter_mut().find(|(t, _)| *t == qtype) {
+                *existing = record;
+            } else {
+                rec.other.push((qtype, record));
+            }
+            return;
+        }
+        let mut rec = DomainRecords::default();
+        if let Some(slot) = rec.get_mut(qtype) {
+            *slot = Some(record);
+        } else {
+            rec.other.push((qtype, record));
+        }
+        cache.put(norm.into_owned(), rec);
     }
 
     /// Clears all cached entries.
@@ -120,9 +199,9 @@ impl DnsCache {
         self.entries.lock().clear();
     }
 
-    /// Returns the number of stored entries.
+    /// Returns the total number of stored `(domain, qtype)` records.
     pub fn len(&self) -> usize {
-        self.entries.lock().len()
+        self.entries.lock().iter().map(|(_, r)| r.len()).sum()
     }
 
     /// Returns `true` if no entries are cached.

@@ -28,7 +28,9 @@ pub use macos::MacosUtunDevice;
 pub use macos::{
     decode_utun_packet, encode_utun_packet, macos_configure_commands, macos_teardown_commands,
 };
-pub use stack::{TunStackConfig, TunStackMetrics, run_tun_stack, run_tun_stack_with_config};
+pub use stack::{
+    TunBufferProfile, TunStackConfig, TunStackMetrics, run_tun_stack, run_tun_stack_with_config,
+};
 #[cfg(target_os = "windows")]
 pub use windows::WindowsWintunDevice;
 pub use windows::{windows_configure_commands, windows_teardown_commands};
@@ -1159,6 +1161,302 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(metrics.udp_dropped_packets.load(Ordering::Acquire) > 0);
+        cancel.cancel();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn tun_half_open_syn_does_not_spawn_handler_and_expires_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        struct CountingHandler(Arc<AtomicUsize>);
+        #[async_trait]
+        impl SessionHandler for CountingHandler {
+            async fn handle_tcp(&self, _s: ProxyStream, _meta: SessionMetadata) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn handle_udp(
+                &self,
+                _c: Box<dyn PacketConn>,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let metrics = Arc::new(TunStackMetrics::new());
+        let cfg = TunStackConfig {
+            half_open_timeout: Duration::from_millis(80),
+            ..TunStackConfig::default()
+        };
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(64);
+        let cancel = CancellationToken::new();
+        let srv = tokio::spawn(run_tun_stack_with_config(
+            "tun-half-open-gc".into(),
+            stack_dev,
+            1500,
+            Arc::new(CountingHandler(Arc::clone(&spawned))),
+            cancel.clone(),
+            cfg,
+            Arc::clone(&metrics),
+        ));
+
+        let checksums = smoltcp::phy::ChecksumCapabilities::default();
+        let tcp_repr = smoltcp::wire::TcpRepr {
+            src_port: 53001,
+            dst_port: 443,
+            control: smoltcp::wire::TcpControl::Syn,
+            seq_number: smoltcp::wire::TcpSeqNumber(42),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip_repr = smoltcp::wire::Ipv4Repr {
+            src_addr: std::net::Ipv4Addr::new(198, 19, 0, 2),
+            dst_addr: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            next_header: smoltcp::wire::IpProtocol::Tcp,
+            payload_len: tcp_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_repr.buffer_len()];
+        let mut ip_pkt = smoltcp::wire::Ipv4Packet::new_unchecked(&mut buf);
+        ip_repr.emit(&mut ip_pkt, &checksums);
+        let mut tcp_pkt = smoltcp::wire::TcpPacket::new_unchecked(ip_pkt.payload_mut());
+        tcp_repr.emit(
+            &mut tcp_pkt,
+            &IpAddress::from(ip_repr.src_addr),
+            &IpAddress::from(ip_repr.dst_addr),
+            &checksums,
+        );
+        client_dev.send_packet(&buf).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(spawned.load(Ordering::SeqCst), 0);
+        assert_eq!(metrics.half_open_tcp_flows.load(Ordering::Acquire), 1);
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(spawned.load(Ordering::SeqCst), 0);
+        assert_eq!(metrics.half_open_tcp_flows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.active_tcp_flows.load(Ordering::Acquire), 0);
+        assert_eq!(
+            metrics.allocated_tcp_buffer_bytes.load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(metrics.expired_half_open_tcp.load(Ordering::Acquire), 1);
+        cancel.cancel();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn tun_byte_budget_pauses_and_resumes_with_metrics() {
+        struct DelayedReader;
+        #[async_trait]
+        impl SessionHandler for DelayedReader {
+            async fn handle_tcp(&self, mut s: ProxyStream, _meta: SessionMetadata) -> Result<()> {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let mut buf = [0u8; 4096];
+                let mut total = 0u32;
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n as u32;
+                }
+                s.write_all(&total.to_be_bytes()).await?;
+                s.shutdown().await?;
+                Ok(())
+            }
+            async fn handle_udp(
+                &self,
+                _c: Box<dyn PacketConn>,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let metrics = Arc::new(TunStackMetrics::new());
+        let cfg = TunStackConfig {
+            base_tcp_socket_buf_bytes: 32 * 1024,
+            max_conn_queue_bytes: 8 * 1024,
+            max_total_queue_bytes: 16 * 1024,
+            chan_cap: 32,
+            ..TunStackConfig::default()
+        };
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(128);
+        let cancel = CancellationToken::new();
+        let srv = tokio::spawn(run_tun_stack_with_config(
+            "tun-byte-budget".into(),
+            stack_dev,
+            1500,
+            Arc::new(DelayedReader),
+            cancel.clone(),
+            cfg,
+            Arc::clone(&metrics),
+        ));
+
+        let mut dev = TestDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::now(),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut tcp = smol_tcp::Socket::new(
+            smol_tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
+            smol_tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
+        );
+        tcp.connect(
+            iface.context(),
+            (IpAddress::v4(93, 184, 216, 34), 80),
+            50450,
+        )
+        .unwrap();
+        let th = sockets.add(tcp);
+
+        let payload = vec![0x33u8; 48 * 1024];
+        let mut sent = 0usize;
+        let mut closed = false;
+        let mut ack = Vec::new();
+        for _ in 0..2000 {
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            let ts = sockets.get_mut::<smol_tcp::Socket>(th);
+            while ts.can_send() && sent < payload.len() {
+                match ts.send_slice(&payload[sent..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sent += n,
+                }
+            }
+            if sent == payload.len() && !closed && ts.send_queue() == 0 {
+                ts.close();
+                closed = true;
+            }
+            if ts.can_recv() {
+                let mut b = [0u8; 16];
+                if let Ok(n) = ts.recv_slice(&mut b) {
+                    ack.extend_from_slice(&b[..n]);
+                }
+            }
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            while let Some(pkt) = dev.tx.pop_front() {
+                client_dev.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(2), client_dev.recv_packet()).await
+            {
+                dev.rx.push_back(pkt);
+            }
+            if ack.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(
+            u32::from_be_bytes(ack.try_into().unwrap()) as usize,
+            payload.len()
+        );
+        assert!(metrics.peak_queued_bytes.load(Ordering::Relaxed) > 0);
+        assert!(metrics.backpressure_events.load(Ordering::Relaxed) > 0);
+        cancel.cancel();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn tun_udp_closed_session_recreates_immediately() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sessions = Arc::new(AtomicUsize::new(0));
+        struct OneShotUdp(Arc<AtomicUsize>);
+        #[async_trait]
+        impl SessionHandler for OneShotUdp {
+            async fn handle_tcp(&self, _s: ProxyStream, _meta: SessionMetadata) -> Result<()> {
+                Ok(())
+            }
+            async fn handle_udp(
+                &self,
+                c: Box<dyn PacketConn>,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                let id = self.0.fetch_add(1, Ordering::SeqCst) as u8 + 1;
+                if let Ok(mut pkt) = c.recv_packet().await {
+                    pkt.src = Some(pkt.dst.clone());
+                    pkt.payload = bytes::Bytes::from(vec![id]);
+                    c.send_packet(pkt).await?;
+                }
+                Ok(())
+            }
+        }
+
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(64);
+        let cancel = CancellationToken::new();
+        let srv = tokio::spawn(run_tun_stack(
+            "tun-udp-recreate".into(),
+            stack_dev,
+            1500,
+            Arc::new(OneShotUdp(Arc::clone(&sessions))),
+            cancel.clone(),
+        ));
+
+        let checksums = smoltcp::phy::ChecksumCapabilities::default();
+        let make_pkt = || {
+            let udp_repr = smoltcp::wire::UdpRepr {
+                src_port: 54000,
+                dst_port: 53,
+            };
+            let payload = [0xAAu8; 4];
+            let ip_repr = smoltcp::wire::Ipv4Repr {
+                src_addr: std::net::Ipv4Addr::new(198, 19, 0, 2),
+                dst_addr: std::net::Ipv4Addr::new(198, 18, 0, 9),
+                next_header: smoltcp::wire::IpProtocol::Udp,
+                payload_len: udp_repr.header_len() + payload.len(),
+                hop_limit: 64,
+            };
+            let mut buf = vec![0u8; ip_repr.buffer_len() + udp_repr.header_len() + payload.len()];
+            let mut ip_pkt = smoltcp::wire::Ipv4Packet::new_unchecked(&mut buf);
+            ip_repr.emit(&mut ip_pkt, &checksums);
+            let mut udp_pkt = smoltcp::wire::UdpPacket::new_unchecked(ip_pkt.payload_mut());
+            udp_repr.emit(
+                &mut udp_pkt,
+                &IpAddress::from(ip_repr.src_addr),
+                &IpAddress::from(ip_repr.dst_addr),
+                payload.len(),
+                |out| out.copy_from_slice(&payload),
+                &checksums,
+            );
+            buf
+        };
+
+        client_dev.send_packet(&make_pkt()).await.unwrap();
+        let r1 = tokio::time::timeout(Duration::from_secs(2), client_dev.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1[r1.len() - 1], 1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        client_dev.send_packet(&make_pkt()).await.unwrap();
+        let r2 = tokio::time::timeout(Duration::from_secs(2), client_dev.recv_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2[r2.len() - 1], 2);
+        assert_eq!(sessions.load(Ordering::SeqCst), 2);
         cancel.cancel();
         let _ = srv.await;
     }

@@ -503,12 +503,21 @@ async fn main() {
         )
         .await;
     }
-    for kb in [32usize, 64, 128, 256] {
+    for kb in [32usize, 64, 128, 256, 512, 1024] {
         run_ab_buffer_case(
             &format!("tun_rtt20ms_{kb}k_4m_mib_s"),
             kb * 1024,
             4 * 1024 * 1024,
             20,
+        )
+        .await;
+    }
+    for kb in [128usize, 256, 512, 1024] {
+        run_ab_buffer_case(
+            &format!("tun_rtt50ms_{kb}k_4m_mib_s"),
+            kb * 1024,
+            4 * 1024 * 1024,
+            50,
         )
         .await;
     }

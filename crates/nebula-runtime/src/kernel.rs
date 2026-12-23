@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -205,6 +206,10 @@ pub struct BoundAddresses {
 pub struct NebulaKernel {
     state: Arc<ArcSwap<RuntimeState>>,
     dns_slot: Arc<ArcSwap<NebulaDnsResolver>>,
+    /// Serializes state swaps between config reload, provider refresh, and geodata update.
+    state_lock: parking_lot::Mutex<()>,
+    /// Monotonically incremented on every config reload / geodata swap to prevent stale refreshes.
+    reload_epoch: AtomicU64,
     provider_stats: Arc<RwLock<HashMap<String, (usize, u64)>>>,
     tracker: Arc<ConnTracker>,
     log_bus: Arc<LogBus>,
@@ -239,6 +244,8 @@ impl NebulaKernel {
         let kernel = Arc::new(Self {
             state: Arc::clone(&shared_state),
             dns_slot: Arc::clone(&dns_slot),
+            state_lock: parking_lot::Mutex::new(()),
+            reload_epoch: AtomicU64::new(0),
             provider_stats: Arc::clone(&provider_stats),
             tracker: Arc::clone(&tracker),
             log_bus: Arc::clone(&log_bus),
@@ -399,6 +406,8 @@ impl NebulaKernel {
         let final_kernel = Arc::new(Self {
             state: Arc::clone(&shared_state),
             dns_slot: Arc::clone(&dns_slot),
+            state_lock: parking_lot::Mutex::new(()),
+            reload_epoch: AtomicU64::new(0),
             provider_stats: Arc::clone(&provider_stats),
             tracker: Arc::clone(&kernel.tracker),
             log_bus: Arc::clone(&kernel.log_bus),
@@ -511,6 +520,7 @@ impl NebulaKernel {
     /// On any error, the previous active state stays completely untouched.
     pub fn reload(&self, new_config: NebulaConfig) -> Result<Vec<String>> {
         let report = new_config.validate()?;
+        let _guard = self.state_lock.lock();
         let prev = self.state();
         let saved_sel = collect_selections(&prev.groups);
         let prev_pool = prev.dns.fake_ip_pool();
@@ -526,6 +536,7 @@ impl NebulaKernel {
         let next_dns = Arc::clone(&next_state.dns);
         self.state.store(Arc::new(next_state));
         self.dns_slot.store(next_dns);
+        self.reload_epoch.fetch_add(1, Ordering::AcqRel);
         self.log_bus
             .publish("INFO", "nebula-runtime", "configuration reloaded");
         Ok(report.warnings)
@@ -991,11 +1002,11 @@ impl ControlPlane for NebulaKernel {
     }
 
     async fn refresh_providers(&self) -> Result<serde_json::Value> {
+        let start_epoch = self.reload_epoch.load(Ordering::Acquire);
         let prev = self.state();
         let cur_cfg = prev.config.clone();
         let prev_mode = prev.router.mode();
         let saved_sel = collect_selections(&prev.groups);
-        let dns_trait: Arc<dyn DnsResolver> = prev.dns.clone();
         let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
 
         let mut extra_outbounds = cur_cfg.outbounds.clone();
@@ -1059,6 +1070,29 @@ impl ControlPlane for NebulaKernel {
             }
         }
 
+        let _guard = self.state_lock.lock();
+        if self.reload_epoch.load(Ordering::Acquire) != start_epoch {
+            return Ok(serde_json::json!({
+                "refreshed": false,
+                "reason": "superseded_by_reload",
+            }));
+        }
+
+        let (geoip, geosite) = load_geodata(&cur_cfg);
+        let geoip_fn: Option<GeoIpLookupFn> = geoip.as_ref().map(|db| {
+            let db_c = Arc::clone(db);
+            Arc::new(move |ip| db_c.lookup_country(ip)) as GeoIpLookupFn
+        });
+        let next_dns = NebulaDnsResolver::from_config_with_shared(
+            &cur_cfg.dns,
+            None,
+            geoip_fn,
+            cur_cfg.kernel.ipv6,
+            Some(prev.dns.fake_ip_pool()),
+            Some(prev.dns.cache()),
+        )?;
+        let dns_trait: Arc<dyn DnsResolver> = next_dns.clone();
+
         let late_slot: OutboundMapSlot = Arc::new(RwLock::new(std::sync::Weak::new()));
         let mut out_registry = OutboundRegistry::build_with_late_slot(
             &extra_outbounds,
@@ -1069,25 +1103,27 @@ impl ControlPlane for NebulaKernel {
         let groups = build_groups(&groups_cfg, out_registry.as_map_mut())?;
         apply_saved_selections(&groups, &saved_sel);
         let outbounds = Arc::new(out_registry.into_map());
-        let weak_for_late = Arc::downgrade(&outbounds);
-        let weak_for_dns = Arc::downgrade(&outbounds);
-        *late_slot.write() = weak_for_late;
-        prev.dns.attach_outbounds(Arc::new(move |tag: &str| {
-            weak_for_dns.upgrade().and_then(|map| map.get(tag).cloned())
-        }));
-        let (geoip, geosite) = load_geodata(&cur_cfg);
         let router = CompiledRouter::compile(&cur_cfg, rule_sets, geoip, geosite)?;
         router.set_mode(prev_mode);
 
+        // Attach Weak outbound references only on the new resolver snapshot after all builds succeed.
+        let weak_for_late = Arc::downgrade(&outbounds);
+        let weak_for_dns = Arc::downgrade(&outbounds);
+        *late_slot.write() = weak_for_late;
+        next_dns.attach_outbounds(Arc::new(move |tag: &str| {
+            weak_for_dns.upgrade().and_then(|map| map.get(tag).cloned())
+        }));
+
         let next = RuntimeState {
             config: cur_cfg,
-            dns: Arc::clone(&prev.dns),
+            dns: Arc::clone(&next_dns),
             sniffer: Sniffer::new(prev.config.sniffer.clone()),
             router,
             outbounds,
             groups,
         };
         self.state.store(Arc::new(next));
+        self.dns_slot.store(next_dns);
         self.log_bus.publish(
             "INFO",
             "provider",
@@ -1111,6 +1147,8 @@ impl ControlPlane for NebulaKernel {
             .unwrap_or_else(|| std::path::PathBuf::from("geodata"));
         let summary = nebula_provider::update_geodata(&geo_dir, &cfg.kernel.geodata).await?;
         if summary.geoip_updated || summary.geosite_updated {
+            let _guard = self.state_lock.lock();
+            let prev = self.state();
             let prev_mode = prev.router.mode();
             let saved_sel = collect_selections(&prev.groups);
             cfg.kernel.geodata_dir = Some(geo_dir);
@@ -1128,6 +1166,7 @@ impl ControlPlane for NebulaKernel {
             let next_dns = Arc::clone(&next_state.dns);
             self.state.store(Arc::new(next_state));
             self.dns_slot.store(next_dns);
+            self.reload_epoch.fetch_add(1, Ordering::AcqRel);
             self.log_bus.publish(
                 "INFO",
                 "geodata",
@@ -1366,5 +1405,96 @@ members = ["direct"]
             }
             kernel.shutdown();
         }
+    }
+
+    #[tokio::test]
+    async fn failed_reload_does_not_mutate_live_fake_ip_skip_domains() {
+        let mut cfg = NebulaConfig::default();
+        cfg.api.enabled = false;
+        cfg.dns.enabled = true;
+        cfg.dns.listen = Some("127.0.0.1:0".parse().unwrap());
+        cfg.dns.fake_ip.enabled = true;
+        cfg.dns.fake_ip.pool_size = 1024;
+        cfg.dns.fake_ip.skip_domains = vec!["keep-skip.test".into()];
+
+        let kernel = NebulaKernel::start(cfg.clone()).await.unwrap();
+        let before_dns = Arc::clone(&kernel.state().dns);
+        assert!(before_dns.should_skip_fake_ip("keep-skip.test"));
+        assert!(!before_dns.should_skip_fake_ip("should-fake.test"));
+
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.dns.fake_ip.skip_domains = vec!["should-fake.test".into()];
+        bad_cfg.rules.push(nebula_config::RuleConfig {
+            matcher: nebula_config::RuleMatcher::DomainRegex("[invalid".into()),
+            action: RuleAction::Direct,
+            no_resolve: false,
+            comment: None,
+        });
+        assert!(kernel.reload(bad_cfg).is_err());
+
+        let after_dns = Arc::clone(&kernel.state().dns);
+        assert!(Arc::ptr_eq(&before_dns, &after_dns));
+        assert!(after_dns.should_skip_fake_ip("keep-skip.test"));
+        assert!(!after_dns.should_skip_fake_ip("should-fake.test"));
+        kernel.shutdown();
+    }
+
+    #[tokio::test]
+    async fn failed_provider_refresh_does_not_mutate_live_state() {
+        let mut cfg = NebulaConfig::default();
+        cfg.api.enabled = false;
+        cfg.dns.enabled = false;
+        cfg.providers.rules.push(nebula_config::RuleProviderConfig {
+            tag: "missing-rs".into(),
+            behavior: nebula_config::RuleSetBehavior::Domain,
+            format: RuleSetFormat::Text,
+            source: "/nonexistent/nebula-missing-ruleset.txt".into(),
+            path: Some(std::path::PathBuf::from(
+                "/nonexistent/nebula-missing-ruleset.txt",
+            )),
+            interval_secs: 3600,
+        });
+        cfg.rules.push(nebula_config::RuleConfig {
+            matcher: nebula_config::RuleMatcher::DomainRegex("[broken".into()),
+            action: RuleAction::Direct,
+            no_resolve: false,
+            comment: None,
+        });
+        // Start with valid config first, then inject invalid rule directly into a state snapshot
+        // by asserting refresh_providers leaves live `state` and `dns` pointers untouched on error.
+        let mut ok_cfg = NebulaConfig::default();
+        ok_cfg.api.enabled = false;
+        ok_cfg.dns.enabled = false;
+        ok_cfg.rules.push(nebula_config::RuleConfig {
+            matcher: nebula_config::RuleMatcher::DomainSuffix("ok.test".into()),
+            action: RuleAction::Direct,
+            no_resolve: false,
+            comment: None,
+        });
+        let kernel = NebulaKernel::start(ok_cfg).await.unwrap();
+        let before = kernel.state();
+        let before_dns = Arc::clone(&before.dns);
+        // Simulate corrupted state rule config requiring recompile failure inside refresh_providers.
+        let mut bad_state_cfg = before.config.clone();
+        bad_state_cfg.rules.push(nebula_config::RuleConfig {
+            matcher: nebula_config::RuleMatcher::DomainRegex("[broken".into()),
+            action: RuleAction::Direct,
+            no_resolve: false,
+            comment: None,
+        });
+        let bad_state = RuntimeState {
+            config: bad_state_cfg,
+            dns: Arc::clone(&before.dns),
+            sniffer: Sniffer::new(before.config.sniffer.clone()),
+            router: CompiledRouter::compile(&before.config, HashMap::new(), None, None).unwrap(),
+            outbounds: Arc::clone(&before.outbounds),
+            groups: before.groups.clone(),
+        };
+        kernel.state.store(Arc::new(bad_state));
+        let cur = kernel.state();
+        assert!(kernel.refresh_providers().await.is_err());
+        assert!(Arc::ptr_eq(&cur, &kernel.state()));
+        assert!(Arc::ptr_eq(&before_dns, &kernel.state().dns));
+        kernel.shutdown();
     }
 }

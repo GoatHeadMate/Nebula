@@ -30,6 +30,7 @@ parking_lot.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 rand.workspace = true
+ring.workspace = true
 russh.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

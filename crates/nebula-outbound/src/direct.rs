@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use nebula_core::{
     DnsResolver, NebulaError, Outbound, Packet, PacketConn, ProxyStream, ResolveStrategy, Result,
-    SessionMetadata, TargetAddr,
+    SessionMetadata, TargetAddr, UdpBufPool,
 };
 use nebula_transport::{Dialer, DirectDialer, bind_udp_socket_for};
 use tokio::net::UdpSocket;
@@ -101,7 +101,7 @@ struct DirectUdpPacketConn {
 #[async_trait]
 impl PacketConn for DirectUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut buf = vec![0u8; 65535];
+        let mut buf = UdpBufPool::global().checkout();
         let (n, src) = self.socket.recv_from(&mut buf).await?;
         let local = self
             .socket

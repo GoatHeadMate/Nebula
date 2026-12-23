@@ -8,6 +8,7 @@ pub mod metadata;
 pub mod stream;
 pub mod tracker;
 pub mod traits;
+pub mod udp_pool;
 
 pub use address::{Host, Network, TargetAddr, normalize_domain};
 pub use error::{NebulaError, Result};
@@ -22,6 +23,7 @@ pub use tracker::{
     ConnEvent, ConnTracker, ConnectionSnapshot, TrackedConnection, TrafficSnapshot, TrafficStats,
 };
 pub use traits::{DnsResolver, Inbound, Outbound};
+pub use udp_pool::{PooledUdpBuf, UDP_MAX_PACKET_SIZE, UdpBufPool, UdpMetrics};
 
 #[cfg(test)]
 mod tests {
@@ -444,5 +446,26 @@ mod tests {
         assert_eq!(down, expected);
         assert_eq!(received, expected);
         assert_eq!(&tail, b"END!");
+    }
+
+    #[test]
+    fn udp_buf_pool_reuses_buffers_in_steady_state() {
+        let pool = UdpBufPool::new(4);
+        for _ in 0..1000 {
+            let mut buf = pool.checkout();
+            buf[0] = 0x42;
+            assert_eq!(buf.len(), UDP_MAX_PACKET_SIZE);
+        }
+        assert_eq!(pool.allocations(), 1);
+        assert_eq!(pool.reuses(), 999);
+        assert_eq!(pool.cached_len(), 1);
+
+        let metrics = UdpMetrics::new();
+        metrics.record_latency_us(100);
+        metrics.record_latency_us(140);
+        metrics.record_drop();
+        let (pkts, drops, min_u, max_u, jitter_u) = metrics.snapshot();
+        assert_eq!((pkts, drops, min_u, max_u), (2, 1, 100, 140));
+        assert!(jitter_u > 0);
     }
 }

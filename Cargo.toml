@@ -85,6 +85,7 @@ hyper-util = { version = "0.1", features = ["tokio", "http1", "http2"] }
 http-body-util = "0.1"
 rand = "0.8"
 rcgen = "0.13"
+ring = "0.17"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 nebula-core = { path = "crates/nebula-core" }

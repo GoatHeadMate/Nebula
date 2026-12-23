@@ -10,6 +10,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use nebula_config::TlsConfig;
 use nebula_core::{
     NebulaError, Outbound, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
+    UdpBufPool,
 };
 use nebula_transport::{Dialer, bind_udp_socket_for, wrap_tls};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -192,7 +193,7 @@ struct Socks5UdpPacketConn {
 #[async_trait]
 impl PacketConn for Socks5UdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut buf = vec![0u8; 65535];
+        let mut buf = UdpBufPool::global().checkout();
         let n = self.socket.recv(&mut buf).await?;
         if n < 4 {
             return Err(NebulaError::Protocol("truncated SOCKS5 UDP packet".into()));

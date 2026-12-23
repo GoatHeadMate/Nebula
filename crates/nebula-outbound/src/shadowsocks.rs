@@ -10,19 +10,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, generic_array::GenericArray};
 use aes::{Aes128, Aes256};
-use aes_gcm::aead::{Aead, AeadInPlace};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce};
 use async_trait::async_trait;
 use base64::Engine;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
 use hkdf::Hkdf;
 use md5::{Digest as _, Md5};
 use nebula_core::{
     NebulaError, Outbound, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
+    UdpBufPool,
 };
 use nebula_transport::{Dialer, bind_udp_socket_for};
 use rand::RngCore;
+use ring::aead::{self as ring_aead, Aad, LessSafeKey, Nonce as RingNonce, UnboundKey};
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
@@ -128,77 +128,76 @@ fn derive_subkey(cipher: SsCipher, master_key: &[u8], salt: &[u8]) -> Result<Vec
     }
 }
 
-enum AeadBox {
-    Aes128(Box<Aes128Gcm>),
-    Aes256(Box<Aes256Gcm>),
-    ChaCha20(Box<ChaCha20Poly1305>),
+struct AeadBox {
+    key: LessSafeKey,
 }
 
 impl AeadBox {
     fn new(cipher: SsCipher, key: &[u8]) -> Result<Self> {
-        match cipher {
-            SsCipher::Aes128Gcm | SsCipher::Ss2022Aes128Gcm => Ok(Self::Aes128(Box::new(
-                Aes128Gcm::new_from_slice(key)
-                    .map_err(|_| NebulaError::Config("invalid AES-128 key length".into()))?,
-            ))),
-            SsCipher::Aes256Gcm | SsCipher::Ss2022Aes256Gcm => Ok(Self::Aes256(Box::new(
-                Aes256Gcm::new_from_slice(key)
-                    .map_err(|_| NebulaError::Config("invalid AES-256 key length".into()))?,
-            ))),
+        let alg = match cipher {
+            SsCipher::Aes128Gcm | SsCipher::Ss2022Aes128Gcm => &ring_aead::AES_128_GCM,
+            SsCipher::Aes256Gcm | SsCipher::Ss2022Aes256Gcm => &ring_aead::AES_256_GCM,
             SsCipher::ChaCha20Poly1305 | SsCipher::Ss2022ChaCha20Poly1305 => {
-                Ok(Self::ChaCha20(Box::new(
-                    ChaCha20Poly1305::new_from_slice(key)
-                        .map_err(|_| NebulaError::Config("invalid ChaCha20 key length".into()))?,
-                )))
+                &ring_aead::CHACHA20_POLY1305
             }
-        }
+        };
+        let unbound = UnboundKey::new(alg, key)
+            .map_err(|_| NebulaError::Config("invalid Shadowsocks AEAD key length".into()))?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+        })
     }
 
     fn encrypt(&self, nonce: &[u8; 12], plaintext: &[u8]) -> Result<Vec<u8>> {
-        let n = Nonce::from_slice(nonce);
-        match self {
-            Self::Aes128(c) => c.encrypt(n, plaintext),
-            Self::Aes256(c) => c.encrypt(n, plaintext),
-            Self::ChaCha20(c) => c.encrypt(n, plaintext),
-        }
-        .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD encrypt failed".into()))
+        let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
+        out.extend_from_slice(plaintext);
+        self.key
+            .seal_in_place_append_tag(
+                RingNonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                &mut out,
+            )
+            .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD encrypt failed".into()))?;
+        Ok(out)
     }
 
     fn decrypt(&self, nonce: &[u8; 12], ciphertext: &[u8]) -> Result<Vec<u8>> {
-        let n = Nonce::from_slice(nonce);
-        match self {
-            Self::Aes128(c) => c.decrypt(n, ciphertext),
-            Self::Aes256(c) => c.decrypt(n, ciphertext),
-            Self::ChaCha20(c) => c.decrypt(n, ciphertext),
-        }
-        .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD decrypt failed".into()))
+        let mut buf = ciphertext.to_vec();
+        let pt_len = self
+            .key
+            .open_in_place(
+                RingNonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                &mut buf,
+            )
+            .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD decrypt failed".into()))?
+            .len();
+        buf.truncate(pt_len);
+        Ok(buf)
     }
 
+    #[inline]
     fn encrypt_in_place(&self, nonce: &[u8; 12], buf: &mut [u8]) -> Result<[u8; TAG_LEN]> {
-        let n = Nonce::from_slice(nonce);
-        let tag = match self {
-            Self::Aes128(c) => c.encrypt_in_place_detached(n, b"", buf),
-            Self::Aes256(c) => c.encrypt_in_place_detached(n, b"", buf),
-            Self::ChaCha20(c) => c.encrypt_in_place_detached(n, b"", buf),
-        }
-        .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD encrypt failed".into()))?;
-        Ok(tag.into())
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(RingNonce::assume_unique_for_key(*nonce), Aad::empty(), buf)
+            .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD encrypt failed".into()))?;
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(tag.as_ref());
+        Ok(out)
     }
 
-    fn decrypt_in_place(
-        &self,
-        nonce: &[u8; 12],
-        buf: &mut [u8],
-        tag: &[u8; TAG_LEN],
-    ) -> Result<()> {
-        let n = Nonce::from_slice(nonce);
-        let t = aes_gcm::Tag::from_slice(tag);
-        match self {
-            Self::Aes128(c) => c.decrypt_in_place_detached(n, b"", buf, t),
-            Self::Aes256(c) => c.decrypt_in_place_detached(n, b"", buf, t),
-            Self::ChaCha20(c) => c.decrypt_in_place_detached(n, b"", buf, t),
-        }
-        .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD decrypt failed".into()))
+    #[inline]
+    fn decrypt_in_place_with_tag(&self, nonce: &[u8; 12], ct_and_tag: &mut [u8]) -> Result<usize> {
+        let pt = self
+            .key
+            .open_in_place(
+                RingNonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                ct_and_tag,
+            )
+            .map_err(|_| NebulaError::Protocol("Shadowsocks AEAD decrypt failed".into()))?;
+        Ok(pt.len())
     }
 }
 
@@ -488,8 +487,7 @@ impl SsTcpStream {
                         break;
                     }
                     let mut ct_len = self.raw_in.split_to(2 + TAG_LEN);
-                    let len_tag: [u8; TAG_LEN] = ct_len[2..2 + TAG_LEN].try_into().unwrap();
-                    aead.decrypt_in_place(&self.read_nonce, &mut ct_len[..2], &len_tag)
+                    aead.decrypt_in_place_with_tag(&self.read_nonce, &mut ct_len)
                         .map_err(|_| {
                             io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -506,9 +504,7 @@ impl SsTcpStream {
                 break;
             }
             let mut ct_body = self.raw_in.split_to(chunk_len + TAG_LEN);
-            let body_tag: [u8; TAG_LEN] =
-                ct_body[chunk_len..chunk_len + TAG_LEN].try_into().unwrap();
-            aead.decrypt_in_place(&self.read_nonce, &mut ct_body[..chunk_len], &body_tag)
+            aead.decrypt_in_place_with_tag(&self.read_nonce, &mut ct_body)
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "SS chunk body decrypt failed")
                 })?;
@@ -521,6 +517,9 @@ impl SsTcpStream {
             }
             self.pending_chunk_len = None;
         }
+        if self.raw_in.is_empty() && self.raw_in.capacity() > 64 * 1024 {
+            self.raw_in = BytesMut::new();
+        }
         Ok(())
     }
 }
@@ -531,11 +530,18 @@ impl AsyncRead for SsTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        thread_local! {
+            static SS_READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                std::cell::RefCell::new(vec![0u8; 32 * 1024]);
+        }
         loop {
             if !self.plain_in.is_empty() {
                 let n = buf.remaining().min(self.plain_in.len());
                 buf.put_slice(&self.plain_in[..n]);
                 self.plain_in.advance(n);
+                if self.plain_in.is_empty() && self.plain_in.capacity() > 64 * 1024 {
+                    self.plain_in = BytesMut::new();
+                }
                 return Poll::Ready(Ok(()));
             }
             self.drain_incoming()?;
@@ -543,16 +549,24 @@ impl AsyncRead for SsTcpStream {
                 continue;
             }
 
-            let mut tmp = [0u8; 8192];
-            let mut rbuf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
-                Poll::Ready(Ok(())) => {
-                    let n = rbuf.filled().len();
-                    if n == 0 {
-                        return Poll::Ready(Ok(()));
+            let read_res = SS_READ_SCRATCH.with(|cell| {
+                let mut tmp = cell.borrow_mut();
+                let mut rbuf = ReadBuf::new(&mut tmp);
+                match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = rbuf.filled().len();
+                        if n > 0 {
+                            self.raw_in.extend_from_slice(rbuf.filled());
+                        }
+                        Poll::Ready(Ok(n))
                     }
-                    self.raw_in.extend_from_slice(rbuf.filled());
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
                 }
+            });
+            match read_res {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(_)) => continue,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
@@ -652,7 +666,7 @@ struct SsUdpPacketConn {
 #[async_trait]
 impl PacketConn for SsUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut buf = vec![0u8; 65535];
+        let mut buf = UdpBufPool::global().checkout();
         let n = self.socket.recv(&mut buf).await?;
         let data = &buf[..n];
 

@@ -35,6 +35,29 @@ const RX_BATCH_SIZE: usize = 64;
 const IDLE_SLEEP: Duration = Duration::from_secs(3600);
 const MIN_TCP_SOCKET_BUF: usize = 16 * 1024;
 const MID_TCP_SOCKET_BUF: usize = 32 * 1024;
+const HALF_OPEN_TCP_SOCKET_BUF: usize = 16 * 1024;
+
+/// Preset buffer sizing tiers for the userspace TUN stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunBufferProfile {
+    /// Prioritizes minimal RAM usage (64 KiB base per direction).
+    LowMemory,
+    /// Balanced throughput and concurrency (128 KiB base per direction).
+    Balanced,
+    /// Prioritizes high-BDP single-flow throughput (512 KiB base per direction).
+    HighBdp,
+}
+
+impl TunBufferProfile {
+    /// Returns the preferred per-direction TCP socket buffer size under low concurrency.
+    pub const fn base_socket_buf_bytes(self) -> usize {
+        match self {
+            Self::LowMemory => 64 * 1024,
+            Self::Balanced => 128 * 1024,
+            Self::HighBdp => 512 * 1024,
+        }
+    }
+}
 
 /// Resource limits and buffer sizing policy for [`run_tun_stack_with_config`].
 #[derive(Debug, Clone, Copy)]
@@ -43,18 +66,37 @@ pub struct TunStackConfig {
     pub max_buffer_budget_bytes: usize,
     /// Preferred per-direction TCP socket buffer size under low concurrency.
     pub base_tcp_socket_buf_bytes: usize,
+    /// Global byte budget covering queued channel payloads and `pending_tx` buffers.
+    pub max_total_queue_bytes: usize,
+    /// Per-connection byte budget covering queued channel payloads and `pending_tx`.
+    pub max_conn_queue_bytes: usize,
     /// Maximum number of concurrent half-open (`Listen`/`SynReceived`) TCP flows.
     pub max_half_open_tcp: usize,
+    /// Maximum time a half-open flow may wait for handshake completion before reaping.
+    pub half_open_timeout: Duration,
     /// Per-connection internal channel capacity between the stack and session handler.
     pub chan_cap: usize,
+}
+
+impl TunStackConfig {
+    /// Constructs a configuration starting from the given [`TunBufferProfile`].
+    pub fn with_profile(profile: TunBufferProfile) -> Self {
+        Self {
+            base_tcp_socket_buf_bytes: profile.base_socket_buf_bytes(),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for TunStackConfig {
     fn default() -> Self {
         Self {
             max_buffer_budget_bytes: 128 * 1024 * 1024,
-            base_tcp_socket_buf_bytes: 128 * 1024,
+            base_tcp_socket_buf_bytes: TunBufferProfile::Balanced.base_socket_buf_bytes(),
+            max_total_queue_bytes: 64 * 1024 * 1024,
+            max_conn_queue_bytes: 512 * 1024,
             max_half_open_tcp: 512,
+            half_open_timeout: Duration::from_secs(10),
             chan_cap: 32,
         }
     }
@@ -69,6 +111,18 @@ pub struct TunStackMetrics {
     pub active_tcp_flows: AtomicUsize,
     /// Number of TCP flows still in `Listen` or `SynReceived`.
     pub half_open_tcp_flows: AtomicUsize,
+    /// Number of established TCP flows whose session handler has been spawned.
+    pub established_tcp_flows: AtomicUsize,
+    /// Number of TCP flows in closing/teardown states (`FinWait*`, `Closing`, `LastAck`, `TimeWait`).
+    pub closing_tcp_flows: AtomicUsize,
+    /// Count of half-open TCP flows reaped due to `half_open_timeout`.
+    pub expired_half_open_tcp: AtomicU64,
+    /// Current bytes held in internal TUN channels and `pending_tx` buffers.
+    pub queued_bytes: AtomicUsize,
+    /// High-water mark of `queued_bytes`.
+    pub peak_queued_bytes: AtomicUsize,
+    /// Count of times RX draining paused due to channel or byte-budget backpressure.
+    pub backpressure_events: AtomicU64,
     /// Count of SYNs dropped due to global buffer budget exhaustion.
     pub rejected_syn_budget: AtomicU64,
     /// Count of SYNs dropped due to half-open connection limit.
@@ -82,6 +136,41 @@ impl TunStackMetrics {
     pub fn new() -> Self {
         Self::default()
     }
+
+    #[inline]
+    fn add_queued(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let now = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        let mut peak = self.peak_queued_bytes.load(Ordering::Relaxed);
+        while now > peak {
+            match self.peak_queued_bytes.compare_exchange_weak(
+                peak,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn sub_queued(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlowPhase {
+    HalfOpen,
+    Established,
+    Closing,
 }
 
 #[inline]
@@ -93,7 +182,7 @@ fn choose_socket_buf(cfg: &TunStackConfig, allocated: usize) -> Option<usize> {
     } else if allocated * 8 < budget * 7 {
         base.min(MID_TCP_SOCKET_BUF)
     } else {
-        base.min(MIN_TCP_SOCKET_BUF)
+        base.min(HALF_OPEN_TCP_SOCKET_BUF)
     };
     let pair_bytes = desired.saturating_mul(2);
     if allocated.saturating_add(pair_bytes) <= budget {
@@ -196,19 +285,111 @@ enum TxMsg {
 
 struct AcceptedTcpBridge {
     handle: SocketHandle,
-    from_handler: mpsc::Receiver<TxMsg>,
+    from_handler: Option<mpsc::Receiver<TxMsg>>,
     to_handler: Option<mpsc::Sender<Bytes>>,
     pending_tx: BytesMut,
     max_pending_tx: usize,
     sock_buf_bytes: usize,
-    counted_half_open: bool,
+    phase: FlowPhase,
+    created_at: Instant,
+    handler_spawned: bool,
     src_addr: SocketAddr,
     dst_addr: SocketAddr,
     handler_shutdown: bool,
+    conn_queued: Arc<AtomicUsize>,
     tx_queued: Arc<AtomicBool>,
     rx_queued: Arc<AtomicBool>,
     rx_backpressure: Arc<AtomicBool>,
     visited_gen: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_bridge_handler(
+    id: usize,
+    bridge: &mut AcceptedTcpBridge,
+    tag_shared: &Arc<str>,
+    handler: &Arc<dyn SessionHandler>,
+    stack_cfg: &TunStackConfig,
+    metrics: &Arc<TunStackMetrics>,
+    ready_tx: &Arc<std::sync::Mutex<Vec<usize>>>,
+    ready_rx: &Arc<std::sync::Mutex<Vec<usize>>>,
+    io_notify: &Arc<tokio::sync::Notify>,
+) {
+    if bridge.handler_spawned {
+        return;
+    }
+    let chan_cap = stack_cfg.chan_cap.max(4);
+    let (app_tx, app_from) = mpsc::channel(chan_cap);
+    let (to_app, app_rx) = mpsc::channel(chan_cap);
+    bridge.from_handler = Some(app_from);
+    bridge.to_handler = Some(to_app);
+    bridge.handler_spawned = true;
+
+    let stream: ProxyStream = Box::new(TunChannelStream {
+        bridge_id: id,
+        tx: app_tx,
+        rx: app_rx,
+        ready_tx: Arc::clone(ready_tx),
+        ready_rx: Arc::clone(ready_rx),
+        tx_queued: Arc::clone(&bridge.tx_queued),
+        rx_queued: Arc::clone(&bridge.rx_queued),
+        rx_backpressure: Arc::clone(&bridge.rx_backpressure),
+        conn_queued: Arc::clone(&bridge.conn_queued),
+        metrics: Arc::clone(metrics),
+        io_notify: Arc::clone(io_notify),
+        read_buf: Bytes::new(),
+        reserve_fut: std::sync::Mutex::new(None),
+        shutdown_sent: false,
+    });
+    let meta = SessionMetadata::new(
+        Arc::clone(tag_shared),
+        "tun",
+        Network::Tcp,
+        bridge.src_addr,
+        TargetAddr::from_socket_addr(bridge.dst_addr),
+    );
+    let h = Arc::clone(handler);
+    tokio::spawn(async move {
+        let _ = h.handle_tcp(stream, meta).await;
+    });
+}
+
+fn transition_phase(
+    bridge: &mut AcceptedTcpBridge,
+    state: smol_tcp::State,
+    metrics: &TunStackMetrics,
+) {
+    match (bridge.phase, state) {
+        (FlowPhase::HalfOpen, smol_tcp::State::Listen | smol_tcp::State::SynReceived) => {}
+        (FlowPhase::HalfOpen, smol_tcp::State::Established | smol_tcp::State::CloseWait) => {
+            bridge.phase = FlowPhase::Established;
+            metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+            metrics
+                .established_tcp_flows
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        (FlowPhase::HalfOpen, _) => {
+            bridge.phase = FlowPhase::Closing;
+            metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+            metrics.closing_tcp_flows.fetch_add(1, Ordering::Relaxed);
+        }
+        (
+            FlowPhase::Established,
+            smol_tcp::State::FinWait1
+            | smol_tcp::State::FinWait2
+            | smol_tcp::State::Closing
+            | smol_tcp::State::LastAck
+            | smol_tcp::State::TimeWait
+            | smol_tcp::State::Closed,
+        ) => {
+            bridge.phase = FlowPhase::Closing;
+            metrics
+                .established_tcp_flows
+                .fetch_sub(1, Ordering::Relaxed);
+            metrics.closing_tcp_flows.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
 }
 
 /// Runs the userspace `any_ip` TCP/UDP TUN stack over `transport` until `cancel` triggers.
@@ -284,12 +465,18 @@ pub async fn run_tun_stack_with_config(
 
     let mut smol_timer = std::pin::pin!(tokio::time::sleep(IDLE_SLEEP));
     let mut smol_timer_armed = false;
-    let mut udp_gc_tick = tokio::time::interval(Duration::from_secs(10));
+    let gc_period = stack_cfg
+        .half_open_timeout
+        .min(Duration::from_secs(1))
+        .max(Duration::from_millis(20));
+    let mut gc_tick = tokio::time::interval(gc_period);
+    let mut last_udp_gc = Instant::now();
     const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
         rx_batch.clear();
         let mut timer_fired = false;
+        let mut gc_fired = false;
 
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -297,11 +484,8 @@ pub async fn run_tun_stack_with_config(
             _ = &mut smol_timer, if smol_timer_armed => {
                 timer_fired = true;
             }
-            _ = udp_gc_tick.tick() => {
-                let now = Instant::now();
-                udp_sessions.retain(|_, (tx, last_seen)| {
-                    !tx.is_closed() && now.duration_since(*last_seen) < UDP_IDLE_TIMEOUT
-                });
+            _ = gc_tick.tick() => {
+                gc_fired = true;
             }
             pkt_res = transport.recv_packets(&mut rx_batch, RX_BATCH_SIZE) => {
                 if pkt_res.is_err() {
@@ -337,7 +521,44 @@ pub async fn run_tun_stack_with_config(
             if let Some((src, dst, payload)) = parse_udp_packet(&pkt) {
                 let now = Instant::now();
                 let key = (src, dst);
-                let entry = udp_sessions.entry(key).or_insert_with(|| {
+                let packet = Packet {
+                    src: Some(TargetAddr::from_socket_addr(src)),
+                    dst: TargetAddr::from_socket_addr(dst),
+                    payload: Bytes::from(payload),
+                };
+                if let Some((tx, last_seen)) = udp_sessions.get_mut(&key) {
+                    *last_seen = now;
+                    match tx.try_send(packet) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            metrics.udp_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(pkt_back)) => {
+                            // Immediately recreate session if the previous UDP handler exited.
+                            let (in_tx, in_rx) = mpsc::channel(64);
+                            let pc = Box::new(TunUdpPacketConn {
+                                client_addr: src,
+                                rx: tokio::sync::Mutex::new(in_rx),
+                                out_tx: udp_out_tx.clone(),
+                            });
+                            let meta = SessionMetadata::new(
+                                Arc::clone(&tag_shared),
+                                "tun",
+                                Network::Udp,
+                                src,
+                                TargetAddr::from_socket_addr(dst),
+                            );
+                            let h = Arc::clone(&handler);
+                            tokio::spawn(async move {
+                                let _ = h.handle_udp(pc, meta).await;
+                            });
+                            if in_tx.try_send(pkt_back).is_err() {
+                                metrics.udp_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                            }
+                            udp_sessions.insert(key, (in_tx, now));
+                        }
+                    }
+                } else {
                     let (in_tx, in_rx) = mpsc::channel(64);
                     let pc = Box::new(TunUdpPacketConn {
                         client_addr: src,
@@ -355,19 +576,10 @@ pub async fn run_tun_stack_with_config(
                     tokio::spawn(async move {
                         let _ = h.handle_udp(pc, meta).await;
                     });
-                    (in_tx, now)
-                });
-                entry.1 = now;
-                if entry
-                    .0
-                    .try_send(Packet {
-                        src: Some(TargetAddr::from_socket_addr(src)),
-                        dst: TargetAddr::from_socket_addr(dst),
-                        payload: Bytes::from(payload),
-                    })
-                    .is_err()
-                {
-                    metrics.udp_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    if in_tx.try_send(packet).is_err() {
+                        metrics.udp_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                    udp_sessions.insert(key, (in_tx, now));
                 }
                 continue;
             }
@@ -404,26 +616,23 @@ pub async fn run_tun_stack_with_config(
                         metrics.half_open_tcp_flows.fetch_add(1, Ordering::Relaxed);
 
                         let handle = sockets.add(tcp);
-                        let chan_cap = stack_cfg.chan_cap.max(4);
-                        let (app_tx, app_from) = mpsc::channel(chan_cap);
-                        let (to_app, app_rx) = mpsc::channel(chan_cap);
-                        let tx_queued = Arc::new(AtomicBool::new(false));
-                        let rx_queued = Arc::new(AtomicBool::new(false));
-                        let rx_backpressure = Arc::new(AtomicBool::new(false));
                         let bridge = AcceptedTcpBridge {
                             handle,
-                            from_handler: app_from,
-                            to_handler: Some(to_app),
+                            from_handler: None,
+                            to_handler: None,
                             pending_tx: BytesMut::new(),
-                            max_pending_tx: per_dir_buf,
+                            max_pending_tx: per_dir_buf.min(stack_cfg.max_conn_queue_bytes),
                             sock_buf_bytes,
-                            counted_half_open: true,
+                            phase: FlowPhase::HalfOpen,
+                            created_at: Instant::now(),
+                            handler_spawned: false,
                             src_addr: src,
                             dst_addr: dst,
                             handler_shutdown: false,
-                            tx_queued: Arc::clone(&tx_queued),
-                            rx_queued: Arc::clone(&rx_queued),
-                            rx_backpressure: Arc::clone(&rx_backpressure),
+                            conn_queued: Arc::new(AtomicUsize::new(0)),
+                            tx_queued: Arc::new(AtomicBool::new(false)),
+                            rx_queued: Arc::new(AtomicBool::new(false)),
+                            rx_backpressure: Arc::new(AtomicBool::new(false)),
                             visited_gen: visit_gen,
                         };
                         let id = if let Some(slot) = free_ids.pop() {
@@ -436,32 +645,6 @@ pub async fn run_tun_stack_with_config(
                         };
                         active_tcp_flows.insert(flow_key, id);
                         active_ids.push(id);
-
-                        let stream: ProxyStream = Box::new(TunChannelStream {
-                            bridge_id: id,
-                            tx: app_tx,
-                            rx: app_rx,
-                            ready_tx: Arc::clone(&ready_tx),
-                            ready_rx: Arc::clone(&ready_rx),
-                            tx_queued,
-                            rx_queued,
-                            rx_backpressure,
-                            io_notify: Arc::clone(&io_notify),
-                            read_buf: Bytes::new(),
-                            reserve_fut: std::sync::Mutex::new(None),
-                            shutdown_sent: false,
-                        });
-                        let meta = SessionMetadata::new(
-                            Arc::clone(&tag_shared),
-                            "tun",
-                            Network::Tcp,
-                            src,
-                            TargetAddr::from_socket_addr(dst),
-                        );
-                        let h = Arc::clone(&handler);
-                        tokio::spawn(async move {
-                            let _ = h.handle_tcp(stream, meta).await;
-                        });
                         device.rx_queue.push_back(pkt);
                     }
                 }
@@ -496,36 +679,52 @@ pub async fn run_tun_stack_with_config(
             }
         }
 
-        // 3. Pump handler -> smoltcp TCP sockets up to per-connection MAX_PENDING_TX.
+        if gc_fired {
+            let now = Instant::now();
+            if now.duration_since(last_udp_gc) >= Duration::from_secs(10) {
+                last_udp_gc = now;
+                udp_sessions.retain(|_, (tx, last_seen)| {
+                    !tx.is_closed() && now.duration_since(*last_seen) < UDP_IDLE_TIMEOUT
+                });
+            }
+            for &id in active_tcp_flows.values() {
+                if let Some(b) = tcp_bridges.get(id).and_then(Option::as_ref)
+                    && b.phase == FlowPhase::HalfOpen
+                    && now.duration_since(b.created_at) >= stack_cfg.half_open_timeout
+                {
+                    mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+                }
+            }
+        }
+
+        // 3. Pump handler -> smoltcp TCP sockets up to per-connection max_pending_tx.
         for &id in &active_ids {
             let Some(b) = tcp_bridges[id].as_mut() else {
                 continue;
             };
-            while !b.handler_shutdown && b.pending_tx.len() < b.max_pending_tx {
-                match b.from_handler.try_recv() {
-                    Ok(TxMsg::Data(chunk)) => b.pending_tx.extend_from_slice(&chunk),
-                    Ok(TxMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                        b.handler_shutdown = true;
-                        break;
+            if let Some(from_handler) = b.from_handler.as_mut() {
+                while !b.handler_shutdown && b.pending_tx.len() < b.max_pending_tx {
+                    match from_handler.try_recv() {
+                        Ok(TxMsg::Data(chunk)) => b.pending_tx.extend_from_slice(&chunk),
+                        Ok(TxMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                            b.handler_shutdown = true;
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
             let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
-            if b.counted_half_open
-                && !matches!(
-                    s.state(),
-                    smol_tcp::State::Listen | smol_tcp::State::SynReceived
-                )
-            {
-                b.counted_half_open = false;
-                metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
-            }
+            transition_phase(b, s.state(), &metrics);
             if s.can_send()
                 && !b.pending_tx.is_empty()
                 && let Ok(sent) = s.send_slice(&b.pending_tx)
             {
                 b.pending_tx.advance(sent);
+                if sent > 0 {
+                    b.conn_queued.fetch_sub(sent, Ordering::AcqRel);
+                    metrics.sub_queued(sent);
+                }
             }
             if b.handler_shutdown && b.pending_tx.is_empty() && s.may_send() {
                 s.close();
@@ -535,23 +734,40 @@ pub async fn run_tun_stack_with_config(
         let now_smol = SmolInstant::now();
         let _ = iface.poll(now_smol, &mut device, &mut sockets);
 
-        // 4. After poll advances ACKs/window/state, send remaining pending TX, drain RX with
-        //    per-connection backpressure, propagate remote FIN, and reap closed flows.
+        // 4. After poll advances ACKs/window/state, spawn handlers for newly established flows,
+        //    send remaining pending TX, drain RX with byte-budget backpressure, and reap closed/expired flows.
         let mut need_repoll = false;
+        let now_gc = Instant::now();
         to_remove.clear();
         for &id in &active_ids {
             let Some(b) = tcp_bridges[id].as_mut() else {
                 continue;
             };
             let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
-            if b.counted_half_open
-                && !matches!(
-                    s.state(),
-                    smol_tcp::State::Listen | smol_tcp::State::SynReceived
-                )
+            let st = s.state();
+            transition_phase(b, st, &metrics);
+            if b.phase == FlowPhase::HalfOpen
+                && now_gc.duration_since(b.created_at) >= stack_cfg.half_open_timeout
             {
-                b.counted_half_open = false;
-                metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+                s.abort();
+                metrics
+                    .expired_half_open_tcp
+                    .fetch_add(1, Ordering::Relaxed);
+                to_remove.push(id);
+                continue;
+            }
+            if b.phase == FlowPhase::Established && !b.handler_spawned {
+                spawn_bridge_handler(
+                    id,
+                    b,
+                    &tag_shared,
+                    &handler,
+                    &stack_cfg,
+                    &metrics,
+                    &ready_tx,
+                    &ready_rx,
+                    &io_notify,
+                );
             }
             if s.can_send()
                 && !b.pending_tx.is_empty()
@@ -559,20 +775,35 @@ pub async fn run_tun_stack_with_config(
                 && sent > 0
             {
                 b.pending_tx.advance(sent);
+                b.conn_queued.fetch_sub(sent, Ordering::AcqRel);
+                metrics.sub_queued(sent);
                 need_repoll = true;
             }
-            if b.handler_shutdown && b.pending_tx.is_empty() && s.may_send() {
+            if b.handler_spawned && b.handler_shutdown && b.pending_tx.is_empty() && s.may_send() {
                 s.close();
                 need_repoll = true;
             }
-            if !b.pending_tx.is_empty() || (!b.handler_shutdown && !b.from_handler.is_empty()) {
+            if !b.pending_tx.is_empty()
+                || b.from_handler
+                    .as_ref()
+                    .is_some_and(|rx| !b.handler_shutdown && !rx.is_empty())
+            {
                 pending_tx_ids.push(id);
             }
 
             if let Some(to_handler) = b.to_handler.as_ref() {
                 while s.can_recv() {
+                    if metrics.queued_bytes.load(Ordering::Acquire)
+                        >= stack_cfg.max_total_queue_bytes
+                        || b.conn_queued.load(Ordering::Acquire) >= stack_cfg.max_conn_queue_bytes
+                    {
+                        b.rx_backpressure.store(true, Ordering::Release);
+                        metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                     let Ok(permit) = to_handler.try_reserve() else {
                         b.rx_backpressure.store(true, Ordering::Release);
+                        metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
                         break;
                     };
                     let pulled = s.recv(|buf| {
@@ -589,14 +820,15 @@ pub async fn run_tun_stack_with_config(
                     });
                     match pulled {
                         Ok(Some(chunk)) => {
+                            let clen = chunk.len();
+                            b.conn_queued.fetch_add(clen, Ordering::AcqRel);
+                            metrics.add_queued(clen);
                             permit.send(chunk);
                             need_repoll = true;
                         }
                         _ => break,
                     }
                 }
-                // `may_recv()` is false in `Listen`/`SynReceived` before the handshake finishes;
-                // only signal EOF after the peer has actually sent FIN or the socket closed.
                 if matches!(
                     s.state(),
                     smol_tcp::State::CloseWait
@@ -613,22 +845,44 @@ pub async fn run_tun_stack_with_config(
             if matches!(s.state(), smol_tcp::State::Closed)
                 || (matches!(s.state(), smol_tcp::State::TimeWait)
                     && b.to_handler.is_none()
-                    && b.handler_shutdown)
+                    && (!b.handler_spawned || b.handler_shutdown))
             {
                 to_remove.push(id);
             }
         }
 
         for id in to_remove.drain(..) {
-            if let Some(removed) = tcp_bridges[id].take() {
+            if let Some(mut removed) = tcp_bridges[id].take() {
                 active_tcp_flows.remove(&(removed.src_addr, removed.dst_addr));
                 sockets.remove(removed.handle);
+                let mut released = removed.pending_tx.len();
+                if let Some(rx) = removed.from_handler.as_mut() {
+                    while let Ok(msg) = rx.try_recv() {
+                        if let TxMsg::Data(d) = msg {
+                            released += d.len();
+                        }
+                    }
+                }
+                if released > 0 {
+                    removed.conn_queued.fetch_sub(released, Ordering::AcqRel);
+                    metrics.sub_queued(released);
+                }
                 metrics
                     .allocated_tcp_buffer_bytes
                     .fetch_sub(removed.sock_buf_bytes, Ordering::Relaxed);
                 metrics.active_tcp_flows.fetch_sub(1, Ordering::Relaxed);
-                if removed.counted_half_open {
-                    metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+                match removed.phase {
+                    FlowPhase::HalfOpen => {
+                        metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    FlowPhase::Established => {
+                        metrics
+                            .established_tcp_flows
+                            .fetch_sub(1, Ordering::Relaxed);
+                    }
+                    FlowPhase::Closing => {
+                        metrics.closing_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
                 free_ids.push(id);
             }
@@ -718,6 +972,8 @@ struct TunChannelStream {
     tx_queued: Arc<AtomicBool>,
     rx_queued: Arc<AtomicBool>,
     rx_backpressure: Arc<AtomicBool>,
+    conn_queued: Arc<AtomicUsize>,
+    metrics: Arc<TunStackMetrics>,
     io_notify: Arc<tokio::sync::Notify>,
     read_buf: Bytes,
     reserve_fut: std::sync::Mutex<Option<PermitFuture>>,
@@ -750,6 +1006,15 @@ impl TunChannelStream {
 
 impl Drop for TunChannelStream {
     fn drop(&mut self) {
+        let mut unread = self.read_buf.len();
+        self.read_buf = Bytes::new();
+        while let Ok(chunk) = self.rx.try_recv() {
+            unread += chunk.len();
+        }
+        if unread > 0 {
+            self.conn_queued.fetch_sub(unread, Ordering::AcqRel);
+            self.metrics.sub_queued(unread);
+        }
         if !self.shutdown_sent {
             self.wake_tx();
         }
@@ -766,19 +1031,28 @@ impl AsyncRead for TunChannelStream {
             let n = buf.remaining().min(self.read_buf.len());
             buf.put_slice(&self.read_buf[..n]);
             self.read_buf.advance(n);
+            self.conn_queued.fetch_sub(n, Ordering::AcqRel);
+            self.metrics.sub_queued(n);
+            if self.rx_backpressure.load(Ordering::Relaxed)
+                && self.rx_backpressure.swap(false, Ordering::AcqRel)
+            {
+                self.wake_rx();
+            }
             return Poll::Ready(Ok(()));
         }
         match self.rx.poll_recv(cx) {
             Poll::Ready(Some(chunk)) => {
+                let n = buf.remaining().min(chunk.len());
+                buf.put_slice(&chunk[..n]);
+                self.conn_queued.fetch_sub(n, Ordering::AcqRel);
+                self.metrics.sub_queued(n);
+                if n < chunk.len() {
+                    self.read_buf = chunk.slice(n..);
+                }
                 if self.rx_backpressure.load(Ordering::Relaxed)
                     && self.rx_backpressure.swap(false, Ordering::AcqRel)
                 {
                     self.wake_rx();
-                }
-                let n = buf.remaining().min(chunk.len());
-                buf.put_slice(&chunk[..n]);
-                if n < chunk.len() {
-                    self.read_buf = chunk.slice(n..);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -796,9 +1070,12 @@ impl AsyncWrite for TunChannelStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if let Ok(permit) = this.tx.clone().try_reserve_owned() {
+            let len = buf.len();
+            this.conn_queued.fetch_add(len, Ordering::AcqRel);
+            this.metrics.add_queued(len);
             permit.send(TxMsg::Data(Bytes::copy_from_slice(buf)));
             this.wake_tx();
-            return Poll::Ready(Ok(buf.len()));
+            return Poll::Ready(Ok(len));
         }
         if this.tx.is_closed() {
             return Poll::Ready(Err(io::Error::new(
@@ -812,9 +1089,12 @@ impl AsyncWrite for TunChannelStream {
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(permit)) => {
                 *guard = None;
+                let len = buf.len();
+                this.conn_queued.fetch_add(len, Ordering::AcqRel);
+                this.metrics.add_queued(len);
                 permit.send(TxMsg::Data(Bytes::copy_from_slice(buf)));
                 this.wake_tx();
-                Poll::Ready(Ok(buf.len()))
+                Poll::Ready(Ok(len))
             }
             Poll::Ready(Err(_)) => {
                 *guard = None;

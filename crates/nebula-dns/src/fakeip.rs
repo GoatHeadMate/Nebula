@@ -234,6 +234,16 @@ impl FakeIpPool {
         if norm.is_empty() || self.should_skip(&norm) {
             return None;
         }
+        self.allocate_v4_unchecked(&norm)
+    }
+
+    /// Allocates or retrieves a synthetic IPv4 address without checking the pool's
+    /// skip-domain list (used when a resolver snapshot owns immutable `skip_domains`).
+    pub fn allocate_v4_unchecked(&self, domain: &str) -> Option<Ipv4Addr> {
+        let norm = normalize_domain(domain);
+        if norm.is_empty() {
+            return None;
+        }
         let mut guard = self.v4_state.lock();
         let state = guard.get_or_insert_with(|| {
             PoolState::new(self.v4_range.0, self.v4_range.1, self.pool_size)
@@ -245,6 +255,16 @@ impl FakeIpPool {
     pub fn allocate_v6(&self, domain: &str) -> Option<Ipv6Addr> {
         let norm = normalize_domain(domain);
         if norm.is_empty() || self.should_skip(&norm) {
+            return None;
+        }
+        self.allocate_v6_unchecked(&norm)
+    }
+
+    /// Allocates or retrieves a synthetic IPv6 address without checking the pool's
+    /// skip-domain list (used when a resolver snapshot owns immutable `skip_domains`).
+    pub fn allocate_v6_unchecked(&self, domain: &str) -> Option<Ipv6Addr> {
+        let norm = normalize_domain(domain);
+        if norm.is_empty() {
             return None;
         }
         let (v6_start, v6_end) = self.v6_range?;
