@@ -709,4 +709,51 @@ mod tests {
         assert_eq!(Message::from_vec(&udp_resp).unwrap().id(), 0x1234);
         assert_eq!(udp_calls.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn disabled_fake_ip_does_not_preallocate_pool() {
+        let cfg = FakeIpConfig {
+            enabled: false,
+            pool_size: 65536,
+            ..FakeIpConfig::default()
+        };
+        let pool = FakeIpPool::new(&cfg).unwrap();
+        assert_eq!(pool.v4_allocated_capacity(), 0);
+    }
+
+    #[test]
+    fn fake_ip_pool_reuse_preserves_mappings_and_updates_skip_domains() {
+        let cfg = FakeIpConfig {
+            enabled: true,
+            pool_size: 1024,
+            skip_domains: vec!["one.test".into()],
+            ..FakeIpConfig::default()
+        };
+        let pool = Arc::new(FakeIpPool::new(&cfg).unwrap());
+        let alpha = pool.allocate_v4("alpha.example").unwrap();
+        assert!(pool.is_compatible(&cfg));
+
+        let mut updated = cfg.clone();
+        updated.skip_domains = vec!["two.test".into()];
+        assert!(pool.is_compatible(&updated));
+        let resolver = NebulaDnsResolver::from_config_full(
+            &DnsConfig {
+                fake_ip: updated,
+                ..DnsConfig::default()
+            },
+            None,
+            None,
+            true,
+            Some(Arc::clone(&pool)),
+        )
+        .unwrap();
+        assert_eq!(
+            resolver.lookup_fake_ip(IpAddr::V4(alpha)),
+            Some("alpha.example".into())
+        );
+        assert!(resolver.fake_ip_pool().should_skip("two.test"));
+        assert!(!resolver.fake_ip_pool().should_skip("one.test"));
+        let beta = resolver.fake_ip_pool().allocate_v4("beta.example").unwrap();
+        assert_ne!(beta, alpha);
+    }
 }

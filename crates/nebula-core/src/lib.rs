@@ -394,4 +394,55 @@ mod tests {
         trickle.abort();
         drain.abort();
     }
+
+    #[tokio::test]
+    async fn sustained_full_speed_yield_then_brief_pause_does_not_timeout() {
+        let (mut client, a) = tokio::io::duplex(256 * 1024);
+        let (b, mut server) = tokio::io::duplex(256 * 1024);
+        let relay = tokio::spawn(copy_bidirectional_counted(
+            a,
+            b,
+            Duration::from_millis(180),
+            Arc::default(),
+            Arc::default(),
+            None,
+            CancellationToken::new(),
+        ));
+
+        let sender = tokio::spawn(async move {
+            let chunk = vec![0xABu8; 64 * 1024];
+            let mut sent = 0u64;
+            let start = tokio::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(260) {
+                server.write_all(&chunk).await.unwrap();
+                sent += chunk.len() as u64;
+            }
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            server.write_all(b"END!").await.unwrap();
+            sent += 4;
+            server.shutdown().await.unwrap();
+            sent
+        });
+
+        let mut received = 0u64;
+        let mut tail = [0u8; 4];
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = client.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received += n as u64;
+            if n >= 4 {
+                tail.copy_from_slice(&buf[n - 4..n]);
+            }
+        }
+        client.shutdown().await.unwrap();
+        let expected = sender.await.unwrap();
+        let (up, down) = relay.await.unwrap().unwrap();
+        assert_eq!(up, 0);
+        assert_eq!(down, expected);
+        assert_eq!(received, expected);
+        assert_eq!(&tail, b"END!");
+    }
 }

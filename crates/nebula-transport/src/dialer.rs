@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -230,8 +230,10 @@ impl Dialer for OutboundDialer {
     }
 }
 
-/// Shared late-bound map storing both static outbounds and built proxy groups.
-pub type OutboundMapSlot = Arc<RwLock<Option<Arc<HashMap<String, Arc<dyn Outbound>>>>>>;
+/// Shared late-bound weak map storing both static outbounds and built proxy groups.
+/// Using `Weak` breaks the reference cycle between `RuntimeState.outbounds` and
+/// outbounds that hold a `LateOutboundDialer`.
+pub type OutboundMapSlot = Arc<RwLock<Weak<HashMap<String, Arc<dyn Outbound>>>>>;
 
 /// Dialer resolving a `dialer_proxy` tag lazily at dial time so outbounds can tunnel
 /// through proxy groups (`selector`, `url_test`, `fallback`, `load_balance`).
@@ -253,7 +255,7 @@ impl Dialer for LateOutboundDialer {
         let upstream = self
             .lookup
             .read()
-            .as_ref()
+            .upgrade()
             .and_then(|map| map.get(&self.tag).cloned())
             .ok_or_else(|| {
                 NebulaError::Route(format!("dialer_proxy target '{}' not resolved", self.tag))

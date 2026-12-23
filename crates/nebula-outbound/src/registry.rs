@@ -41,7 +41,7 @@ impl OutboundRegistry {
         resolver: Arc<dyn DnsResolver>,
         tcp_concurrent: bool,
     ) -> Result<Self> {
-        let late_slot: OutboundMapSlot = Arc::new(parking_lot::RwLock::new(None));
+        let late_slot: OutboundMapSlot = Arc::new(parking_lot::RwLock::new(std::sync::Weak::new()));
         Self::build_with_late_slot(configs, resolver, tcp_concurrent, late_slot)
     }
 

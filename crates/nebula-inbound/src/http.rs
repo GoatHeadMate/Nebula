@@ -36,6 +36,49 @@ pub async fn handle_http_stream(
     .await
 }
 
+/// Zero-allocation fast path for HTTP CONNECT when the full header arrived in the initial read.
+pub async fn handle_http_stream_with_initial<S: AsyncStream>(
+    mut stream: S,
+    initial: &[u8],
+    peer: SocketAddr,
+    tag: Arc<str>,
+    users: &[UserCredential],
+    handler: Arc<dyn SessionHandler>,
+) -> Result<()> {
+    if users.is_empty()
+        && let Some(pos) = initial.windows(4).position(|w| w == b"\r\n\r\n")
+    {
+        let header_end = pos + 4;
+        let header = &initial[..header_end];
+        if let Some(line_end) = header.windows(2).position(|w| w == b"\r\n")
+            && let Ok(req_line) = std::str::from_utf8(&header[..line_end])
+        {
+            let mut parts = req_line.split_whitespace();
+            if let (Some(method), Some(target_raw)) = (parts.next(), parts.next())
+                && method.eq_ignore_ascii_case("CONNECT")
+            {
+                let dst: TargetAddr = target_raw.parse()?;
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+                let wrapped: ProxyStream = if header_end == initial.len() {
+                    Box::new(stream)
+                } else {
+                    Box::new(PrefixedStream::new(
+                        Box::new(stream),
+                        BytesMut::from(&initial[header_end..]),
+                    ))
+                };
+                let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
+                return handler.handle_tcp(wrapped, meta).await;
+            }
+        }
+    }
+    let mut buf = BytesMut::with_capacity(initial.len().max(512));
+    buf.extend_from_slice(initial);
+    handle_http_stream_with_buf(stream, buf, peer, tag, users, handler).await
+}
+
 /// Handles an HTTP proxy client stream starting from any pre-read bytes in `buf`,
 /// avoiding an outer `PeekStream` wrapper and duplicate header buffer allocation.
 pub async fn handle_http_stream_with_buf<S: AsyncStream>(

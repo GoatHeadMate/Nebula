@@ -60,6 +60,17 @@ impl NebulaDnsResolver {
         geoip_lookup: Option<GeoIpLookupFn>,
         ipv6_enabled: bool,
     ) -> Result<Arc<Self>> {
+        Self::from_config_full(config, custom_roots, geoip_lookup, ipv6_enabled, None)
+    }
+
+    /// Builds a resolver optionally reusing a compatible [`FakeIpPool`] across hot-reload.
+    pub fn from_config_full(
+        config: &DnsConfig,
+        custom_roots: Option<RootCertStore>,
+        geoip_lookup: Option<GeoIpLookupFn>,
+        ipv6_enabled: bool,
+        reusable_fake_ip: Option<Arc<FakeIpPool>>,
+    ) -> Result<Arc<Self>> {
         let outbound_slot: OutboundLookupSlot = Arc::new(RwLock::new(None));
         let mut upstreams = HashMap::new();
         for u in &config.upstreams {
@@ -67,7 +78,14 @@ impl NebulaDnsResolver {
                 build_upstream_with_dialer(u, custom_roots.clone(), Arc::clone(&outbound_slot))?;
             upstreams.insert(u.tag.clone(), built);
         }
-        Self::with_upstreams_full(config, upstreams, geoip_lookup, outbound_slot, ipv6_enabled)
+        Self::with_upstreams_and_fake_ip(
+            config,
+            upstreams,
+            geoip_lookup,
+            outbound_slot,
+            ipv6_enabled,
+            reusable_fake_ip,
+        )
     }
 
     /// Builds a resolver with explicitly injected upstream implementations.
@@ -86,12 +104,40 @@ impl NebulaDnsResolver {
         outbound_slot: OutboundLookupSlot,
         ipv6_enabled: bool,
     ) -> Result<Arc<Self>> {
-        let fake_ip = Arc::new(FakeIpPool::new(&config.fake_ip)?);
-        if let Some(path) = &config.fake_ip.persistence_path
-            && path.exists()
+        Self::with_upstreams_and_fake_ip(
+            config,
+            upstreams,
+            geoip_lookup,
+            outbound_slot,
+            ipv6_enabled,
+            None,
+        )
+    }
+
+    /// Builds a resolver with injected upstreams and an optional reusable [`FakeIpPool`].
+    pub fn with_upstreams_and_fake_ip(
+        config: &DnsConfig,
+        upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
+        geoip_lookup: Option<GeoIpLookupFn>,
+        outbound_slot: OutboundLookupSlot,
+        ipv6_enabled: bool,
+        reusable_fake_ip: Option<Arc<FakeIpPool>>,
+    ) -> Result<Arc<Self>> {
+        let fake_ip = if let Some(existing) = reusable_fake_ip
+            && existing.is_compatible(&config.fake_ip)
         {
-            let _ = fake_ip.load_from_file(path);
-        }
+            existing.update_skip_domains(&config.fake_ip.skip_domains);
+            existing
+        } else {
+            let pool = Arc::new(FakeIpPool::new(&config.fake_ip)?);
+            if config.fake_ip.enabled
+                && let Some(path) = &config.fake_ip.persistence_path
+                && path.exists()
+            {
+                let _ = pool.load_from_file(path);
+            }
+            pool
+        };
 
         let hosts = config
             .hosts

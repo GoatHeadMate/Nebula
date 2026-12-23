@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::handler::SessionHandler;
-use crate::http::handle_http_stream_with_buf;
+use crate::http::handle_http_stream_with_initial;
 use crate::socks5::handle_socks5_stream_with_buf;
 
 /// Single-port inbound that auto-detects SOCKS5 (leading `0x05`) vs HTTP proxy traffic.
@@ -58,19 +58,20 @@ impl MixedInbound {
                     let udp = self.udp;
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
-                        let mut buf = BytesMut::with_capacity(512);
+                        let mut first_buf = [0u8; 512];
                         let Ok(Ok(n)) = timeout(
                             Duration::from_secs(5),
-                            (&mut stream).take(1024).read_buf(&mut buf),
+                            stream.read(&mut first_buf),
                         )
                         .await
                         else {
                             return;
                         };
-                        if n == 0 || buf.is_empty() {
+                        if n == 0 {
                             return;
                         }
-                        if buf[0] == 0x05 {
+                        if first_buf[0] == 0x05 {
+                            let buf = BytesMut::from(&first_buf[..n]);
                             let _ = handle_socks5_stream_with_buf(
                                 stream,
                                 buf,
@@ -83,8 +84,13 @@ impl MixedInbound {
                             )
                             .await;
                         } else {
-                            let _ = handle_http_stream_with_buf(
-                                stream, buf, peer, tag, &users, handler,
+                            let _ = handle_http_stream_with_initial(
+                                stream,
+                                &first_buf[..n],
+                                peer,
+                                tag,
+                                &users,
+                                handler,
                             )
                             .await;
                         }

@@ -108,19 +108,25 @@ impl DnsServer {
 }
 
 async fn handle_tcp_conn(resolver: Arc<NebulaDnsResolver>, mut stream: TcpStream) -> Result<()> {
+    let _ = stream.set_nodelay(true);
     let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let qlen = u16::from_be_bytes(len_buf) as usize;
-    let mut query = vec![0u8; qlen];
-    stream.read_exact(&mut query).await?;
+    loop {
+        match stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        let qlen = u16::from_be_bytes(len_buf) as usize;
+        let mut query = vec![0u8; qlen];
+        stream.read_exact(&mut query).await?;
 
-    let reply = handle_dns_query(&resolver, &query).await?;
-    let rlen = u16::try_from(reply.len())
-        .map_err(|_| NebulaError::Dns("DNS reply exceeds 65535 bytes".into()))?;
-    stream.write_all(&rlen.to_be_bytes()).await?;
-    stream.write_all(&reply).await?;
-    stream.flush().await?;
-    Ok(())
+        let reply = handle_dns_query(&resolver, &query).await?;
+        let rlen = u16::try_from(reply.len())
+            .map_err(|_| NebulaError::Dns("DNS reply exceeds 65535 bytes".into()))?;
+        stream.write_all(&rlen.to_be_bytes()).await?;
+        stream.write_all(&reply).await?;
+        stream.flush().await?;
+    }
 }
 
 /// Processes a single wire-format DNS query and returns a wire-format DNS response.

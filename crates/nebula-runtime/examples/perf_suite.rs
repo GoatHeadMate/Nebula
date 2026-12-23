@@ -565,4 +565,29 @@ type = "reject"
     }
     let trk_ns = t_trk.elapsed().as_nanos() as f64 / 80_000.0;
     println!("contention_8t_track_ns_op    {trk_ns:.1}");
+
+    let mut utasks = Vec::new();
+    let t_utrk = Instant::now();
+    for _ in 0..8 {
+        let tr = Arc::clone(&stats_tracker);
+        utasks.push(tokio::spawn(async move {
+            let base = SessionMetadata::new(
+                "in",
+                "mixed",
+                Network::Tcp,
+                "127.0.0.1:8000".parse().unwrap(),
+                "127.0.0.1:443".parse().unwrap(),
+            );
+            for _ in 0..10_000 {
+                let mut m = base.clone();
+                m.id = nebula_core::ConnId::next();
+                let _g = tr.track(m);
+            }
+        }));
+    }
+    for task in utasks {
+        task.await.unwrap();
+    }
+    let utrk_ns = t_utrk.elapsed().as_nanos() as f64 / 80_000.0;
+    println!("contention_8t_track_uniq_ns  {utrk_ns:.1}");
 }

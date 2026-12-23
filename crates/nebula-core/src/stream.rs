@@ -247,12 +247,12 @@ where
                 return Poll::Ready(Ok((up.total, down.total)));
             }
 
-            if yielded {
-                return Poll::Pending;
-            }
-
             if made_progress {
                 last_activity = TokioInstant::now();
+            }
+
+            if yielded {
+                return Poll::Pending;
             }
 
             // Connection-level lazy reset-on-expiry idle detection.

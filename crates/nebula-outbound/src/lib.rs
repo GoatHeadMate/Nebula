@@ -252,7 +252,7 @@ mod tests {
             let _ = s.shutdown().await;
         });
 
-        let late_slot = Arc::new(parking_lot::RwLock::new(None));
+        let late_slot = Arc::new(parking_lot::RwLock::new(std::sync::Weak::new()));
         let cfg = vec![OutboundConfig {
             tag: "chained".into(),
             common: OutboundCommon {
@@ -286,7 +286,8 @@ mod tests {
                 true,
             )),
         );
-        *late_slot.write() = Some(Arc::new(map.clone()));
+        let map = Arc::new(map);
+        *late_slot.write() = Arc::downgrade(&map);
 
         let chained = map.get("chained").unwrap();
         let dst = TargetAddr::from_domain("target.local", 80);

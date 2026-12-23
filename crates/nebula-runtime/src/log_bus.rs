@@ -1,6 +1,7 @@
 //! Broadcast log bus and ring buffer powering `/v1/ws/logs`.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use nebula_api::LogEntry;
@@ -13,6 +14,8 @@ pub struct LogBus {
     record_ring: bool,
     ring: Mutex<VecDeque<LogEntry>>,
     tx: broadcast::Sender<LogEntry>,
+    /// Non-zero when at least one subscriber may exist; skips locking the broadcast channel when idle.
+    sub_epoch: AtomicU64,
 }
 
 impl LogBus {
@@ -34,7 +37,23 @@ impl LogBus {
                 VecDeque::new()
             }),
             tx,
+            sub_epoch: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn has_subscribers(&self) -> bool {
+        let epoch = self.sub_epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return false;
+        }
+        if self.tx.receiver_count() == 0 {
+            let _ = self
+                .sub_epoch
+                .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     /// Publishes a structured log entry.
@@ -44,7 +63,7 @@ impl LogBus {
         target: impl Into<String>,
         message: impl Into<String>,
     ) {
-        if !self.record_ring && self.tx.receiver_count() == 0 {
+        if !self.record_ring && !self.has_subscribers() {
             return;
         }
         self.publish_inner(level.into(), target.into(), message.into());
@@ -58,7 +77,7 @@ impl LogBus {
         target: &'static str,
         message: impl FnOnce() -> String,
     ) {
-        if !self.record_ring && self.tx.receiver_count() == 0 {
+        if !self.record_ring && !self.has_subscribers() {
             return;
         }
         self.publish_inner(level.to_owned(), target.to_owned(), message());
@@ -79,7 +98,7 @@ impl LogBus {
         if ring.len() >= self.capacity {
             ring.pop_front();
         }
-        if self.tx.receiver_count() == 0 {
+        if !self.has_subscribers() {
             ring.push_back(entry);
             return;
         }
@@ -95,6 +114,20 @@ impl LogBus {
 
     /// Subscribes to live log entries.
     pub fn subscribe(&self) -> broadcast::Receiver<LogEntry> {
-        self.tx.subscribe()
+        let rx = self.tx.subscribe();
+        let mut cur = self.sub_epoch.load(Ordering::Acquire);
+        loop {
+            let next = cur.wrapping_add(1).max(1);
+            match self.sub_epoch.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        rx
     }
 }

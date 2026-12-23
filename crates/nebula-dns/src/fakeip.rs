@@ -9,7 +9,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use lru::LruCache;
 use nebula_config::FakeIpConfig;
 use nebula_core::{NebulaError, Result, normalize_domain};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,13 +116,19 @@ pub struct FakeIpPool {
     enabled: bool,
     ipv4_cidr: Ipv4Net,
     ipv6_cidr: Option<Ipv6Net>,
-    skip_domains: Vec<String>,
-    v4_state: Mutex<PoolState<Ipv4Addr>>,
+    pool_size: usize,
+    v4_range: (u128, u128),
+    v6_range: Option<(u128, u128)>,
+    skip_domains: RwLock<Vec<String>>,
+    v4_state: Mutex<Option<PoolState<Ipv4Addr>>>,
     v6_state: Mutex<Option<PoolState<Ipv6Addr>>>,
 }
 
 impl FakeIpPool {
     /// Constructs a new pool from [`FakeIpConfig`].
+    ///
+    /// When `config.enabled` is `false`, internal LRU maps are left unallocated so
+    /// disabled configs incur zero pre-allocation overhead.
     pub fn new(config: &FakeIpConfig) -> Result<Self> {
         let net_v4 = u32::from(config.ipv4_cidr.network());
         let bcast_v4 = u32::from(config.ipv4_cidr.broadcast());
@@ -136,7 +142,7 @@ impl FakeIpPool {
             )));
         }
 
-        let v6_pool = if let Some(cidr) = config.ipv6_cidr {
+        let v6_range = if let Some(cidr) = config.ipv6_cidr {
             let net_v6 = u128::from(cidr.network());
             let bcast_v6 = u128::from(cidr.broadcast());
             let v6_start = net_v6.saturating_add(2);
@@ -146,23 +152,60 @@ impl FakeIpPool {
                     "Fake-IP IPv6 CIDR {cidr} is too small"
                 )));
             }
-            Some(PoolState::new(v6_start, v6_end, config.pool_size))
+            Some((v6_start, v6_end))
         } else {
             None
+        };
+
+        let pool_size = config.pool_size.max(1);
+        let (v4_pool, v6_pool) = if config.enabled {
+            (
+                Some(PoolState::new(v4_start, v4_end, pool_size)),
+                v6_range.map(|(s, e)| PoolState::new(s, e, pool_size)),
+            )
+        } else {
+            (None, None)
         };
 
         Ok(Self {
             enabled: config.enabled,
             ipv4_cidr: config.ipv4_cidr,
             ipv6_cidr: config.ipv6_cidr,
-            skip_domains: config
-                .skip_domains
-                .iter()
-                .map(|s| normalize_domain(s))
-                .collect(),
-            v4_state: Mutex::new(PoolState::new(v4_start, v4_end, config.pool_size)),
+            pool_size,
+            v4_range: (v4_start, v4_end),
+            v6_range,
+            skip_domains: RwLock::new(
+                config
+                    .skip_domains
+                    .iter()
+                    .map(|s| normalize_domain(s))
+                    .collect(),
+            ),
+            v4_state: Mutex::new(v4_pool),
             v6_state: Mutex::new(v6_pool),
         })
+    }
+
+    /// Returns `true` if this active pool can be safely reused across a hot-reload for `cfg`.
+    pub fn is_compatible(&self, cfg: &FakeIpConfig) -> bool {
+        self.enabled
+            && cfg.enabled
+            && self.ipv4_cidr == cfg.ipv4_cidr
+            && self.ipv6_cidr == cfg.ipv6_cidr
+            && self.pool_size == cfg.pool_size.max(1)
+    }
+
+    /// Updates skip-domain patterns in place so mappings stay intact when reusing a pool.
+    pub fn update_skip_domains(&self, skip_domains: &[String]) {
+        *self.skip_domains.write() = skip_domains.iter().map(|s| normalize_domain(s)).collect();
+    }
+
+    /// Returns the currently allocated IPv4 LRU capacity (0 when disabled/unallocated).
+    pub fn v4_allocated_capacity(&self) -> usize {
+        self.v4_state
+            .lock()
+            .as_ref()
+            .map_or(0, |s| s.domain_to_ip.cap().get())
     }
 
     /// Returns `true` if Fake-IP allocation is enabled.
@@ -173,7 +216,8 @@ impl FakeIpPool {
     /// Returns `true` if `domain` matches a skip pattern and must receive real DNS answers.
     pub fn should_skip(&self, domain: &str) -> bool {
         let norm = normalize_domain(domain);
-        self.skip_domains.iter().any(|pat| {
+        let skip = self.skip_domains.read();
+        skip.iter().any(|pat| {
             if let Some(suffix) = pat.strip_prefix("*.") {
                 norm == suffix || norm.ends_with(&format!(".{suffix}"))
             } else if let Some(suffix) = pat.strip_prefix('.') {
@@ -190,7 +234,10 @@ impl FakeIpPool {
         if norm.is_empty() || self.should_skip(&norm) {
             return None;
         }
-        let mut state = self.v4_state.lock();
+        let mut guard = self.v4_state.lock();
+        let state = guard.get_or_insert_with(|| {
+            PoolState::new(self.v4_range.0, self.v4_range.1, self.pool_size)
+        });
         state.allocate(&norm, |val| Ipv4Addr::from(val as u32))
     }
 
@@ -200,8 +247,10 @@ impl FakeIpPool {
         if norm.is_empty() || self.should_skip(&norm) {
             return None;
         }
+        let (v6_start, v6_end) = self.v6_range?;
         let mut guard = self.v6_state.lock();
-        guard.as_mut()?.allocate(&norm, Ipv6Addr::from)
+        let state = guard.get_or_insert_with(|| PoolState::new(v6_start, v6_end, self.pool_size));
+        state.allocate(&norm, Ipv6Addr::from)
     }
 
     /// Looks up the original domain mapped to `ip`.
@@ -211,7 +260,7 @@ impl FakeIpPool {
                 if !self.ipv4_cidr.contains(&v4) {
                     return None;
                 }
-                self.v4_state.lock().lookup_domain(&v4)
+                self.v4_state.lock().as_mut()?.lookup_domain(&v4)
             }
             IpAddr::V6(v6) => {
                 let cidr = self.ipv6_cidr?;
@@ -233,8 +282,7 @@ impl FakeIpPool {
 
     /// Clears all allocated Fake-IP mappings and resets allocation cursors.
     pub fn clear(&self) {
-        {
-            let mut s = self.v4_state.lock();
+        if let Some(s) = self.v4_state.lock().as_mut() {
             s.domain_to_ip.clear();
             s.ip_to_domain.clear();
             s.next_cursor = s.start;
@@ -248,13 +296,20 @@ impl FakeIpPool {
 
     /// Atomically persists current mappings as JSON via temporary file and rename.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         let v4: Vec<(String, Ipv4Addr)> = self
             .v4_state
             .lock()
-            .domain_to_ip
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
+            .as_ref()
+            .map(|s| {
+                s.domain_to_ip
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect()
+            })
+            .unwrap_or_default();
         let v6: Vec<(String, Ipv6Addr)> = self
             .v6_state
             .lock()
@@ -288,8 +343,11 @@ impl FakeIpPool {
             .map_err(|e| NebulaError::Dns(format!("failed to parse fake-ip cache: {e}")))?;
         let mut restored = 0usize;
 
-        {
-            let mut state = self.v4_state.lock();
+        if !data.v4.is_empty() {
+            let mut guard = self.v4_state.lock();
+            let state = guard.get_or_insert_with(|| {
+                PoolState::new(self.v4_range.0, self.v4_range.1, self.pool_size)
+            });
             for (domain, ip) in data.v4 {
                 if self.ipv4_cidr.contains(&ip) {
                     state.insert_exact(normalize_domain(&domain), ip);
@@ -297,7 +355,9 @@ impl FakeIpPool {
                 }
             }
         }
-        if let Some(cidr) = self.ipv6_cidr {
+        if let Some(cidr) = self.ipv6_cidr
+            && !data.v6.is_empty()
+        {
             let mut guard = self.v6_state.lock();
             if let Some(state) = guard.as_mut() {
                 for (domain, ip) in data.v6 {

@@ -20,7 +20,7 @@ use nebula_core::{
     PacketConn, ProxyStream, ResolveStrategy, Result, SessionMetadata, TargetAddr,
     copy_bidirectional_refs,
 };
-use nebula_dns::{DnsServer, GeoIpLookupFn, NebulaDnsResolver};
+use nebula_dns::{DnsServer, FakeIpPool, GeoIpLookupFn, NebulaDnsResolver};
 use nebula_group::{ProxyGroup, build_groups, probe_outbound_http_delay, resolve_outbound_chain};
 use nebula_inbound::{
     DnsInbound, HttpInbound, MixedInbound, RedirectInbound, SessionHandler, Socks5Inbound,
@@ -54,8 +54,8 @@ pub struct RuntimeState {
     pub sniffer: Sniffer,
     /// Compiled routing engine.
     pub router: CompiledRouter,
-    /// Outbound + group lookup table.
-    pub outbounds: HashMap<String, Arc<dyn Outbound>>,
+    /// Outbound + group lookup table (shared via `Arc` to avoid duplication and enable `Weak` back-refs).
+    pub outbounds: Arc<HashMap<String, Arc<dyn Outbound>>>,
     /// Ordered proxy groups for API inspection and mutation.
     pub groups: Vec<Arc<dyn ProxyGroup>>,
 }
@@ -63,20 +63,29 @@ pub struct RuntimeState {
 impl RuntimeState {
     /// Compiles a complete runtime snapshot from a validated [`NebulaConfig`].
     pub fn build(config: NebulaConfig) -> Result<Self> {
+        Self::build_with_fake_ip(config, None)
+    }
+
+    /// Compiles a runtime snapshot optionally reusing a compatible [`FakeIpPool`].
+    pub fn build_with_fake_ip(
+        config: NebulaConfig,
+        reusable_fake_ip: Option<Arc<FakeIpPool>>,
+    ) -> Result<Self> {
         let (geoip, geosite) = load_geodata(&config);
         let geoip_fn: Option<GeoIpLookupFn> = geoip.as_ref().map(|db| {
             let db_c = Arc::clone(db);
             Arc::new(move |ip| db_c.lookup_country(ip)) as GeoIpLookupFn
         });
-        let dns = NebulaDnsResolver::from_config_with_options(
+        let dns = NebulaDnsResolver::from_config_full(
             &config.dns,
             None,
             geoip_fn,
             config.kernel.ipv6,
+            reusable_fake_ip,
         )?;
         let dns_trait: Arc<dyn DnsResolver> = dns.clone();
 
-        let late_slot: OutboundMapSlot = Arc::new(RwLock::new(None));
+        let late_slot: OutboundMapSlot = Arc::new(RwLock::new(std::sync::Weak::new()));
         let mut out_registry = OutboundRegistry::build_with_late_slot(
             &config.outbounds,
             Arc::clone(&dns_trait),
@@ -84,10 +93,13 @@ impl RuntimeState {
             Arc::clone(&late_slot),
         )?;
         let groups = build_groups(&config.groups, out_registry.as_map_mut())?;
-        let outbounds = out_registry.into_map();
-        let ob_arc = Arc::new(outbounds.clone());
-        *late_slot.write() = Some(Arc::clone(&ob_arc));
-        dns.attach_outbounds(Arc::new(move |tag: &str| ob_arc.get(tag).cloned()));
+        let outbounds = Arc::new(out_registry.into_map());
+        let weak_for_late = Arc::downgrade(&outbounds);
+        let weak_for_dns = Arc::downgrade(&outbounds);
+        *late_slot.write() = weak_for_late;
+        dns.attach_outbounds(Arc::new(move |tag: &str| {
+            weak_for_dns.upgrade().and_then(|map| map.get(tag).cloned())
+        }));
 
         let rule_sets = load_local_rule_sets(&config)?;
         let router = CompiledRouter::compile(&config, rule_sets, geoip, geosite)?;
@@ -501,9 +513,16 @@ impl NebulaKernel {
         let report = new_config.validate()?;
         let prev = self.state();
         let saved_sel = collect_selections(&prev.groups);
-        let next_state = RuntimeState::build(new_config)?;
+        let prev_pool = prev.dns.fake_ip_pool();
+        let reuse_pool = if prev_pool.is_compatible(&new_config.dns.fake_ip) {
+            Some(prev_pool)
+        } else {
+            let _ = prev.dns.save_fake_ip();
+            None
+        };
+        let next_state = RuntimeState::build_with_fake_ip(new_config, reuse_pool)?;
         apply_saved_selections(&next_state.groups, &saved_sel);
-        let _ = prev.dns.save_fake_ip();
+        let _ = next_state.dns.save_fake_ip();
         let next_dns = Arc::clone(&next_state.dns);
         self.state.store(Arc::new(next_state));
         self.dns_slot.store(next_dns);
@@ -1040,7 +1059,7 @@ impl ControlPlane for NebulaKernel {
             }
         }
 
-        let late_slot: OutboundMapSlot = Arc::new(RwLock::new(None));
+        let late_slot: OutboundMapSlot = Arc::new(RwLock::new(std::sync::Weak::new()));
         let mut out_registry = OutboundRegistry::build_with_late_slot(
             &extra_outbounds,
             Arc::clone(&dns_trait),
@@ -1049,11 +1068,13 @@ impl ControlPlane for NebulaKernel {
         )?;
         let groups = build_groups(&groups_cfg, out_registry.as_map_mut())?;
         apply_saved_selections(&groups, &saved_sel);
-        let outbounds = out_registry.into_map();
-        let ob_arc = Arc::new(outbounds.clone());
-        *late_slot.write() = Some(Arc::clone(&ob_arc));
-        prev.dns
-            .attach_outbounds(Arc::new(move |tag: &str| ob_arc.get(tag).cloned()));
+        let outbounds = Arc::new(out_registry.into_map());
+        let weak_for_late = Arc::downgrade(&outbounds);
+        let weak_for_dns = Arc::downgrade(&outbounds);
+        *late_slot.write() = weak_for_late;
+        prev.dns.attach_outbounds(Arc::new(move |tag: &str| {
+            weak_for_dns.upgrade().and_then(|map| map.get(tag).cloned())
+        }));
         let (geoip, geosite) = load_geodata(&cur_cfg);
         let router = CompiledRouter::compile(&cur_cfg, rule_sets, geoip, geosite)?;
         router.set_mode(prev_mode);
@@ -1093,9 +1114,17 @@ impl ControlPlane for NebulaKernel {
             let prev_mode = prev.router.mode();
             let saved_sel = collect_selections(&prev.groups);
             cfg.kernel.geodata_dir = Some(geo_dir);
-            let next_state = RuntimeState::build(cfg)?;
+            let prev_pool = prev.dns.fake_ip_pool();
+            let reuse_pool = if prev_pool.is_compatible(&cfg.dns.fake_ip) {
+                Some(prev_pool)
+            } else {
+                let _ = prev.dns.save_fake_ip();
+                None
+            };
+            let next_state = RuntimeState::build_with_fake_ip(cfg, reuse_pool)?;
             next_state.router.set_mode(prev_mode);
             apply_saved_selections(&next_state.groups, &saved_sel);
+            let _ = next_state.dns.save_fake_ip();
             let next_dns = Arc::clone(&next_state.dns);
             self.state.store(Arc::new(next_state));
             self.dns_slot.store(next_dns);
@@ -1212,5 +1241,130 @@ mod tests {
             assert_eq!(kernel.tracker.active_count(), 0);
         }
         kernel.shutdown();
+    }
+
+    #[tokio::test]
+    async fn runtime_state_drop_breaks_all_reference_cycles() {
+        let raw = r#"
+rules = ["match_all -> direct"]
+
+[kernel]
+mode = "rule"
+
+[dns]
+enabled = false
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "chained"
+type = "socks5"
+server = "127.0.0.1"
+port = 1080
+dialer_proxy = "grp"
+
+[[groups]]
+tag = "grp"
+type = "selector"
+members = ["direct"]
+"#;
+        let (cfg, _) = load_from_str(raw, ConfigFormat::Toml, |_| None).unwrap();
+        let mut refs = Vec::new();
+        for _ in 0..10 {
+            let s = Arc::new(RuntimeState::build(cfg.clone()).unwrap());
+            refs.push((
+                Arc::downgrade(&s),
+                Arc::downgrade(&s.dns),
+                Arc::downgrade(&s.outbounds),
+                Arc::downgrade(&s.outbounds["direct"]),
+                Arc::downgrade(&s.outbounds["dns"]),
+                Arc::downgrade(&s.outbounds["chained"]),
+            ));
+        }
+        for (idx, (state, dns, ob_map, direct, dns_ob, chained)) in refs.iter().enumerate() {
+            assert!(state.upgrade().is_none(), "state {idx} leaked");
+            assert!(dns.upgrade().is_none(), "dns {idx} leaked");
+            assert!(ob_map.upgrade().is_none(), "outbounds map {idx} leaked");
+            assert!(direct.upgrade().is_none(), "direct {idx} leaked");
+            assert!(dns_ob.upgrade().is_none(), "dns outbound {idx} leaked");
+            assert!(chained.upgrade().is_none(), "chained outbound {idx} leaked");
+        }
+    }
+
+    #[tokio::test]
+    async fn hot_reload_1000_times_releases_all_previous_states() {
+        let mut cfg = NebulaConfig::default();
+        cfg.dns.enabled = false;
+        cfg.api.enabled = false;
+        let kernel = NebulaKernel::start(cfg.clone()).await.unwrap();
+        let mut weak_states = Vec::with_capacity(1000);
+        let mut weak_dns = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            let prev = kernel.state();
+            weak_states.push(Arc::downgrade(&prev));
+            weak_dns.push(Arc::downgrade(&prev.dns));
+            drop(prev);
+            kernel.reload(cfg.clone()).unwrap();
+        }
+        let alive_states = weak_states.iter().filter(|w| w.upgrade().is_some()).count();
+        let alive_dns = weak_dns.iter().filter(|w| w.upgrade().is_some()).count();
+        assert_eq!(alive_states, 0, "leaked {alive_states} RuntimeStates");
+        assert_eq!(alive_dns, 0, "leaked {alive_dns} NebulaDnsResolvers");
+        kernel.shutdown();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_preserves_fake_ip_mappings_with_and_without_persistence() {
+        async fn query_a(resolver: &Arc<NebulaDnsResolver>, host: &str) -> std::net::Ipv4Addr {
+            let mut pkt = vec![0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+            for label in host.split('.') {
+                pkt.push(label.len() as u8);
+                pkt.extend_from_slice(label.as_bytes());
+            }
+            pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+            let resp = nebula_dns::handle_dns_query(resolver, &pkt).await.unwrap();
+            assert!(resp.len() >= 16, "short DNS response: {}", resp.len());
+            assert_eq!(&resp[0..2], &[0x42, 0x42]);
+            assert_eq!(&resp[6..8], &[0x00, 0x01]);
+            assert_eq!(&resp[resp.len() - 6..resp.len() - 4], &[0x00, 0x04]);
+            let n = resp.len();
+            std::net::Ipv4Addr::new(resp[n - 4], resp[n - 3], resp[n - 2], resp[n - 1])
+        }
+
+        for persist in [false, true] {
+            let tmp_path = persist.then(|| {
+                std::env::temp_dir().join(format!(
+                    "nebula-fakeip-reload-{}-{}.json",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ))
+            });
+            let mut cfg = NebulaConfig::default();
+            cfg.api.enabled = false;
+            cfg.dns.enabled = true;
+            cfg.dns.listen = Some("127.0.0.1:0".parse().unwrap());
+            cfg.dns.fake_ip.enabled = true;
+            cfg.dns.fake_ip.pool_size = 1024;
+            cfg.dns.fake_ip.persistence_path = tmp_path.clone();
+
+            let kernel = NebulaKernel::start(cfg.clone()).await.unwrap();
+            let alpha_before = query_a(&kernel.state().dns, "alpha.example").await;
+            kernel.reload(cfg.clone()).unwrap();
+            let beta_after = query_a(&kernel.state().dns, "beta.example").await;
+            let alpha_after = query_a(&kernel.state().dns, "alpha.example").await;
+
+            assert_eq!(alpha_after, alpha_before, "persist={persist}");
+            assert_ne!(beta_after, alpha_before, "persist={persist}");
+            if let Some(p) = &tmp_path {
+                assert!(p.exists(), "expected persisted fake-ip file at {p:?}");
+                let _ = std::fs::remove_file(p);
+            }
+            kernel.shutdown();
+        }
     }
 }

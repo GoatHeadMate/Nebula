@@ -14,7 +14,6 @@ use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chacha20poly1305::ChaCha20Poly1305;
-use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
 use nebula_config::{TlsConfig, TransportConfig};
 use nebula_core::{
@@ -42,7 +41,8 @@ const KDF_SALT_CONST_RESP_KEY: &[u8] = b"AEAD Resp Header Key";
 const KDF_SALT_CONST_RESP_IV: &[u8] = b"AEAD Resp Header IV";
 
 const TAG_LEN: usize = 16;
-const MAX_BODY_CHUNK: usize = 16_384;
+// V2Ray/Xray/mihomo maxChunkSize (16384) includes the 16-byte AEAD tag.
+const MAX_BODY_CHUNK: usize = 16_384 - TAG_LEN;
 
 /// VMess body encryption cipher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,18 +77,39 @@ impl VmessCipher {
     }
 }
 
-/// VMess AEAD key derivation function matching Xray/v2ray/mihomo recursive HMAC-SHA256 construction.
+/// VMess AEAD nested recursive HMAC-SHA256 KDF matching V2Ray / Xray / mihomo (`kdf.go`).
 pub fn vmess_kdf(key: &[u8], path: &[&[u8]]) -> [u8; 32] {
-    fn kdf_step(cur_key: &[u8], data: &[u8]) -> [u8; 32] {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(cur_key).expect("hmac key");
-        Mac::update(&mut mac, data);
-        mac.finalize().into_bytes().into()
+    fn eval_hash(chain: &[&[u8]], data: &[u8]) -> [u8; 32] {
+        if let Some((&k, parent)) = chain.split_last() {
+            let mut k_block = [0u8; 64];
+            if k.len() > 64 {
+                let digest = eval_hash(parent, k);
+                k_block[..32].copy_from_slice(&digest);
+            } else {
+                k_block[..k.len()].copy_from_slice(k);
+            }
+            let mut ipad = [0x36u8; 64];
+            let mut opad = [0x5cu8; 64];
+            for i in 0..64 {
+                ipad[i] ^= k_block[i];
+                opad[i] ^= k_block[i];
+            }
+            let mut inner_in = Vec::with_capacity(64 + data.len());
+            inner_in.extend_from_slice(&ipad);
+            inner_in.extend_from_slice(data);
+            let inner_hash = eval_hash(parent, &inner_in);
+            let mut outer_in = [0u8; 96];
+            outer_in[..64].copy_from_slice(&opad);
+            outer_in[64..].copy_from_slice(&inner_hash);
+            eval_hash(parent, &outer_in)
+        } else {
+            Sha256::digest(data).into()
+        }
     }
-    let mut k = b"VMess AEAD KDF".to_vec();
-    for seg in path {
-        k = kdf_step(&k, seg).to_vec();
-    }
-    kdf_step(&k, key)
+    let mut chain: Vec<&[u8]> = Vec::with_capacity(1 + path.len());
+    chain.push(b"VMess AEAD KDF");
+    chain.extend_from_slice(path);
+    eval_hash(&chain, key)
 }
 
 fn derive_cmd_key(uuid: &Uuid) -> [u8; 16] {
@@ -549,7 +570,7 @@ impl VmessStream {
                 return Ok(());
             }
             let rlen_key = vmess_kdf(&self.read_key, &[KDF_SALT_CONST_RESP_LEN_KEY]);
-            let rlen_iv = vmess_kdf(&self.read_key, &[KDF_SALT_CONST_RESP_LEN_IV]);
+            let rlen_iv = vmess_kdf(&self.read_iv, &[KDF_SALT_CONST_RESP_LEN_IV]);
             let enc_len = self.raw_in.split_to(18);
             let len_plain = Aes128Gcm::new_from_slice(&rlen_key[..16])
                 .unwrap()
@@ -565,7 +586,7 @@ impl VmessStream {
                 ));
             }
             let rh_key = vmess_kdf(&self.read_key, &[KDF_SALT_CONST_RESP_KEY]);
-            let rh_iv = vmess_kdf(&self.read_key, &[KDF_SALT_CONST_RESP_IV]);
+            let rh_iv = vmess_kdf(&self.read_iv, &[KDF_SALT_CONST_RESP_IV]);
             let enc_hdr = self.raw_in.split_to(resp_hdr_len + TAG_LEN);
             let hdr_plain = Aes128Gcm::new_from_slice(&rh_key[..16])
                 .unwrap()
@@ -803,13 +824,13 @@ mod tests {
         let resp_key: [u8; 16] = Sha256::digest(req_key)[..16].try_into().unwrap();
         let resp_iv: [u8; 16] = Sha256::digest(req_iv)[..16].try_into().unwrap();
         let rlen_key = vmess_kdf(&resp_key, &[KDF_SALT_CONST_RESP_LEN_KEY]);
-        let rlen_iv = vmess_kdf(&resp_key, &[KDF_SALT_CONST_RESP_LEN_IV]);
+        let rlen_iv = vmess_kdf(&resp_iv, &[KDF_SALT_CONST_RESP_LEN_IV]);
         let enc_len = Aes128Gcm::new_from_slice(&rlen_key[..16])
             .unwrap()
             .encrypt(Nonce::from_slice(&rlen_iv[..12]), &4u16.to_be_bytes()[..])
             .unwrap();
         let rh_key = vmess_kdf(&resp_key, &[KDF_SALT_CONST_RESP_KEY]);
-        let rh_iv = vmess_kdf(&resp_key, &[KDF_SALT_CONST_RESP_IV]);
+        let rh_iv = vmess_kdf(&resp_iv, &[KDF_SALT_CONST_RESP_IV]);
         let enc_rh = Aes128Gcm::new_from_slice(&rh_key[..16])
             .unwrap()
             .encrypt(Nonce::from_slice(&rh_iv[..12]), &[resp_v, 0, 0, 0][..])

@@ -6,7 +6,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -30,12 +30,80 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::PacketTransport;
 
-const TCP_SOCKET_BUF: usize = 256 * 1024;
-const MAX_PENDING_TX: usize = 256 * 1024;
 const PKT_POOL_CAP: usize = 256;
 const RX_BATCH_SIZE: usize = 64;
-const CHAN_CAP: usize = 64;
 const IDLE_SLEEP: Duration = Duration::from_secs(3600);
+const MIN_TCP_SOCKET_BUF: usize = 16 * 1024;
+const MID_TCP_SOCKET_BUF: usize = 32 * 1024;
+
+/// Resource limits and buffer sizing policy for [`run_tun_stack_with_config`].
+#[derive(Debug, Clone, Copy)]
+pub struct TunStackConfig {
+    /// Global budget for all active smoltcp TCP RX+TX socket buffers combined.
+    pub max_buffer_budget_bytes: usize,
+    /// Preferred per-direction TCP socket buffer size under low concurrency.
+    pub base_tcp_socket_buf_bytes: usize,
+    /// Maximum number of concurrent half-open (`Listen`/`SynReceived`) TCP flows.
+    pub max_half_open_tcp: usize,
+    /// Per-connection internal channel capacity between the stack and session handler.
+    pub chan_cap: usize,
+}
+
+impl Default for TunStackConfig {
+    fn default() -> Self {
+        Self {
+            max_buffer_budget_bytes: 128 * 1024 * 1024,
+            base_tcp_socket_buf_bytes: 128 * 1024,
+            max_half_open_tcp: 512,
+            chan_cap: 32,
+        }
+    }
+}
+
+/// Live observability counters exported by [`run_tun_stack_with_config`].
+#[derive(Debug, Default)]
+pub struct TunStackMetrics {
+    /// Total bytes currently allocated for smoltcp TCP RX+TX socket buffers.
+    pub allocated_tcp_buffer_bytes: AtomicUsize,
+    /// Number of active tracked TCP flows (half-open + established + closing).
+    pub active_tcp_flows: AtomicUsize,
+    /// Number of TCP flows still in `Listen` or `SynReceived`.
+    pub half_open_tcp_flows: AtomicUsize,
+    /// Count of SYNs dropped due to global buffer budget exhaustion.
+    pub rejected_syn_budget: AtomicU64,
+    /// Count of SYNs dropped due to half-open connection limit.
+    pub rejected_syn_half_open: AtomicU64,
+    /// Count of UDP packets dropped because the per-flow channel was full.
+    pub udp_dropped_packets: AtomicU64,
+}
+
+impl TunStackMetrics {
+    /// Returns a zero-initialized metrics collector.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[inline]
+fn choose_socket_buf(cfg: &TunStackConfig, allocated: usize) -> Option<usize> {
+    let budget = cfg.max_buffer_budget_bytes;
+    let base = cfg.base_tcp_socket_buf_bytes.max(MIN_TCP_SOCKET_BUF);
+    let desired = if allocated * 2 < budget {
+        base
+    } else if allocated * 8 < budget * 7 {
+        base.min(MID_TCP_SOCKET_BUF)
+    } else {
+        base.min(MIN_TCP_SOCKET_BUF)
+    };
+    let pair_bytes = desired.saturating_mul(2);
+    if allocated.saturating_add(pair_bytes) <= budget {
+        Some(desired)
+    } else if allocated.saturating_add(MIN_TCP_SOCKET_BUF * 2) <= budget {
+        Some(MIN_TCP_SOCKET_BUF)
+    } else {
+        None
+    }
+}
 
 struct TunVirtDevice {
     mtu: usize,
@@ -131,6 +199,9 @@ struct AcceptedTcpBridge {
     from_handler: mpsc::Receiver<TxMsg>,
     to_handler: Option<mpsc::Sender<Bytes>>,
     pending_tx: BytesMut,
+    max_pending_tx: usize,
+    sock_buf_bytes: usize,
+    counted_half_open: bool,
     src_addr: SocketAddr,
     dst_addr: SocketAddr,
     handler_shutdown: bool,
@@ -147,6 +218,28 @@ pub async fn run_tun_stack(
     mtu: u16,
     handler: Arc<dyn SessionHandler>,
     cancel: CancellationToken,
+) -> Result<()> {
+    run_tun_stack_with_config(
+        tag,
+        transport,
+        mtu,
+        handler,
+        cancel,
+        TunStackConfig::default(),
+        Arc::new(TunStackMetrics::new()),
+    )
+    .await
+}
+
+/// Runs the userspace `any_ip` TCP/UDP TUN stack with explicit resource limits and metrics.
+pub async fn run_tun_stack_with_config(
+    tag: String,
+    transport: Arc<dyn PacketTransport>,
+    mtu: u16,
+    handler: Arc<dyn SessionHandler>,
+    cancel: CancellationToken,
+    stack_cfg: TunStackConfig,
+    metrics: Arc<TunStackMetrics>,
 ) -> Result<()> {
     let tag_shared: Arc<str> = Arc::from(tag);
     let mut device = TunVirtDevice {
@@ -265,11 +358,17 @@ pub async fn run_tun_stack(
                     (in_tx, now)
                 });
                 entry.1 = now;
-                let _ = entry.0.try_send(Packet {
-                    src: Some(TargetAddr::from_socket_addr(src)),
-                    dst: TargetAddr::from_socket_addr(dst),
-                    payload: Bytes::from(payload),
-                });
+                if entry
+                    .0
+                    .try_send(Packet {
+                        src: Some(TargetAddr::from_socket_addr(src)),
+                        dst: TargetAddr::from_socket_addr(dst),
+                        payload: Bytes::from(payload),
+                    })
+                    .is_err()
+                {
+                    metrics.udp_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
 
@@ -279,15 +378,35 @@ pub async fn run_tun_stack(
                     mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
                     device.rx_queue.push_back(pkt);
                 } else if is_syn {
-                    let rx_buf = smol_tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
-                    let tx_buf = smol_tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
+                    let half_open = metrics.half_open_tcp_flows.load(Ordering::Relaxed);
+                    if half_open >= stack_cfg.max_half_open_tcp {
+                        metrics
+                            .rejected_syn_half_open
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let allocated = metrics.allocated_tcp_buffer_bytes.load(Ordering::Relaxed);
+                    let Some(per_dir_buf) = choose_socket_buf(&stack_cfg, allocated) else {
+                        metrics.rejected_syn_budget.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let rx_buf = smol_tcp::SocketBuffer::new(vec![0u8; per_dir_buf]);
+                    let tx_buf = smol_tcp::SocketBuffer::new(vec![0u8; per_dir_buf]);
                     let mut tcp = smol_tcp::Socket::new(rx_buf, tx_buf);
                     tcp.set_nagle_enabled(false);
                     tcp.set_ack_delay(None);
                     if tcp.listen((IpAddress::from(dst.ip()), dst.port())).is_ok() {
+                        let sock_buf_bytes = per_dir_buf.saturating_mul(2);
+                        metrics
+                            .allocated_tcp_buffer_bytes
+                            .fetch_add(sock_buf_bytes, Ordering::Relaxed);
+                        metrics.active_tcp_flows.fetch_add(1, Ordering::Relaxed);
+                        metrics.half_open_tcp_flows.fetch_add(1, Ordering::Relaxed);
+
                         let handle = sockets.add(tcp);
-                        let (app_tx, app_from) = mpsc::channel(CHAN_CAP);
-                        let (to_app, app_rx) = mpsc::channel(CHAN_CAP);
+                        let chan_cap = stack_cfg.chan_cap.max(4);
+                        let (app_tx, app_from) = mpsc::channel(chan_cap);
+                        let (to_app, app_rx) = mpsc::channel(chan_cap);
                         let tx_queued = Arc::new(AtomicBool::new(false));
                         let rx_queued = Arc::new(AtomicBool::new(false));
                         let rx_backpressure = Arc::new(AtomicBool::new(false));
@@ -296,6 +415,9 @@ pub async fn run_tun_stack(
                             from_handler: app_from,
                             to_handler: Some(to_app),
                             pending_tx: BytesMut::new(),
+                            max_pending_tx: per_dir_buf,
+                            sock_buf_bytes,
+                            counted_half_open: true,
                             src_addr: src,
                             dst_addr: dst,
                             handler_shutdown: false,
@@ -379,7 +501,7 @@ pub async fn run_tun_stack(
             let Some(b) = tcp_bridges[id].as_mut() else {
                 continue;
             };
-            while !b.handler_shutdown && b.pending_tx.len() < MAX_PENDING_TX {
+            while !b.handler_shutdown && b.pending_tx.len() < b.max_pending_tx {
                 match b.from_handler.try_recv() {
                     Ok(TxMsg::Data(chunk)) => b.pending_tx.extend_from_slice(&chunk),
                     Ok(TxMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -390,6 +512,15 @@ pub async fn run_tun_stack(
                 }
             }
             let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
+            if b.counted_half_open
+                && !matches!(
+                    s.state(),
+                    smol_tcp::State::Listen | smol_tcp::State::SynReceived
+                )
+            {
+                b.counted_half_open = false;
+                metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+            }
             if s.can_send()
                 && !b.pending_tx.is_empty()
                 && let Ok(sent) = s.send_slice(&b.pending_tx)
@@ -413,6 +544,15 @@ pub async fn run_tun_stack(
                 continue;
             };
             let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
+            if b.counted_half_open
+                && !matches!(
+                    s.state(),
+                    smol_tcp::State::Listen | smol_tcp::State::SynReceived
+                )
+            {
+                b.counted_half_open = false;
+                metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+            }
             if s.can_send()
                 && !b.pending_tx.is_empty()
                 && let Ok(sent) = s.send_slice(&b.pending_tx)
@@ -483,6 +623,13 @@ pub async fn run_tun_stack(
             if let Some(removed) = tcp_bridges[id].take() {
                 active_tcp_flows.remove(&(removed.src_addr, removed.dst_addr));
                 sockets.remove(removed.handle);
+                metrics
+                    .allocated_tcp_buffer_bytes
+                    .fetch_sub(removed.sock_buf_bytes, Ordering::Relaxed);
+                metrics.active_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+                if removed.counted_half_open {
+                    metrics.half_open_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+                }
                 free_ids.push(id);
             }
         }

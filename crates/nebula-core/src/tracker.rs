@@ -2,7 +2,7 @@
 
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,12 @@ const TRAFFIC_SHARDS: usize = 16;
 
 #[repr(align(64))]
 #[derive(Debug, Default)]
-struct CachePadded<T>(T);
+struct TrafficShard {
+    upload: AtomicU64,
+    download: AtomicU64,
+    active: AtomicI64,
+    total: AtomicU64,
+}
 
 fn current_shard() -> usize {
     thread_local! {
@@ -51,10 +56,7 @@ fn current_shard() -> usize {
 /// Cache-line-padded, sharded atomic counters tracking aggregate kernel traffic and connections.
 #[derive(Debug, Default)]
 pub struct TrafficStats {
-    upload_shards: [CachePadded<AtomicU64>; TRAFFIC_SHARDS],
-    download_shards: [CachePadded<AtomicU64>; TRAFFIC_SHARDS],
-    active_connections: CachePadded<AtomicU64>,
-    total_connections: CachePadded<AtomicU64>,
+    shards: [TrafficShard; TRAFFIC_SHARDS],
 }
 
 impl TrafficStats {
@@ -78,42 +80,63 @@ impl TrafficStats {
     /// Records uploaded bytes on an explicit shard index.
     #[inline]
     pub fn add_upload_sharded(&self, shard: usize, bytes: u64) {
-        self.upload_shards[shard & (TRAFFIC_SHARDS - 1)]
-            .0
+        self.shards[shard & (TRAFFIC_SHARDS - 1)]
+            .upload
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Records downloaded bytes on an explicit shard index.
     #[inline]
     pub fn add_download_sharded(&self, shard: usize, bytes: u64) {
-        self.download_shards[shard & (TRAFFIC_SHARDS - 1)]
-            .0
+        self.shards[shard & (TRAFFIC_SHARDS - 1)]
+            .download
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Returns the active connection count directly without summing traffic shards.
+    /// Records a newly opened connection on the calling thread's shard.
+    #[inline]
+    fn record_open(&self) {
+        let shard = &self.shards[current_shard()];
+        shard.active.fetch_add(1, Ordering::Relaxed);
+        shard.total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a closed connection on the calling thread's shard.
+    #[inline]
+    fn record_close(&self) {
+        self.shards[current_shard()]
+            .active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Returns the active connection count summed across shards without summing traffic.
     #[inline]
     pub fn active_connections(&self) -> u64 {
-        self.active_connections.0.load(Ordering::Relaxed)
+        let sum: i64 = self
+            .shards
+            .iter()
+            .map(|s| s.active.load(Ordering::Relaxed))
+            .sum();
+        sum.max(0) as u64
     }
 
     /// Takes a consistent snapshot of all counters summed across shards.
     pub fn snapshot(&self) -> TrafficSnapshot {
-        let upload_total = self
-            .upload_shards
-            .iter()
-            .map(|s| s.0.load(Ordering::Relaxed))
-            .sum();
-        let download_total = self
-            .download_shards
-            .iter()
-            .map(|s| s.0.load(Ordering::Relaxed))
-            .sum();
+        let mut upload_total = 0u64;
+        let mut download_total = 0u64;
+        let mut active_sum = 0i64;
+        let mut total_connections = 0u64;
+        for s in &self.shards {
+            upload_total += s.upload.load(Ordering::Relaxed);
+            download_total += s.download.load(Ordering::Relaxed);
+            active_sum += s.active.load(Ordering::Relaxed);
+            total_connections += s.total.load(Ordering::Relaxed);
+        }
         TrafficSnapshot {
             upload_total,
             download_total,
-            active_connections: self.active_connections.0.load(Ordering::Relaxed),
-            total_connections: self.total_connections.0.load(Ordering::Relaxed),
+            active_connections: active_sum.max(0) as u64,
+            total_connections,
         }
     }
 }
@@ -220,6 +243,8 @@ pub struct ConnTracker {
     connections: DashMap<ConnId, Arc<TrackedConnection>, BuildHasherDefault<ConnIdHasher>>,
     stats: Arc<TrafficStats>,
     events: broadcast::Sender<ConnEvent>,
+    /// Non-zero when at least one subscriber may exist; avoids locking the broadcast channel on the hot path.
+    sub_epoch: AtomicU64,
 }
 
 impl ConnTracker {
@@ -227,9 +252,24 @@ impl ConnTracker {
     pub fn new(event_capacity: usize) -> Self {
         let (events, _) = broadcast::channel(event_capacity.max(16));
         Self {
-            connections: DashMap::with_hasher(BuildHasherDefault::default()),
+            connections: DashMap::with_hasher_and_shard_amount(BuildHasherDefault::default(), 64),
             stats: Arc::new(TrafficStats::new()),
             events,
+            sub_epoch: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn emit_event(&self, build: impl FnOnce() -> ConnEvent) {
+        let epoch = self.sub_epoch.load(Ordering::Acquire);
+        if epoch != 0 {
+            if self.events.receiver_count() == 0 {
+                let _ =
+                    self.sub_epoch
+                        .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Relaxed);
+            } else {
+                let _ = self.events.send(build());
+            }
         }
     }
 
@@ -245,19 +285,8 @@ impl ConnTracker {
             cancel_notify: Notify::new(),
         });
         self.connections.insert(id, Arc::clone(&conn));
-        self.stats
-            .active_connections
-            .0
-            .fetch_add(1, Ordering::Relaxed);
-        self.stats
-            .total_connections
-            .0
-            .fetch_add(1, Ordering::Relaxed);
-        if self.events.receiver_count() != 0 {
-            let _ = self
-                .events
-                .send(ConnEvent::Opened(Box::new(conn.snapshot())));
-        }
+        self.stats.record_open();
+        self.emit_event(|| ConnEvent::Opened(Box::new(conn.snapshot())));
         conn
     }
 
@@ -269,17 +298,12 @@ impl ConnTracker {
     /// Remove a session without copying metadata when the caller needs no snapshot.
     fn remove(&self, id: ConnId) -> Option<Arc<TrackedConnection>> {
         let (_, conn) = self.connections.remove(&id)?;
-        self.stats
-            .active_connections
-            .0
-            .fetch_sub(1, Ordering::Relaxed);
-        if self.events.receiver_count() != 0 {
-            let _ = self.events.send(ConnEvent::Closed {
-                id,
-                upload_bytes: conn.upload_bytes.load(Ordering::Relaxed),
-                download_bytes: conn.download_bytes.load(Ordering::Relaxed),
-            });
-        }
+        self.stats.record_close();
+        self.emit_event(|| ConnEvent::Closed {
+            id,
+            upload_bytes: conn.upload_bytes.load(Ordering::Relaxed),
+            download_bytes: conn.download_bytes.load(Ordering::Relaxed),
+        });
         Some(conn)
     }
 
@@ -321,7 +345,21 @@ impl ConnTracker {
 
     /// Subscribes to connection open/close events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<ConnEvent> {
-        self.events.subscribe()
+        let rx = self.events.subscribe();
+        let mut cur = self.sub_epoch.load(Ordering::Acquire);
+        loop {
+            let next = cur.wrapping_add(1).max(1);
+            match self.sub_epoch.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        rx
     }
 
     /// Returns a shared handle to aggregate traffic statistics.
