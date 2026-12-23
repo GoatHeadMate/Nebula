@@ -407,20 +407,27 @@ impl NebulaDnsResolver {
             return Ok((Arc::from(filter_by_rtype(ips, rtype)), 60));
         }
 
-        let qtype_u16: u16 = rtype.into();
-        match self.cache.get(norm_ref, qtype_u16) {
+        self.resolve_normalized(norm_ref, rtype).await
+    }
+
+    // Caller has already normalized the domain and checked literals and hosts.
+    async fn resolve_normalized(
+        &self,
+        domain: &str,
+        rtype: RecordType,
+    ) -> Result<(Arc<[IpAddr]>, u32)> {
+        let now = std::time::Instant::now();
+        match self.cache.get_normalized_at(domain, rtype.into(), now) {
             CacheLookup::Hit(entry) => {
-                let ttl = entry.remaining_ttl_secs();
-                return Ok((entry.ips, ttl));
+                let ttl = entry.remaining_ttl_at(now);
+                Ok((entry.ips, ttl))
             }
             CacheLookup::Stale(entry) => {
-                self.spawn_swr_refresh(norm.into_owned(), rtype);
-                return Ok((entry.ips, 1));
+                self.spawn_swr_refresh(domain.to_owned(), rtype);
+                Ok((entry.ips, 1))
             }
-            CacheLookup::Miss => {}
+            CacheLookup::Miss => self.query_singleflight(domain, rtype).await,
         }
-
-        self.query_singleflight(norm_ref, rtype).await
     }
 
     /// Resolves records returning shared `(Arc<[IpAddr]>, ttl_secs)` with zero `Vec` cloning on cache hits.
@@ -595,38 +602,52 @@ impl DnsResolver for NebulaDnsResolver {
             return Ok(apply_strategy(ips.clone(), effective));
         }
 
-        let (v4_res, v6_res) = match effective {
-            ResolveStrategy::Ipv4Only => (Some(self.resolve_v4(norm_ref).await), None),
-            ResolveStrategy::Ipv6Only => (None, Some(self.resolve_v6(norm_ref).await)),
-            ResolveStrategy::PreferIpv4
-            | ResolveStrategy::PreferIpv6
-            | ResolveStrategy::DualStack => {
-                let (a, b) = tokio::join!(self.resolve_v4(norm_ref), self.resolve_v6(norm_ref));
-                (Some(a), Some(b))
+        // Collect directly from shared DNS records into the single result
+        // allocation. Family order is known without sorting the combined list.
+        let (a, aaaa) = match effective {
+            ResolveStrategy::Ipv4Only => (
+                Some(self.resolve_normalized(norm_ref, RecordType::A).await),
+                None,
+            ),
+            ResolveStrategy::Ipv6Only => (
+                None,
+                Some(self.resolve_normalized(norm_ref, RecordType::AAAA).await),
+            ),
+            _ => {
+                let (a, aaaa) = tokio::join!(
+                    self.resolve_normalized(norm_ref, RecordType::A),
+                    self.resolve_normalized(norm_ref, RecordType::AAAA)
+                );
+                (Some(a), Some(aaaa))
             }
         };
-
-        let mut combined = Vec::new();
         let mut last_err = None;
-        if let Some(res) = v4_res {
-            match res {
-                Ok(v4s) => combined.extend(v4s.into_iter().map(IpAddr::V4)),
-                Err(e) => last_err = Some(e),
+        let mut records = |result: Option<Result<(Arc<[IpAddr]>, u32)>>| match result {
+            Some(Ok((ips, _))) => Some(ips),
+            Some(Err(e)) => {
+                last_err = Some(e);
+                None
             }
+            None => None,
+        };
+        let v4 = records(a);
+        let v6 = records(aaaa);
+        let v4 = v4.as_deref().unwrap_or_default();
+        let v6 = v6.as_deref().unwrap_or_default();
+        let mut combined = Vec::with_capacity(v4.len() + v6.len());
+        let v4s = v4.iter().copied().filter(IpAddr::is_ipv4);
+        let v6s = v6.iter().copied().filter(IpAddr::is_ipv6);
+        if matches!(effective, ResolveStrategy::PreferIpv6) {
+            combined.extend(v6s.chain(v4s));
+        } else {
+            combined.extend(v4s.chain(v6s));
         }
-        if let Some(res) = v6_res {
-            match res {
-                Ok(v6s) => combined.extend(v6s.into_iter().map(IpAddr::V6)),
-                Err(e) => last_err = Some(e),
-            }
-        }
-
         if combined.is_empty() {
             return Err(last_err.unwrap_or_else(|| {
                 NebulaError::Dns(format!("no DNS records found for '{norm}'"))
             }));
         }
-        Ok(apply_strategy(combined, effective))
+        Ok(combined)
     }
 
     async fn resolve_v4(&self, host: &str) -> Result<Vec<Ipv4Addr>> {

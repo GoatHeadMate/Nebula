@@ -150,11 +150,23 @@ pub fn windows_teardown_commands(
     cmds
 }
 
+#[cfg(any(windows, test))]
+mod receive;
+
+#[cfg(windows)]
+use receive::{ReadRing, RingReader};
+
 /// Native Windows `Wintun` adapter dynamically loading `wintun.dll` at runtime.
 #[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
 pub struct WindowsWintunDevice {
     name: String,
+    reader: RingReader<WintunSession>,
+}
+
+// Keep all DLL pointers, the adapter and its session alive together, including
+// while a cancelled receive still has a blocking event wait in flight.
+#[cfg(windows)]
+struct WintunSession {
     module: *mut core::ffi::c_void,
     adapter: *mut core::ffi::c_void,
     session: *mut core::ffi::c_void,
@@ -171,10 +183,12 @@ pub struct WindowsWintunDevice {
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-unsafe impl Send for WindowsWintunDevice {}
+// SAFETY: Wintun supports concurrent sends and receives. The owned handles
+// remain valid until the final Arc drops, after all calls have returned.
+unsafe impl Send for WintunSession {}
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-unsafe impl Sync for WindowsWintunDevice {}
+unsafe impl Sync for WintunSession {}
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -262,8 +276,9 @@ impl WindowsWintunDevice {
         let wtype = wide("Nebula");
         let adapter = unsafe { fn_create(wname.as_ptr(), wtype.as_ptr(), std::ptr::null()) };
         if adapter.is_null() {
+            let err = std::io::Error::last_os_error();
             unsafe { FreeLibrary(module) };
-            return Err(NebulaError::Io(std::io::Error::last_os_error()));
+            return Err(NebulaError::Io(err));
         }
 
         // 4 MiB ring buffer capacity per Wintun guidelines.
@@ -278,8 +293,7 @@ impl WindowsWintunDevice {
         }
         let read_event = unsafe { fn_get_event(session) };
 
-        Ok(Self {
-            name: name.to_string(),
+        let handles = WintunSession {
             module,
             adapter,
             session,
@@ -292,6 +306,13 @@ impl WindowsWintunDevice {
             fn_send_packet,
             fn_free_library: FreeLibrary,
             fn_wait_for_single_object: WaitForSingleObject,
+        };
+        if read_event.is_null() {
+            return Err(NebulaError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            reader: RingReader::new(handles),
         })
     }
 
@@ -303,7 +324,7 @@ impl WindowsWintunDevice {
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-impl Drop for WindowsWintunDevice {
+impl Drop for WintunSession {
     fn drop(&mut self) {
         unsafe {
             (self.fn_end_session)(self.session);
@@ -313,46 +334,78 @@ impl Drop for WindowsWintunDevice {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl ReadRing for WintunSession {
+    fn try_read(&self, spares: &mut Vec<Vec<u8>>) -> std::io::Result<Option<Vec<u8>>> {
+        const ERROR_NO_MORE_ITEMS: i32 = 259;
+        let mut size = 0;
+        let ptr = unsafe { (self.fn_recv_packet)(self.session, &mut size) };
+        if ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(ERROR_NO_MORE_ITEMS) => Ok(None),
+                _ => Err(err),
+            };
+        }
+        // SAFETY: ReceivePacket lends us this range until ReleaseReceivePacket.
+        // No await or reference into the driver ring escapes this call.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
+        let packet = receive::copy_packet(bytes, spares);
+        unsafe { (self.fn_release_packet)(self.session, ptr) };
+        Ok(Some(packet))
+    }
+
+    fn wait_readable(&self) -> std::io::Result<()> {
+        // A bounded wait lets the last session reference go on cancellation.
+        // Both a signal and timeout require re-checking the ring.
+        match unsafe { (self.fn_wait_for_single_object)(self.read_event, 100) } {
+            0 | 258 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+}
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
 #[async_trait::async_trait]
 impl crate::device::PacketTransport for WindowsWintunDevice {
     async fn recv_packet(&self) -> nebula_core::Result<Vec<u8>> {
-        let session = self.session as usize;
-        let event = self.read_event as usize;
-        let recv_fn = self.fn_recv_packet;
-        let rel_fn = self.fn_release_packet;
-        let wait_fn = self.fn_wait_for_single_object;
+        Ok(self.reader.recv_one().await?)
+    }
 
-        tokio::task::spawn_blocking(move || {
-            loop {
-                let mut size = 0u32;
-                let ptr = unsafe { recv_fn(session as *mut _, &mut size) };
-                if !ptr.is_null() {
-                    let data = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
-                    unsafe { rel_fn(session as *mut _, ptr) };
-                    return Ok(data);
-                }
-                let wait_res = unsafe { wait_fn(event as *mut _, 100) };
-                if wait_res == 0xFFFF_FFFF {
-                    return Err(nebula_core::NebulaError::Io(std::io::Error::last_os_error()));
-                }
-            }
-        })
-        .await
-        .map_err(|e| nebula_core::NebulaError::Internal(e.to_string()))?
+    async fn recv_packets(
+        &self,
+        batch: &mut Vec<Vec<u8>>,
+        max: usize,
+    ) -> nebula_core::Result<usize> {
+        Ok(self.reader.recv(batch, max, &mut Vec::new()).await?)
+    }
+
+    fn reuses_rx_buffers(&self) -> bool {
+        true
+    }
+
+    async fn recv_packets_reusing(
+        &self,
+        batch: &mut Vec<Vec<u8>>,
+        max: usize,
+        spares: &mut Vec<Vec<u8>>,
+    ) -> nebula_core::Result<usize> {
+        Ok(self.reader.recv(batch, max, spares).await?)
     }
 
     async fn send_packet(&self, pkt: &[u8]) -> nebula_core::Result<()> {
-        let len = u32::try_from(pkt.len())
+        let ring = &self.reader.ring;
+        let len = u16::try_from(pkt.len())
             .map_err(|_| nebula_core::NebulaError::Protocol("Wintun packet too large".into()))?;
-        let ptr = unsafe { (self.fn_alloc_send)(self.session, len) };
+        let ptr = unsafe { (ring.fn_alloc_send)(ring.session, u32::from(len)) };
         if ptr.is_null() {
             return Err(nebula_core::NebulaError::Io(std::io::Error::last_os_error()));
         }
         unsafe {
             std::ptr::copy_nonoverlapping(pkt.as_ptr(), ptr, pkt.len());
-            (self.fn_send_packet)(self.session, ptr);
+            (ring.fn_send_packet)(ring.session, ptr);
         }
         Ok(())
     }

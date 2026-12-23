@@ -191,6 +191,9 @@ pub async fn handle_socks5_tcp_with_buf(
 
         let meta = SessionMetadata::new(tag, "socks5", Network::Tcp, peer, dst);
         if initial.is_empty() {
+            drop(initial);
+            drop(reply);
+            drop(methods);
             return handler.handle_tcp_native(stream, meta).await;
         }
         let wrapped: ProxyStream = Box::new(PrefixedStream::new(Box::new(stream), initial));
@@ -389,7 +392,7 @@ struct Socks5InboundPacketConn {
 #[async_trait]
 impl PacketConn for Socks5InboundPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut buf = vec![0u8; 65535];
+        let mut buf = nebula_core::UdpBufPool::global().checkout();
         let (n, src_sock) = self.socket.recv_from(&mut buf).await?;
         if n < 4 {
             return Err(NebulaError::Protocol(

@@ -30,6 +30,22 @@ pub trait PacketTransport: Send + Sync {
         Ok(1)
     }
 
+    /// Whether the receive path can refill packet buffers returned by the stack.
+    fn reuses_rx_buffers(&self) -> bool {
+        false
+    }
+
+    /// Like recv_packets, with spare buffers from previously consumed packets.
+    /// Called only when the transport opts in via reuses_rx_buffers.
+    async fn recv_packets_reusing(
+        &self,
+        batch: &mut Vec<Vec<u8>>,
+        max: usize,
+        _spares: &mut Vec<Vec<u8>>,
+    ) -> Result<usize> {
+        self.recv_packets(batch, max).await
+    }
+
     /// Sends an owned packet buffer, returning it for pooling when the transport copied it out.
     async fn send_packet_owned(&self, pkt: Vec<u8>) -> Result<Option<Vec<u8>>> {
         self.send_packet(&pkt).await?;

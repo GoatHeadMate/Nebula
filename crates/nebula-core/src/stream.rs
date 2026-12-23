@@ -16,6 +16,7 @@ use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::address::TargetAddr;
+use crate::buffer::{ScratchGuard, checkout_scratch};
 use crate::error::{NebulaError, Result};
 use crate::tracker::TrafficStats;
 
@@ -318,8 +319,30 @@ const RELAY_SCRATCH_SIZE: usize = 64 * 1024;
 const GLOBAL_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const MAX_PUMP_ITERS: usize = 16;
 
+thread_local! {
+    // One tail buffer per worker. Never keep connection-local spare capacity
+    // across idle periods and never borrow thread-local storage across I/O.
+    static SPARE_TAIL: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+// Move large blocked writes into the connection without a second allocation
+// or memcpy. Small tails must not pin an entire 64 KiB scratch buffer.
+enum PendingWrite {
+    Tail(Vec<u8>),
+    Full(ScratchGuard),
+}
+
+impl PendingWrite {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Tail(bytes) => bytes,
+            Self::Full(scratch) => scratch,
+        }
+    }
+}
+
 struct DirectionState<'a> {
-    pending: Vec<u8>,
+    pending: Option<PendingWrite>,
     pos: usize,
     cap: usize,
     total: u64,
@@ -341,7 +364,7 @@ impl<'a> DirectionState<'a> {
         direction: &'static str,
     ) -> Self {
         Self {
-            pending: Vec::new(),
+            pending: None,
             pos: 0,
             cap: 0,
             total: 0,
@@ -368,6 +391,38 @@ impl<'a> DirectionState<'a> {
                 }
             }
             self.pending_global = 0;
+        }
+    }
+
+    #[inline]
+    fn account_write(&mut self, written: usize) {
+        self.write_blocked_since = None;
+        let delta = written as u64;
+        self.total += delta;
+        self.counter.fetch_add(delta, Ordering::Relaxed);
+        self.pending_global += delta;
+        if self.pending_global >= GLOBAL_FLUSH_THRESHOLD {
+            self.flush_global();
+        }
+    }
+
+    fn keep_unwritten(&mut self, scratch: ScratchGuard, written: usize, end: usize) {
+        let remaining = end - written;
+        if remaining >= RELAY_SCRATCH_SIZE / 2 {
+            self.pending = Some(PendingWrite::Full(scratch));
+            self.pos = written;
+            self.cap = end;
+        } else {
+            let mut tail = SPARE_TAIL
+                .try_with(std::cell::Cell::take)
+                .unwrap_or_default();
+            if tail.capacity() < remaining {
+                tail = Vec::with_capacity(remaining.next_power_of_two());
+            }
+            tail.extend_from_slice(&scratch[written..end]);
+            self.pending = Some(PendingWrite::Tail(tail));
+            self.pos = 0;
+            self.cap = remaining;
         }
     }
 
@@ -422,9 +477,11 @@ impl<'a> DirectionState<'a> {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        // Reuse one checkout for the whole pump, including partial write retries.
+        let mut scratch = None;
         for _ in 0..MAX_PUMP_ITERS {
-            if self.pos < self.cap {
-                match Pin::new(&mut *writer).poll_write(cx, &self.pending[self.pos..self.cap]) {
+            if let Some(pending) = &self.pending {
+                match Pin::new(&mut *writer).poll_write(cx, &pending.bytes()[self.pos..self.cap]) {
                     Poll::Ready(Ok(0)) => {
                         self.flush_global();
                         return Poll::Ready(Err(NebulaError::Io(io::Error::from(
@@ -432,17 +489,18 @@ impl<'a> DirectionState<'a> {
                         ))));
                     }
                     Poll::Ready(Ok(w)) => {
-                        self.write_blocked_since = None;
                         *made_progress = true;
+                        self.account_write(w);
                         self.pos += w;
-                        let delta = w as u64;
-                        self.total += delta;
-                        self.counter.fetch_add(delta, Ordering::Relaxed);
-                        self.pending_global += delta;
-                        if self.pending_global >= GLOBAL_FLUSH_THRESHOLD {
-                            self.flush_global();
-                        }
                         if self.pos == self.cap {
+                            match self.pending.take() {
+                                Some(PendingWrite::Full(buf)) => scratch = Some(buf),
+                                Some(PendingWrite::Tail(mut tail)) => {
+                                    tail.clear();
+                                    let _ = SPARE_TAIL.try_with(|spare| spare.set(tail));
+                                }
+                                None => unreachable!(),
+                            }
                             self.pos = 0;
                             self.cap = 0;
                         }
@@ -481,74 +539,41 @@ impl<'a> DirectionState<'a> {
                 };
             }
 
-            let step = {
-                let mut scratch = crate::buffer::checkout_scratch(RELAY_SCRATCH_SIZE);
-                let mut read_buf = ReadBuf::new(&mut scratch);
-                match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => {
-                        *made_progress = true;
-                        let n = read_buf.filled().len();
-                        if n == 0 {
-                            self.shutting_down = true;
-                            Ok(true) // continue loop to run poll_shutdown
-                        } else {
-                            let filled = &scratch[..n];
-                            match Pin::new(&mut *writer).poll_write(cx, filled) {
-                                Poll::Ready(Ok(0)) => {
-                                    Err(NebulaError::Io(io::Error::from(io::ErrorKind::WriteZero)))
-                                }
-                                Poll::Ready(Ok(w)) => {
-                                    self.write_blocked_since = None;
-                                    let delta = w as u64;
-                                    self.total += delta;
-                                    self.counter.fetch_add(delta, Ordering::Relaxed);
-                                    self.pending_global += delta;
-                                    if self.pending_global >= GLOBAL_FLUSH_THRESHOLD {
-                                        self.flush_global();
-                                    }
-                                    if w < n {
-                                        let rem = n - w;
-                                        if self.pending.len() < rem {
-                                            self.pending.resize(rem, 0);
-                                        }
-                                        self.pending[..rem].copy_from_slice(&filled[w..n]);
-                                        self.pos = 0;
-                                        self.cap = rem;
-                                    }
-                                    Ok(true)
-                                }
-                                Poll::Ready(Err(e)) => Err(NebulaError::Io(e)),
-                                Poll::Pending => {
-                                    if self.pending.len() < n {
-                                        self.pending.resize(n, 0);
-                                    }
-                                    self.pending[..n].copy_from_slice(filled);
-                                    self.pos = 0;
-                                    self.cap = n;
-                                    Ok(false)
-                                }
-                            }
-                        }
-                    }
-                    Poll::Ready(Err(e)) => Err(NebulaError::Io(e)),
-                    Poll::Pending => Ok(false),
-                }
-            };
-
-            match step {
-                Ok(true) => continue,
-                Ok(false) => {
+            let buf = scratch.get_or_insert_with(|| checkout_scratch(RELAY_SCRATCH_SIZE));
+            let mut read_buf = ReadBuf::new(buf);
+            match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                Poll::Pending => {
                     self.flush_global();
-                    if self.pos < self.cap
-                        && let Some(err) = self.poll_write_block_timeout(write_timer, idle, cx)
-                    {
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                Poll::Ready(Ok(())) => {}
+            }
+            *made_progress = true;
+            let filled = read_buf.filled();
+            let n = filled.len();
+            if n == 0 {
+                self.shutting_down = true;
+                continue;
+            }
+            match Pin::new(&mut *writer).poll_write(cx, filled) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()));
+                }
+                Poll::Ready(Ok(w)) => {
+                    self.account_write(w);
+                    if w < n {
+                        self.keep_unwritten(scratch.take().unwrap(), w, n);
+                    }
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                Poll::Pending => {
+                    self.keep_unwritten(scratch.take().unwrap(), 0, n);
+                    self.flush_global();
+                    if let Some(err) = self.poll_write_block_timeout(write_timer, idle, cx) {
                         return Poll::Ready(Err(err));
                     }
                     return Poll::Pending;
-                }
-                Err(e) => {
-                    self.flush_global();
-                    return Poll::Ready(Err(e));
                 }
             }
         }
@@ -562,5 +587,62 @@ impl<'a> DirectionState<'a> {
 impl Drop for DirectionState<'_> {
     fn drop(&mut self) {
         self.flush_global();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn stalled_relay_preserves_partial_writes_and_releases_pending_storage() {
+        for first_write in [1024, RELAY_SCRATCH_SIZE - 7] {
+            let (mut src, mut reader) = duplex(RELAY_SCRATCH_SIZE);
+            let (mut writer, mut dst) = duplex(first_write);
+            let data: Vec<u8> = (0..RELAY_SCRATCH_SIZE).map(|i| (i % 251) as u8).collect();
+            src.write_all(&data).await.unwrap();
+            let counter = AtomicU64::new(0);
+            let mut state = DirectionState::new(&counter, None, true, "test");
+            let mut timer = std::pin::pin!(None::<Sleep>);
+            let mut got = vec![0; data.len()];
+            for offset in (0..data.len()).step_by(first_write) {
+                // Tokio may cooperatively yield even on a writable duplex.
+                // Poll with a real waker and wait for the next successful write.
+                let step = std::future::poll_fn(|cx| {
+                    let mut progress = false;
+                    let mut yielded = false;
+                    let result = state.poll_transfer(
+                        &mut reader,
+                        &mut writer,
+                        &mut timer,
+                        Duration::from_secs(10),
+                        &mut progress,
+                        &mut yielded,
+                        cx,
+                    );
+                    assert!(result.is_pending());
+                    if state.total > offset as u64 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                });
+                tokio::time::timeout(Duration::from_secs(2), step)
+                    .await
+                    .unwrap();
+                if offset == 0 {
+                    assert_eq!(
+                        matches!(state.pending, Some(PendingWrite::Full(_))),
+                        first_write == 1024
+                    );
+                }
+                let end = (offset + first_write).min(data.len());
+                dst.read_exact(&mut got[offset..end]).await.unwrap();
+            }
+            assert_eq!(got, data);
+            assert!(state.pending.is_none());
+            assert_eq!(counter.load(Ordering::Relaxed), data.len() as u64);
+        }
     }
 }

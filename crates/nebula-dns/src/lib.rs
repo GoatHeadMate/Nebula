@@ -991,6 +991,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_dual_stack_preserves_family_order_and_filtering() {
+        let resolver =
+            NebulaDnsResolver::with_upstreams(&DnsConfig::default(), Default::default()).unwrap();
+        let host = "example.test";
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v4b: IpAddr = "192.0.2.2".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        resolver
+            .cache()
+            .insert(host, RecordType::A.into(), vec![v4, v6, v4b], 120);
+        resolver
+            .cache()
+            .insert(host, RecordType::AAAA.into(), vec![v4, v6], 120);
+        for (strategy, expected) in [
+            (ResolveStrategy::DualStack, vec![v4, v4b, v6]),
+            (ResolveStrategy::PreferIpv6, vec![v6, v4, v4b]),
+            (ResolveStrategy::Ipv4Only, vec![v4, v4b]),
+            (ResolveStrategy::Ipv6Only, vec![v6]),
+        ] {
+            assert_eq!(
+                resolver
+                    .resolve_ips("EXAMPLE.Test.", strategy)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn dns_cache_hit_shares_arc_slice_and_cow_borrows_lowercase() {
         use std::borrow::Cow;
 

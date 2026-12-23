@@ -29,8 +29,12 @@ pub struct CachedEntry {
 impl CachedEntry {
     /// Returns remaining freshness TTL in whole seconds (minimum 1).
     pub fn remaining_ttl_secs(&self) -> u32 {
+        self.remaining_ttl_at(Instant::now())
+    }
+
+    pub(crate) fn remaining_ttl_at(&self, now: Instant) -> u32 {
         self.expires_at
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(now)
             .as_secs()
             .clamp(1, u64::from(u32::MAX)) as u32
     }
@@ -121,8 +125,12 @@ impl DnsCache {
     /// Looks up a domain and record type at a caller-supplied instant (useful for deterministic tests).
     pub fn get_at(&self, domain: &str, qtype: u16, now: Instant) -> CacheLookup {
         let norm = normalize_domain_cow(domain);
+        self.get_normalized_at(norm.as_ref(), qtype, now)
+    }
+
+    pub(crate) fn get_normalized_at(&self, norm: &str, qtype: u16, now: Instant) -> CacheLookup {
         let mut cache = self.entries.lock();
-        let Some(entry) = cache.get(norm.as_ref()).and_then(|r| r.get_cloned(qtype)) else {
+        let Some(entry) = cache.get(norm).and_then(|r| r.get_cloned(qtype)) else {
             return CacheLookup::Miss;
         };
         if now <= entry.expires_at {
@@ -130,10 +138,10 @@ impl DnsCache {
         } else if now <= entry.stale_until {
             CacheLookup::Stale(entry)
         } else {
-            if let Some(rec) = cache.get_mut(norm.as_ref()) {
+            if let Some(rec) = cache.get_mut(norm) {
                 rec.remove(qtype);
                 if rec.is_empty() {
-                    cache.pop(norm.as_ref());
+                    cache.pop(norm);
                 }
             }
             CacheLookup::Miss

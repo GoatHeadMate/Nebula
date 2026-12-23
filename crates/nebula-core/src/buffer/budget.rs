@@ -99,7 +99,7 @@ impl FairWaitQueue {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         q.push_back(WaitEntry {
             id,
-            wanted,
+            wanted: wanted.max(1),
             waker: waker.clone(),
         });
         self.count.fetch_add(1, Ordering::SeqCst);
@@ -126,16 +126,22 @@ impl FairWaitQueue {
         if avail == 0 || !self.has_waiters() {
             return;
         }
-        let mut to_wake = Vec::new();
+        // Most releases notify just one writer. Keep its waker on the stack.
+        let mut first = None;
+        let mut others = Vec::new();
         {
             let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let mut rem = avail;
             while let Some(front) = q.front() {
-                if to_wake.is_empty() || front.wanted <= rem {
+                if first.is_none() || front.wanted <= rem {
                     let entry = q.pop_front().unwrap();
                     self.count.fetch_sub(1, Ordering::SeqCst);
                     rem = rem.saturating_sub(entry.wanted);
-                    to_wake.push(entry.waker);
+                    if first.is_none() {
+                        first = Some(entry.waker);
+                    } else {
+                        others.push(entry.waker);
+                    }
                     if rem == 0 {
                         break;
                     }
@@ -144,7 +150,7 @@ impl FairWaitQueue {
                 }
             }
         }
-        for w in to_wake {
+        for w in first.into_iter().chain(others) {
             w.wake();
         }
     }
@@ -423,12 +429,14 @@ impl ScopedByteBudget {
         }
 
         let global_take = self.global.try_reserve_up_to(dir, conn_take);
-        if global_take == 0 {
-            atomic_sub_packed(&self.conn_used, dir, conn_take);
-            return ReserveOutcome::GlobalFull;
-        }
         if global_take < conn_take {
-            atomic_sub_packed(&self.conn_used, dir, conn_take - global_take);
+            // Another task can observe ConnFull during the speculative reservation.
+            // Return unused local capacity without touching committed byte counters.
+            let after = atomic_sub_packed(&self.conn_used, dir, conn_take - global_take);
+            self.wake_local(dir, after);
+            if global_take == 0 {
+                return ReserveOutcome::GlobalFull;
+            }
         }
 
         // Observer is notified AFTER both internal reservations succeed so observers
@@ -453,8 +461,6 @@ impl ScopedByteBudget {
             is_global: false,
             wanted,
             entry_id: None,
-            registered: false,
-            consumed: false,
         }
     }
 
@@ -466,8 +472,21 @@ impl ScopedByteBudget {
             is_global: true,
             wanted,
             entry_id: None,
-            registered: false,
-            consumed: false,
+        }
+    }
+
+    #[inline]
+    fn wake_local(&self, dir: BudgetDirection, conn_after: u64) {
+        let opp = dir.opposite();
+        // Wake per-connection waiters strictly against local connection availability
+        // so a conn-waiter woken while global is still full transitions to wait_global().
+        if self.waiters(dir).has_waiters() {
+            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, dir);
+            self.waiters(dir).wake_up_to(avail);
+        }
+        if self.waiters(opp).has_waiters() {
+            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, opp);
+            self.waiters(opp).wake_up_to(avail);
         }
     }
 
@@ -484,16 +503,7 @@ impl ScopedByteBudget {
         let conn_after = atomic_sub_packed(&self.conn_used, dir, bytes);
 
         let opp = dir.opposite();
-        // Wake per-connection waiters strictly against local connection availability
-        // so a conn-waiter woken while global is still full transitions to wait_global().
-        if self.waiters(dir).has_waiters() {
-            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, dir);
-            self.waiters(dir).wake_up_to(avail);
-        }
-        if self.waiters(opp).has_waiters() {
-            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, opp);
-            self.waiters(opp).wake_up_to(avail);
-        }
+        self.wake_local(dir, conn_after);
         if self.global.waiters(dir).has_waiters() {
             let avail =
                 available_in_packed(self.global.limit, self.global.floor, global_after, dir);
@@ -517,11 +527,24 @@ pub struct BudgetWaitFuture {
     is_global: bool,
     wanted: usize,
     entry_id: Option<u64>,
-    registered: bool,
-    consumed: bool,
 }
 
 impl BudgetWaitFuture {
+    /// Retry the actual reservation after a notification. A notification does not
+    /// own any bytes. The other limit may have changed since we went to sleep.
+    /// On Ready, discard this waiter and use the returned outcome for the next step.
+    pub fn poll_reserve(&mut self, cx: &mut Context<'_>, want: usize) -> Poll<ReserveOutcome> {
+        std::task::ready!(Pin::new(&mut *self).poll(cx));
+        let outcome = self.budget.try_reserve_up_to_dir(self.dir, want);
+        let queue = wait_queue_for(&self.budget, self.dir, self.is_global);
+        if queue.has_waiters() && self.wait_available() > 0 {
+            // Pass the baton to just one FIFO successor. It will check both
+            // limits again and pass on any remaining capacity after its attempt.
+            queue.wake_up_to(1);
+        }
+        Poll::Ready(outcome)
+    }
+
     #[inline]
     fn wait_available(&self) -> usize {
         if self.is_global {
@@ -551,32 +574,16 @@ impl Future for BudgetWaitFuture {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let queue = wait_queue_for(&this.budget, this.dir, this.is_global);
-        let avail = if this.is_global {
-            this.budget.global.available_for(this.dir)
-        } else {
-            this.budget.conn_available_for(this.dir)
-        };
-        if avail > 0 {
-            let was_queued = queue.cancel(&mut this.entry_id);
-            if this.registered && !was_queued {
-                this.registered = false;
-            }
-            this.consumed = true;
+        if this.wait_available() > 0 {
+            queue.cancel(&mut this.entry_id);
             return Poll::Ready(());
         }
         if queue.register_or_poll(&mut this.entry_id, this.wanted, cx.waker()) {
-            this.registered = false;
-            this.consumed = true;
             return Poll::Ready(());
         }
-        this.registered = true;
-        // Double-check after registration under SeqCst to eliminate lost wakeups.
+        // A release can race with registration.
         if this.wait_available() > 0 {
-            let queue = wait_queue_for(&this.budget, this.dir, this.is_global);
-            if queue.cancel(&mut this.entry_id) {
-                this.registered = false;
-            }
-            this.consumed = true;
+            queue.cancel(&mut this.entry_id);
             return Poll::Ready(());
         }
         Poll::Pending
@@ -585,17 +592,13 @@ impl Future for BudgetWaitFuture {
 
 impl Drop for BudgetWaitFuture {
     fn drop(&mut self) {
-        if self.consumed {
-            return;
-        }
-        let queue = wait_queue_for(&self.budget, self.dir, self.is_global);
-        let was_queued = queue.cancel(&mut self.entry_id);
-        // If we were already popped & woken by a releaser before being polled to completion,
-        // hand the wakeup off to the next FIFO waiter so it cannot stall.
-        if self.registered && !was_queued {
-            self.registered = false;
-            let avail = self.wait_available();
-            queue.wake_up_to(avail);
+        // Only a pending poll leaves an ID. If it was already removed, the
+        // releaser selected this waiter, but the caller cancelled before retrying.
+        if self.entry_id.is_some() {
+            let queue = wait_queue_for(&self.budget, self.dir, self.is_global);
+            if !queue.cancel(&mut self.entry_id) {
+                queue.wake_up_to(self.wait_available());
+            }
         }
     }
 }

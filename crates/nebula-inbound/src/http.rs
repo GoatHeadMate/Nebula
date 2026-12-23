@@ -36,46 +36,72 @@ pub async fn handle_http_stream(
     .await
 }
 
-/// Native `TcpStream` fast path for HTTP CONNECT avoiding `Box<dyn AsyncStream>` allocation.
+/// Own only the parsed destination and any early tunnel bytes across awaits.
+pub(super) enum HttpStart {
+    Connect(TargetAddr, BytesMut),
+    Buffered(BytesMut),
+}
+
+impl HttpStart {
+    pub(super) fn parse(initial: &[u8], users: &[UserCredential]) -> Result<Self> {
+        if users.is_empty()
+            && let Some(end) = initial.windows(4).position(|w| w == b"\r\n\r\n")
+            && let Some(line_end) = initial[..end + 2].windows(2).position(|w| w == b"\r\n")
+            && let Ok(line) = std::str::from_utf8(&initial[..line_end])
+        {
+            let mut parts = line.split_whitespace();
+            if let (Some(method), Some(target)) = (parts.next(), parts.next())
+                && method.eq_ignore_ascii_case("CONNECT")
+            {
+                return Ok(Self::Connect(
+                    target.parse()?,
+                    BytesMut::from(&initial[end + 4..]),
+                ));
+            }
+        }
+        let mut buf = BytesMut::with_capacity(initial.len().max(512));
+        buf.extend_from_slice(initial);
+        Ok(Self::Buffered(buf))
+    }
+}
+
+/// Native TCP handler for callers with an initial HTTP prefix.
 pub async fn handle_http_tcp_with_initial(
-    mut stream: tokio::net::TcpStream,
+    stream: tokio::net::TcpStream,
     initial: &[u8],
     peer: SocketAddr,
     tag: Arc<str>,
     users: &[UserCredential],
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
-    if users.is_empty()
-        && let Some(pos) = initial.windows(4).position(|w| w == b"\r\n\r\n")
-    {
-        let header_end = pos + 4;
-        let header = &initial[..header_end];
-        if let Some(line_end) = header.windows(2).position(|w| w == b"\r\n")
-            && let Ok(req_line) = std::str::from_utf8(&header[..line_end])
-        {
-            let mut parts = req_line.split_whitespace();
-            if let (Some(method), Some(target_raw)) = (parts.next(), parts.next())
-                && method.eq_ignore_ascii_case("CONNECT")
-            {
-                let dst: TargetAddr = target_raw.parse()?;
-                stream
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-                let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
-                if header_end == initial.len() {
-                    return handler.handle_tcp_native(stream, meta).await;
-                }
-                let wrapped: ProxyStream = Box::new(PrefixedStream::new(
-                    Box::new(stream),
-                    BytesMut::from(&initial[header_end..]),
-                ));
-                return handler.handle_tcp(wrapped, meta).await;
+    let start = HttpStart::parse(initial, users)?;
+    handle_http_tcp_with_initial_data(stream, start, peer, tag, users, handler).await
+}
+
+pub(super) async fn handle_http_tcp_with_initial_data(
+    mut stream: tokio::net::TcpStream,
+    start: HttpStart,
+    peer: SocketAddr,
+    tag: Arc<str>,
+    users: &[UserCredential],
+    handler: Arc<dyn SessionHandler>,
+) -> Result<()> {
+    match start {
+        HttpStart::Connect(dst, tail) => {
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
+            if tail.is_empty() {
+                return handler.handle_tcp_native(stream, meta).await;
             }
+            let wrapped = Box::new(PrefixedStream::new(Box::new(stream), tail));
+            handler.handle_tcp(wrapped, meta).await
+        }
+        HttpStart::Buffered(buf) => {
+            handle_http_tcp_with_buf(stream, buf, peer, tag, users, handler).await
         }
     }
-    let mut buf = BytesMut::with_capacity(initial.len().max(512));
-    buf.extend_from_slice(initial);
-    handle_http_tcp_with_buf(stream, buf, peer, tag, users, handler).await
 }
 
 /// Native `TcpStream` HTTP proxy parser keeping fragmented and authenticated `CONNECT`
@@ -120,6 +146,7 @@ pub async fn handle_http_tcp_with_buf(
             stream.flush().await?;
             let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
             if leftover.is_empty() {
+                drop(buf);
                 return handler.handle_tcp_native(stream, meta).await;
             }
             let wrapped: ProxyStream = Box::new(PrefixedStream::new(
@@ -171,6 +198,7 @@ pub async fn handle_http_tcp_with_buf(
         stream.flush().await?;
         let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
         if leftover.is_empty() {
+            drop(buf);
             return handler.handle_tcp_native(stream, meta).await;
         }
         let wrapped: ProxyStream = Box::new(PrefixedStream::new(

@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
 use nebula_core::{
-    BudgetDirection, ByteBudget, ByteBudgetObserver, ByteLease, NebulaError, Network, Packet,
-    PacketConn, ProxyStream, ReserveOutcome, Result, ScopedByteBudget, SessionMetadata, TargetAddr,
+    BudgetDirection, BudgetWaitFuture, ByteBudget, ByteBudgetObserver, ByteLease, NebulaError,
+    Network, Packet, PacketConn, ProxyStream, ReserveOutcome, Result, ScopedByteBudget,
+    SessionMetadata, TargetAddr,
 };
 use nebula_inbound::SessionHandler;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
@@ -200,6 +201,7 @@ fn choose_socket_buf(cfg: &TunStackConfig, allocated: usize) -> Option<usize> {
 struct TunVirtDevice {
     mtu: usize,
     rx_queue: VecDeque<Vec<u8>>,
+    rx_spares: Option<Vec<Vec<u8>>>,
     tx_queue: VecDeque<Vec<u8>>,
     pkt_pool: Vec<Vec<u8>>,
 }
@@ -212,13 +214,27 @@ impl TunVirtDevice {
     }
 }
 
-struct RxTok(Vec<u8>);
-impl RxToken for RxTok {
+// Retain at most one batch of ordinary MTU packets (128 KiB total).
+// Jumbo packets and transports that already transfer ownership bypass the pool.
+fn recycle_rx(spares: Option<&mut Vec<Vec<u8>>>, mut pkt: Vec<u8>) {
+    if let Some(pool) = spares
+        && pool.len() < RX_BATCH_SIZE
+        && pkt.capacity() <= 2048
+    {
+        pkt.clear();
+        pool.push(pkt);
+    }
+}
+
+struct RxTok<'a>(Vec<u8>, Option<&'a mut Vec<Vec<u8>>>);
+impl RxToken for RxTok<'_> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        let result = f(&self.0);
+        recycle_rx(self.1, self.0);
+        result
     }
 }
 
@@ -245,7 +261,7 @@ impl<'a> TxToken for TxTok<'a> {
 
 impl Device for TunVirtDevice {
     type RxToken<'a>
-        = RxTok
+        = RxTok<'a>
     where
         Self: 'a;
     type TxToken<'a>
@@ -256,7 +272,7 @@ impl Device for TunVirtDevice {
     fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
         Some((
-            RxTok(pkt),
+            RxTok(pkt, self.rx_spares.as_mut()),
             TxTok {
                 tx_queue: &mut self.tx_queue,
                 pkt_pool: &mut self.pkt_pool,
@@ -301,7 +317,7 @@ impl ByteBudgetObserver for TunBudgetObserver {
 
     #[inline]
     fn on_released_wake(&self, _dir: BudgetDirection) {
-        if self.has_rx_waiters.load(Ordering::Acquire) {
+        if self.has_rx_waiters.load(Ordering::SeqCst) {
             self.rx_budget_woken.store(true, Ordering::Release);
             self.io_notify.notify_one();
         }
@@ -428,7 +444,7 @@ fn spawn_bridge_handler(
         read_buf: Bytes::new(),
         read_lease: None,
         reserve_fut: std::sync::Mutex::new(None),
-        budget_wait_fut: std::sync::Mutex::new(None),
+        budget_wait_fut: None,
         shutdown_sent: false,
     });
     let meta = SessionMetadata::new(
@@ -516,6 +532,9 @@ pub async fn run_tun_stack_with_config(
     let mut device = TunVirtDevice {
         mtu: usize::from(mtu.max(576)),
         rx_queue: VecDeque::new(),
+        rx_spares: transport
+            .reuses_rx_buffers()
+            .then(|| Vec::with_capacity(RX_BATCH_SIZE)),
         tx_queue: VecDeque::new(),
         pkt_pool: Vec::with_capacity(64),
     };
@@ -592,9 +611,17 @@ pub async fn run_tun_stack_with_config(
             _ = gc_tick.tick() => {
                 gc_fired = true;
             }
-            pkt_res = transport.recv_packets(&mut rx_batch, RX_BATCH_SIZE) => {
-                if pkt_res.is_err() {
-                    break;
+            pkt_res = async {
+                match &mut device.rx_spares {
+                    Some(spares) => transport.recv_packets_reusing(&mut rx_batch, RX_BATCH_SIZE, spares).await,
+                    None => transport.recv_packets(&mut rx_batch, RX_BATCH_SIZE).await,
+                }
+            } => {
+                if let Err(err) = pkt_res {
+                    if cancel.is_cancelled() || matches!(err, NebulaError::Closed(_)) {
+                        break;
+                    }
+                    return Err(err);
                 }
             }
             Some((client_addr, reply_pkt)) = udp_out_rx.recv() => {
@@ -624,6 +651,7 @@ pub async fn run_tun_stack_with_config(
         // 1. Ingest batched RX IP packets (UDP routed by 4-tuple `(src, dst)`).
         for pkt in rx_batch.drain(..) {
             if let Some((src, dst, payload)) = parse_udp_packet(&pkt) {
+                recycle_rx(device.rx_spares.as_mut(), pkt);
                 let now = Instant::now();
                 let key = (src, dst);
                 let packet = Packet {
@@ -958,6 +986,11 @@ pub async fn run_tun_stack_with_config(
                 while s.can_recv() {
                     let Ok(permit) = to_handler.try_reserve() else {
                         b.rx_backpressure.store(true, Ordering::Release);
+                        // The handler could have drained a slot before the flag
+                        // was published. Recheck it before parking this bridge.
+                        if to_handler.capacity() > 0 && !to_handler.is_closed() {
+                            continue;
+                        }
                         metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
                         break;
                     };
@@ -994,7 +1027,13 @@ pub async fn run_tun_stack_with_config(
                         if !b.in_rx_wait_queue {
                             b.in_rx_wait_queue = true;
                             rx_budget_waiters.push_back(id);
-                            has_rx_waiters.store(true, Ordering::Release);
+                            has_rx_waiters.store(true, Ordering::SeqCst);
+                        }
+                        // Cover a release between the failed reservation and
+                        // publishing the waiter to the budget observer.
+                        if b.budget.available_for(BudgetDirection::Rx) > 0 {
+                            rx_budget_woken.store(true, Ordering::Release);
+                            io_notify.notify_one();
                         }
                         metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
                         break;
@@ -1145,7 +1184,41 @@ type PermitFuture = Pin<
     >,
 >;
 
-type WaitFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+// Avoid cloning the channel sender on every successful write. Only a full
+// channel needs an owned permit that can be held across polls.
+enum TxPermit<'a> {
+    Borrowed(mpsc::Permit<'a, TxMsg>),
+    Owned(mpsc::OwnedPermit<TxMsg>),
+}
+
+impl TxPermit<'_> {
+    fn send(self, msg: TxMsg) {
+        match self {
+            Self::Borrowed(p) => p.send(msg),
+            Self::Owned(p) => {
+                p.send(msg);
+            }
+        }
+    }
+}
+
+fn poll_tx_permit<'a>(
+    tx: &'a mpsc::Sender<TxMsg>,
+    pending: &mut Option<PermitFuture>,
+    cx: &mut Context<'_>,
+) -> Poll<Option<TxPermit<'a>>> {
+    if pending.is_none() {
+        match tx.try_reserve() {
+            Ok(p) => return Poll::Ready(Some(TxPermit::Borrowed(p))),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(None),
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+        }
+    }
+    let fut = pending.get_or_insert_with(|| Box::pin(tx.clone().reserve_owned()));
+    let result = std::task::ready!(fut.as_mut().poll(cx));
+    *pending = None;
+    Poll::Ready(result.ok().map(TxPermit::Owned))
+}
 
 struct TunChannelStream {
     bridge_id: usize,
@@ -1162,7 +1235,7 @@ struct TunChannelStream {
     read_buf: Bytes,
     read_lease: Option<ByteLease>,
     reserve_fut: std::sync::Mutex<Option<PermitFuture>>,
-    budget_wait_fut: std::sync::Mutex<Option<WaitFuture>>,
+    budget_wait_fut: Option<BudgetWaitFuture>,
     shutdown_sent: bool,
 }
 
@@ -1207,44 +1280,54 @@ impl AsyncRead for TunChannelStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.read_buf.is_empty() {
-            let n = buf.remaining().min(self.read_buf.len());
-            buf.put_slice(&self.read_buf[..n]);
-            self.read_buf.advance(n);
-            if let Some(lease) = self.read_lease.as_mut() {
-                lease.release(n);
-                if lease.is_empty() {
-                    self.read_lease = None;
-                }
-            }
-            if self.rx_backpressure.load(Ordering::Relaxed)
-                && self.rx_backpressure.swap(false, Ordering::AcqRel)
-            {
-                self.wake_rx();
-            }
+        if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some((chunk, mut lease))) => {
-                let n = buf.remaining().min(chunk.len());
-                buf.put_slice(&chunk[..n]);
-                lease.release(n);
-                if n < chunk.len() {
-                    self.read_buf = chunk.slice(n..);
-                    self.read_lease = Some(lease);
-                } else {
-                    drop(lease);
+        let before = buf.filled().len();
+        // Coalesce only already queued fragments. Bound the work per poll and
+        // never wait for another chunk after returning any bytes to the caller.
+        const MAX_RX_CHUNKS: usize = 16;
+        let mut consumed: Option<ByteLease> = None;
+        for _ in 0..MAX_RX_CHUNKS {
+            let (mut chunk, mut lease) = if let Some(lease) = self.read_lease.take() {
+                (std::mem::take(&mut self.read_buf), lease)
+            } else {
+                if buf.filled().len() != before && self.rx.is_empty() {
+                    break;
                 }
-                if self.rx_backpressure.load(Ordering::Relaxed)
-                    && self.rx_backpressure.swap(false, Ordering::AcqRel)
-                {
-                    self.wake_rx();
+                match self.rx.poll_recv(cx) {
+                    Poll::Ready(Some(item)) => item,
+                    Poll::Ready(None) => break,
+                    Poll::Pending if buf.filled().len() == before => return Poll::Pending,
+                    Poll::Pending => break,
                 }
-                Poll::Ready(Ok(()))
+            };
+            let n = buf.remaining().min(chunk.len());
+            buf.put_slice(&chunk[..n]);
+            if n < chunk.len() {
+                chunk.advance(n);
+                self.read_lease = Some(lease.split_to(chunk.len()));
+                self.read_buf = chunk;
             }
-            Poll::Ready(None) => Poll::Ready(Ok(())),
-            Poll::Pending => Poll::Pending,
+            // All chunks belong to this connection's RX queue. Return their
+            // credit with one pair of atomic updates and one wakeup.
+            if let Some(total) = &mut consumed {
+                total.merge(lease);
+            } else {
+                consumed = Some(lease);
+            }
+            if buf.remaining() == 0 {
+                break;
+            }
         }
+        drop(consumed);
+        if buf.filled().len() != before
+            && self.rx_backpressure.load(Ordering::Acquire)
+            && self.rx_backpressure.swap(false, Ordering::AcqRel)
+        {
+            self.wake_rx();
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -1258,108 +1341,43 @@ impl AsyncWrite for TunChannelStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if this.tx.is_closed() {
+        // With &mut self the permit future is exclusively accessible. The mutex
+        // only supplies Sync for the boxed future stored between polls.
+        let pending = this
+            .reserve_fut
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(permit) = std::task::ready!(poll_tx_permit(&this.tx, pending, cx)) else {
+            this.budget_wait_fut = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "TUN tx channel closed",
             )));
-        }
-
+        };
+        let dir = BudgetDirection::Tx;
+        // The permit is dropped on Pending, so a stalled budget never pins a slot.
         loop {
-            // If waiting on a previous budget notification, poll it first.
-            {
-                let mut bguard = this
-                    .budget_wait_fut
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(fut) = bguard.as_mut() {
-                    match fut.as_mut().poll(cx) {
-                        Poll::Ready(()) => *bguard = None,
-                        Poll::Pending => {
-                            // Double-check after polling to prevent lost wakeups.
-                            if this.budget.available_for(BudgetDirection::Tx) > 0 {
-                                *bguard = None;
-                            } else {
-                                return Poll::Pending;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Acquire a channel permit before reserving byte quota.
-            let permit = if let Ok(p) = this.tx.clone().try_reserve_owned() {
-                p
+            let outcome = if let Some(waiter) = this.budget_wait_fut.as_mut() {
+                let outcome = std::task::ready!(waiter.poll_reserve(cx, buf.len()));
+                this.budget_wait_fut = None;
+                outcome
             } else {
-                let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
-                let tx_clone = this.tx.clone();
-                let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(p)) => {
-                        *guard = None;
-                        p
-                    }
-                    Poll::Ready(Err(_)) => {
-                        *guard = None;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "TUN tx channel closed",
-                        )));
-                    }
-                    Poll::Pending => return Poll::Pending,
-                }
+                this.budget.try_reserve_up_to_dir(dir, buf.len())
             };
-
-            // Strictly reserve 1..=buf.len() bytes against both conn and global TX budgets.
-            match this
-                .budget
-                .try_reserve_up_to_dir(BudgetDirection::Tx, buf.len())
-            {
+            let waiter = match outcome {
                 ReserveOutcome::Reserved(lease) => {
                     let n = lease.len();
                     permit.send(TxMsg::Data(Bytes::copy_from_slice(&buf[..n]), lease));
                     this.wake_tx();
                     return Poll::Ready(Ok(n));
                 }
-                ReserveOutcome::ConnFull => {
-                    drop(permit);
-                    this.metrics
-                        .backpressure_events
-                        .fetch_add(1, Ordering::Relaxed);
-                    let mut fut: WaitFuture =
-                        Box::pin(this.budget.wait_conn(BudgetDirection::Tx, buf.len()));
-                    if fut.as_mut().poll(cx).is_ready() {
-                        continue;
-                    }
-                    if this.budget.available_for(BudgetDirection::Tx) > 0 {
-                        continue;
-                    }
-                    *this
-                        .budget_wait_fut
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(fut);
-                    return Poll::Pending;
-                }
-                ReserveOutcome::GlobalFull => {
-                    drop(permit);
-                    this.metrics
-                        .backpressure_events
-                        .fetch_add(1, Ordering::Relaxed);
-                    let mut fut: WaitFuture =
-                        Box::pin(this.budget.wait_global(BudgetDirection::Tx, buf.len()));
-                    if fut.as_mut().poll(cx).is_ready() {
-                        continue;
-                    }
-                    if this.budget.available_for(BudgetDirection::Tx) > 0 {
-                        continue;
-                    }
-                    *this
-                        .budget_wait_fut
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(fut);
-                    return Poll::Pending;
-                }
-            }
+                ReserveOutcome::ConnFull => this.budget.wait_conn(dir, buf.len()),
+                ReserveOutcome::GlobalFull => this.budget.wait_global(dir, buf.len()),
+            };
+            this.metrics
+                .backpressure_events
+                .fetch_add(1, Ordering::Relaxed);
+            this.budget_wait_fut = Some(waiter);
         }
     }
 
@@ -1372,34 +1390,18 @@ impl AsyncWrite for TunChannelStream {
         if this.shutdown_sent {
             return Poll::Ready(Ok(()));
         }
-        if let Ok(permit) = this.tx.clone().try_reserve_owned() {
+        // A pending write can be cancelled in favour of shutdown.
+        this.budget_wait_fut = None;
+        let pending = this
+            .reserve_fut
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(permit) = std::task::ready!(poll_tx_permit(&this.tx, pending, cx)) {
             permit.send(TxMsg::Shutdown);
-            this.shutdown_sent = true;
             this.wake_tx();
-            return Poll::Ready(Ok(()));
         }
-        if this.tx.is_closed() {
-            this.shutdown_sent = true;
-            return Poll::Ready(Ok(()));
-        }
-        let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
-        let tx_clone = this.tx.clone();
-        let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(permit)) => {
-                *guard = None;
-                permit.send(TxMsg::Shutdown);
-                this.shutdown_sent = true;
-                this.wake_tx();
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(_)) => {
-                *guard = None;
-                this.shutdown_sent = true;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        this.shutdown_sent = true;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -1513,5 +1515,202 @@ fn build_udp_ip_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Opti
             Some(buf)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use std::task::{Wake, Waker};
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    fn stream(budget: Arc<ScopedByteBudget>) -> (TunChannelStream, mpsc::Receiver<TxMsg>) {
+        let (tx, out) = mpsc::channel(4);
+        (
+            TunChannelStream {
+                bridge_id: 0,
+                tx,
+                rx: mpsc::channel(4).1,
+                ready_tx: Default::default(),
+                ready_rx: Default::default(),
+                tx_queued: Default::default(),
+                rx_queued: Default::default(),
+                rx_backpressure: Default::default(),
+                budget,
+                metrics: Default::default(),
+                io_notify: Default::default(),
+                read_buf: Bytes::new(),
+                read_lease: None,
+                reserve_fut: Default::default(),
+                budget_wait_fut: Default::default(),
+                shutdown_sent: false,
+            },
+            out,
+        )
+    }
+    fn reserve(b: &Arc<ScopedByteBudget>, dir: BudgetDirection, n: usize) -> ByteLease {
+        let ReserveOutcome::Reserved(l) = b.try_reserve_up_to_dir(dir, n) else {
+            panic!()
+        };
+        assert_eq!(l.len(), n);
+        l
+    }
+    fn attempt(s: &mut TunChannelStream, w: &Arc<Counter>, n: usize) -> Poll<io::Result<usize>> {
+        let wk = Waker::from(w.clone());
+        Pin::new(s).poll_write(&mut Context::from_waker(&wk), &[1u8; 10][..n])
+    }
+    #[test]
+    fn rx_recycling_is_bounded_and_discards_jumbo_buffers() {
+        let mut pool = Vec::new();
+        recycle_rx(Some(&mut pool), Vec::with_capacity(4096));
+        assert!(pool.is_empty());
+        for _ in 0..RX_BATCH_SIZE + 1 {
+            let token = RxTok(vec![7; 1500], Some(&mut pool));
+            assert_eq!(token.consume(|bytes| bytes.len()), 1500);
+        }
+        assert_eq!(pool.len(), RX_BATCH_SIZE);
+        assert!(pool.iter().all(Vec::is_empty));
+    }
+    fn check_tx_handoff(want: usize, refill: bool) {
+        use BudgetDirection::{Rx, Tx};
+        let g = ByteBudget::new(100);
+        let (a, b, c, d) = (g.scope(40), g.scope(40), g.scope(40), g.scope(40));
+        // Fill the global TX cap of 75 across three connections.
+        let mut held = reserve(&a, Tx, 30);
+        let _d = reserve(&d, Tx, 30);
+        let _btx = reserve(&b, Tx, 15);
+        let _brx = reserve(&b, Rx, if want == 6 { 10 } else { 20 });
+        let (mut s1, _out1) = stream(b.clone());
+        let (mut s2, _out2) = stream(c.clone());
+        let w1 = Arc::new(Counter::default());
+        let w2 = Arc::new(Counter::default());
+        assert!(attempt(&mut s1, &w1, want).is_pending());
+        assert!(attempt(&mut s2, &w2, 10).is_pending());
+        held.release(10);
+        assert_eq!(w1.0.load(Ordering::SeqCst), 1);
+        assert_eq!(w2.0.load(Ordering::SeqCst), 0);
+        let _added = refill.then(|| reserve(&b, Rx, 5));
+        let first = attempt(&mut s1, &w1, want);
+        let avail = c.available_for(Tx);
+        let wakes = w2.0.load(Ordering::SeqCst);
+        assert_eq!(wakes, 1, "second task was not notified");
+        let probe = attempt(&mut s2, &w2, 10);
+        assert!(matches!(probe, Poll::Ready(Ok(n)) if n == avail && n > 0));
+        if refill {
+            assert!(first.is_pending());
+        } else {
+            assert!(matches!(first, Poll::Ready(Ok(n)) if n + avail == 10));
+        }
+    }
+    #[test]
+    fn smaller_first_write() {
+        check_tx_handoff(6, false);
+    }
+    #[test]
+    fn first_write_locally_capped() {
+        check_tx_handoff(10, false);
+    }
+    #[test]
+    fn first_connection_fills_while_waiting() {
+        check_tx_handoff(10, true);
+    }
+
+    #[test]
+    fn full_write_does_not_wake_an_extra_waiter() {
+        use BudgetDirection::Tx;
+        let budget = ByteBudget::new(100);
+        let mut held = reserve(&budget.scope(100), Tx, 75);
+        let (mut a, out_a) = stream(budget.scope(100));
+        let (mut b, _out_b) = stream(budget.scope(100));
+        let wa = Arc::new(Counter::default());
+        let wb = Arc::new(Counter::default());
+        assert!(attempt(&mut a, &wa, 10).is_pending());
+        assert!(attempt(&mut b, &wb, 10).is_pending());
+        held.release(10);
+        assert!(matches!(attempt(&mut a, &wa, 10), Poll::Ready(Ok(10))));
+        assert_eq!(wb.0.load(Ordering::SeqCst), 0);
+        drop(out_a);
+        assert_eq!(wb.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn channel_backpressure_resumes_without_retaining_permits() {
+        let budget = ByteBudget::new(100);
+        let (mut writer, mut out) = stream(budget.scope(100));
+        let wake = Arc::new(Counter::default());
+        for _ in 0..4 {
+            assert!(matches!(
+                attempt(&mut writer, &wake, 10),
+                Poll::Ready(Ok(10))
+            ));
+        }
+        assert!(attempt(&mut writer, &wake, 10).is_pending());
+        assert_eq!(budget.used(), 40);
+        drop(out.try_recv().unwrap());
+        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            attempt(&mut writer, &wake, 10),
+            Poll::Ready(Ok(10))
+        ));
+        assert_eq!(budget.used(), 40);
+        drop(out);
+        assert_eq!(budget.used(), 0);
+        assert!(matches!(
+            attempt(&mut writer, &wake, 10),
+            Poll::Ready(Err(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reads_merge_queued_fragments_and_charge_only_unread_bytes() {
+        use tokio::io::AsyncReadExt;
+        let global = ByteBudget::new(128);
+        let budget = global.scope(128);
+        let (mut reader, _out) = stream(budget.clone());
+        let (tx, rx) = mpsc::channel(32);
+        reader.rx = rx;
+        for payload in [b"abc", b"def", b"ghi"] {
+            tx.try_send((
+                Bytes::from_static(payload),
+                reserve(&budget, BudgetDirection::Rx, 3),
+            ))
+            .unwrap();
+        }
+        reader.rx_backpressure.store(true, Ordering::Release);
+        let mut buf = [0; 7];
+        assert_eq!(reader.read(&mut []).await.unwrap(), 0);
+        assert_eq!(global.used(), 9);
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 7);
+        assert_eq!(&buf, b"abcdefg");
+        assert_eq!(global.used(), 2);
+        assert_eq!(reader.ready_rx.lock().unwrap().as_slice(), &[0]);
+        // No EOF and no new chunk. The partial tail must still return immediately.
+        let mut pending = std::pin::pin!(reader.read(&mut buf));
+        assert!(matches!(
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(2))
+        ));
+        assert_eq!(&buf[..2], b"hi");
+        assert_eq!(global.used(), 0);
+        for _ in 0..20 {
+            tx.try_send((
+                Bytes::from_static(b"x"),
+                reserve(&budget, BudgetDirection::Rx, 1),
+            ))
+            .unwrap();
+        }
+        drop(tx);
+        let mut buf = [0; 32];
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 16);
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 4);
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(global.used(), 0);
     }
 }
