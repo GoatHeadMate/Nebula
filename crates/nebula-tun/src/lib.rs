@@ -1372,9 +1372,235 @@ mod tests {
             payload.len()
         );
         assert!(metrics.peak_queued_bytes.load(Ordering::Relaxed) > 0);
+        assert!(
+            metrics.peak_queued_bytes.load(Ordering::Relaxed) <= cfg.max_conn_queue_bytes,
+            "peak {} exceeded conn budget {}",
+            metrics.peak_queued_bytes.load(Ordering::Relaxed),
+            cfg.max_conn_queue_bytes
+        );
+        assert!(
+            metrics.peak_queued_bytes.load(Ordering::Relaxed) <= cfg.max_total_queue_bytes,
+            "peak {} exceeded global budget {}",
+            metrics.peak_queued_bytes.load(Ordering::Relaxed),
+            cfg.max_total_queue_bytes
+        );
         assert!(metrics.backpressure_events.load(Ordering::Relaxed) > 0);
         cancel.cancel();
         let _ = srv.await;
+        assert_eq!(metrics.queued_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn tun_strict_budget_bidirectional_and_abrupt_close_release() {
+        struct DuplexHandler {
+            tx_payload: Vec<u8>,
+            slow_read: bool,
+        }
+        #[async_trait]
+        impl SessionHandler for DuplexHandler {
+            async fn handle_tcp(&self, s: ProxyStream, _meta: SessionMetadata) -> Result<()> {
+                let tx_data = self.tx_payload.clone();
+                let (mut r, mut w) = tokio::io::split(s);
+                let slow = self.slow_read;
+                let writer = tokio::spawn(async move {
+                    let _ = w.write_all(&tx_data).await;
+                    let _ = w.shutdown().await;
+                });
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if slow {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                let _ = writer.await;
+                Ok(())
+            }
+            async fn handle_udp(
+                &self,
+                _c: Box<dyn PacketConn>,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. Bidirectional heavy RX+TX under tight per-conn and global budgets (2 concurrent flows).
+        let metrics = Arc::new(TunStackMetrics::new());
+        let cfg = TunStackConfig {
+            base_tcp_socket_buf_bytes: 32 * 1024,
+            max_conn_queue_bytes: 6 * 1024,
+            max_total_queue_bytes: 10 * 1024,
+            chan_cap: 16,
+            ..TunStackConfig::default()
+        };
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(128);
+        let cancel = CancellationToken::new();
+        let tx_payload = vec![0x5Au8; 40 * 1024];
+        let srv = tokio::spawn(run_tun_stack_with_config(
+            "tun-strict-bi".into(),
+            stack_dev,
+            1500,
+            Arc::new(DuplexHandler {
+                tx_payload: tx_payload.clone(),
+                slow_read: false,
+            }),
+            cancel.clone(),
+            cfg,
+            Arc::clone(&metrics),
+        ));
+
+        let mut dev = TestDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::now(),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+        let mut sockets = SocketSet::new(vec![]);
+        let mut handles = Vec::new();
+        for p in [51001u16, 51002u16] {
+            let mut tcp = smol_tcp::Socket::new(
+                smol_tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
+                smol_tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
+            );
+            tcp.connect(iface.context(), (IpAddress::v4(93, 184, 216, 34), 80), p)
+                .unwrap();
+            handles.push(sockets.add(tcp));
+        }
+
+        let rx_payload = vec![0xA5u8; 40 * 1024];
+        let mut sent = [0usize; 2];
+        let mut recv = [0usize; 2];
+        let mut closed = [false; 2];
+        for _ in 0..3000 {
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            for (i, &h) in handles.iter().enumerate() {
+                let ts = sockets.get_mut::<smol_tcp::Socket>(h);
+                while ts.can_send() && sent[i] < rx_payload.len() {
+                    match ts.send_slice(&rx_payload[sent[i]..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => sent[i] += n,
+                    }
+                }
+                if sent[i] == rx_payload.len() && !closed[i] && ts.send_queue() == 0 {
+                    ts.close();
+                    closed[i] = true;
+                }
+                while ts.can_recv() {
+                    let mut b = [0u8; 4096];
+                    match ts.recv_slice(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => recv[i] += n,
+                    }
+                }
+            }
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            while let Some(pkt) = dev.tx.pop_front() {
+                client_dev.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(2), client_dev.recv_packet()).await
+            {
+                dev.rx.push_back(pkt);
+            }
+            if recv[0] == tx_payload.len() && recv[1] == tx_payload.len() {
+                break;
+            }
+        }
+        assert_eq!(recv[0], tx_payload.len());
+        assert_eq!(recv[1], tx_payload.len());
+        let peak = metrics.peak_queued_bytes.load(Ordering::Relaxed);
+        assert!(peak > 0);
+        assert!(
+            peak <= cfg.max_total_queue_bytes,
+            "bidirectional peak {peak} exceeded global budget {}",
+            cfg.max_total_queue_bytes
+        );
+        cancel.cancel();
+        let _ = srv.await;
+        assert_eq!(metrics.queued_bytes.load(Ordering::Acquire), 0);
+
+        // 2. Slow receiver + abrupt disconnect releases 100% of reserved budget.
+        let metrics2 = Arc::new(TunStackMetrics::new());
+        let (stack_dev2, client_dev2) = ChannelTunTransport::pair(64);
+        let cancel2 = CancellationToken::new();
+        let srv2 = tokio::spawn(run_tun_stack_with_config(
+            "tun-abrupt".into(),
+            stack_dev2,
+            1500,
+            Arc::new(DuplexHandler {
+                tx_payload: vec![0x77u8; 32 * 1024],
+                slow_read: true,
+            }),
+            cancel2.clone(),
+            cfg,
+            Arc::clone(&metrics2),
+        ));
+        let mut dev2 = TestDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface2 = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut dev2,
+            SmolInstant::now(),
+        );
+        iface2.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+        });
+        let _ = iface2
+            .routes_mut()
+            .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+        let mut sockets2 = SocketSet::new(vec![]);
+        let mut tcp2 = smol_tcp::Socket::new(
+            smol_tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
+            smol_tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
+        );
+        tcp2.connect(
+            iface2.context(),
+            (IpAddress::v4(93, 184, 216, 34), 80),
+            51009,
+        )
+        .unwrap();
+        let th2 = sockets2.add(tcp2);
+        for round in 0..80 {
+            let _ = iface2.poll(SmolInstant::now(), &mut dev2, &mut sockets2);
+            let ts = sockets2.get_mut::<smol_tcp::Socket>(th2);
+            if ts.can_send() {
+                let _ = ts.send_slice(&[0x11u8; 4096]);
+            }
+            if round == 40 {
+                ts.abort();
+            }
+            let _ = iface2.poll(SmolInstant::now(), &mut dev2, &mut sockets2);
+            while let Some(pkt) = dev2.tx.pop_front() {
+                client_dev2.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(2), client_dev2.recv_packet()).await
+            {
+                dev2.rx.push_back(pkt);
+            }
+        }
+        assert!(
+            metrics2.peak_queued_bytes.load(Ordering::Relaxed) <= cfg.max_conn_queue_bytes,
+            "abrupt close peak exceeded conn budget"
+        );
+        cancel2.cancel();
+        let _ = srv2.await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(metrics2.queued_bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]

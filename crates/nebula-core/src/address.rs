@@ -1,5 +1,6 @@
 //! Network address primitives and SOCKS5 address wire encoding.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
@@ -77,7 +78,18 @@ impl From<Ipv6Addr> for Host {
 
 /// Normalizes a domain name to lowercase with surrounding whitespace and trailing dots removed.
 pub fn normalize_domain(raw: &str) -> String {
-    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+    normalize_domain_cow(raw).into_owned()
+}
+
+/// Normalizes a domain name without allocating when already lowercase.
+#[inline]
+pub fn normalize_domain_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    }
 }
 
 /// Target endpoint combining a [`Host`] and TCP/UDP port.

@@ -1,12 +1,13 @@
 //! Concurrent LRU DNS cache with TTL clamping, zero-alloc lowercase lookups,
 //! and stale-while-revalidate support.
 
-use std::borrow::Cow;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
+use nebula_core::normalize_domain_cow;
 use parking_lot::Mutex;
 
 const QTYPE_A: u16 = 1;
@@ -15,8 +16,8 @@ const QTYPE_AAAA: u16 = 28;
 /// Cached DNS resolution result.
 #[derive(Debug, Clone)]
 pub struct CachedEntry {
-    /// Resolved IP addresses.
-    pub ips: Vec<IpAddr>,
+    /// Resolved IP addresses shared via `Arc` to eliminate `Vec` cloning on cache hits.
+    pub ips: Arc<[IpAddr]>,
     /// Original TTL clamped to `[min_ttl, max_ttl]`.
     pub ttl: Duration,
     /// Hard freshness expiry instant.
@@ -91,16 +92,6 @@ impl DomainRecords {
     }
 }
 
-#[inline]
-fn normalize_domain_cow(raw: &str) -> Cow<'_, str> {
-    let trimmed = raw.trim().trim_end_matches('.');
-    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Borrowed(trimmed)
-    } else {
-        Cow::Owned(trimmed.to_ascii_lowercase())
-    }
-}
-
 /// Concurrent LRU DNS cache keyed by normalized domain string (zero-alloc on lowercase hits).
 pub struct DnsCache {
     entries: Mutex<LruCache<String, DomainRecords>>,
@@ -150,7 +141,13 @@ impl DnsCache {
     }
 
     /// Inserts an entry while clamping `raw_ttl_secs` into `[min_ttl, max_ttl]`.
-    pub fn insert(&self, domain: &str, qtype: u16, ips: Vec<IpAddr>, raw_ttl_secs: u32) {
+    pub fn insert(
+        &self,
+        domain: &str,
+        qtype: u16,
+        ips: impl Into<Arc<[IpAddr]>>,
+        raw_ttl_secs: u32,
+    ) {
         self.insert_at(domain, qtype, ips, raw_ttl_secs, Instant::now());
     }
 
@@ -159,7 +156,7 @@ impl DnsCache {
         &self,
         domain: &str,
         qtype: u16,
-        ips: Vec<IpAddr>,
+        ips: impl Into<Arc<[IpAddr]>>,
         raw_ttl_secs: u32,
         now: Instant,
     ) {
@@ -168,7 +165,7 @@ impl DnsCache {
         let expires_at = now + ttl;
         let stale_until = expires_at + self.swr_window;
         let record = CachedEntry {
-            ips,
+            ips: ips.into(),
             ttl,
             expires_at,
             stale_until,

@@ -63,6 +63,7 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
 md-5 = "0.10"
+mimalloc = { version = "0.1", default-features = false }
 russh = { version = "0.49", default-features = false }
 sha1 = "0.10"
 sha2 = "0.10"

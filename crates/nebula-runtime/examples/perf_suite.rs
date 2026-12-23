@@ -1,6 +1,10 @@
 //! Repeatable kernel latency, throughput, and multi-core contention benchmarks.
 //! Run with: `cargo run --release -p nebula-runtime --example perf_suite`
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

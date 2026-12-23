@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
-use nebula_core::{DnsResolver, NebulaError, Result, normalize_domain};
+use nebula_core::{DnsResolver, NebulaError, Result, normalize_domain_cow};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
@@ -145,7 +145,8 @@ pub async fn handle_dns_query(
         return resolver.exchange_raw(query_wire).await;
     }
 
-    let domain = normalize_domain(&question.name().to_utf8());
+    let raw_name = question.name().to_utf8();
+    let domain = normalize_domain_cow(&raw_name);
     let mut resp = Message::new();
     resp.set_id(req.id());
     resp.set_message_type(MessageType::Response);
@@ -189,9 +190,9 @@ pub async fn handle_dns_query(
     }
 
     // 3. Normal upstream resolution with caching, SWR, and real TTL.
-    match resolver.resolve_record_with_ttl(&domain, qtype).await {
+    match resolver.resolve_record_shared(&domain, qtype).await {
         Ok((ips, ttl)) => {
-            for ip in ips {
+            for &ip in ips.iter() {
                 push_ip_answer(&mut resp, question.name().clone(), ip, ttl, qtype);
             }
             resp.set_response_code(ResponseCode::NoError);

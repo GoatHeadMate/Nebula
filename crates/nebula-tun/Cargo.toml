@@ -6,11 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "Linux /dev/net/tun virtual network device and userspace smoltcp any_ip stack for Nebula"
 
+[features]
+default = []
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
 libc.workspace = true
+mimalloc = { workspace = true, optional = true }
 nebula-config.workspace = true
 nebula-core.workspace = true
 nebula-inbound.workspace = true

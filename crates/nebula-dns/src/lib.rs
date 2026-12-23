@@ -11,6 +11,7 @@ pub mod upstream;
 pub use cache::{CacheLookup, CachedEntry, DnsCache};
 pub use engine::{GeoIpLookupFn, NebulaDnsResolver, resolve_with_swr};
 pub use fakeip::FakeIpPool;
+pub use hickory_proto::rr::RecordType;
 pub use server::{DnsServer, handle_dns_query};
 pub use upstream::{
     DnsUpstream, DohUpstream, DoqUpstream, DotUpstream, OutboundLookupFn, OutboundLookupSlot,
@@ -987,5 +988,44 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         let ips = resolver.resolve_v4("flaky.test").await.unwrap();
         assert_eq!(ips, vec![Ipv4Addr::new(8, 8, 8, 8)]);
+    }
+
+    #[tokio::test]
+    async fn dns_cache_hit_shares_arc_slice_and_cow_borrows_lowercase() {
+        use std::borrow::Cow;
+
+        assert!(matches!(
+            nebula_core::normalize_domain_cow("api.example.com."),
+            Cow::Borrowed("api.example.com")
+        ));
+        assert!(matches!(
+            nebula_core::normalize_domain_cow("API.Example.COM."),
+            Cow::Owned(ref s) if s == "api.example.com"
+        ));
+
+        let cfg = DnsConfig {
+            enabled: true,
+            ..DnsConfig::default()
+        };
+        let resolver = NebulaDnsResolver::with_upstreams(&cfg, Default::default()).unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        resolver
+            .cache()
+            .insert("cached.example.com", RecordType::A.into(), vec![ip], 120);
+
+        let (hit1, ttl1) = resolver
+            .resolve_record_shared("cached.example.com", RecordType::A)
+            .await
+            .unwrap();
+        let (hit2, ttl2) = resolver
+            .resolve_record_shared("cached.example.com.", RecordType::A)
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&hit1, &hit2),
+            "cache hit must share Arc<[IpAddr]>"
+        );
+        assert_eq!(&*hit1, &[ip]);
+        assert!(ttl1 >= 1 && ttl2 >= 1);
     }
 }

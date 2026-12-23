@@ -25,7 +25,7 @@ use ring::aead::{self as ring_aead, Aad, LessSafeKey, Nonce as RingNonce, Unboun
 use sha2::Sha256;
 use sha3::Shake128;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -417,15 +417,27 @@ struct VmessUdpPacketConn {
 impl PacketConn for VmessUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
         let mut s = self.stream.lock().await;
-        let mut buf = UdpBufPool::global().checkout();
-        let n = s.read(&mut buf).await?;
-        if n == 0 {
-            return Err(NebulaError::Closed("VMess UDP stream closed".into()));
-        }
+        let payload = std::future::poll_fn(|cx| {
+            let mut buf = UdpBufPool::global().checkout();
+            let mut rbuf = tokio::io::ReadBuf::new(&mut buf);
+            match Pin::new(&mut *s).poll_read(cx, &mut rbuf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        Poll::Ready(Err(NebulaError::Closed("VMess UDP stream closed".into())))
+                    } else {
+                        Poll::Ready(Ok(Bytes::copy_from_slice(filled)))
+                    }
+                }
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await?;
         Ok(Packet {
             src: Some(self.dst.clone()),
             dst: self.dst.clone(),
-            payload: Bytes::copy_from_slice(&buf[..n]),
+            payload,
         })
     }
 
@@ -630,10 +642,6 @@ impl AsyncRead for VmessStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        thread_local! {
-            static VMESS_READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                std::cell::RefCell::new(vec![0u8; 32 * 1024]);
-        }
         loop {
             if !self.plain_in.is_empty() {
                 let n = buf.remaining().min(self.plain_in.len());
@@ -649,8 +657,8 @@ impl AsyncRead for VmessStream {
                 continue;
             }
 
-            let read_res = VMESS_READ_SCRATCH.with(|cell| {
-                let mut tmp = cell.borrow_mut();
+            let read_res = {
+                let mut tmp = nebula_core::buffer::checkout_scratch(32 * 1024);
                 let mut rbuf = ReadBuf::new(&mut tmp);
                 match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
                     Poll::Ready(Ok(())) => {
@@ -663,7 +671,7 @@ impl AsyncRead for VmessStream {
                     Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                     Poll::Pending => Poll::Pending,
                 }
-            });
+            };
             match read_res {
                 Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
                 Poll::Ready(Ok(_)) => continue,
@@ -748,6 +756,53 @@ impl AsyncWrite for VmessStream {
     }
 }
 
+/// Constructs a paired `(client, server)` AES-128-GCM VMess duplex stream for benchmarking.
+#[doc(hidden)]
+pub fn bench_vmess_aes128_pair(capacity: usize) -> (ProxyStream, ProxyStream) {
+    let c2s_key = [0x11u8; 16];
+    let c2s_iv = [0x22u8; 16];
+    let s2c_key = [0x33u8; 16];
+    let s2c_iv = [0x44u8; 16];
+    let (a, b) = tokio::io::duplex(capacity);
+    let client = VmessStream {
+        inner: Box::new(a),
+        write_aead: VmessAead::new(VmessCipher::Aes128Gcm, &c2s_key),
+        write_iv: c2s_iv,
+        write_count: 0,
+        write_mask: ShakeMask::new(&c2s_iv),
+        read_key: s2c_key,
+        read_aead: VmessAead::new(VmessCipher::Aes128Gcm, &s2c_key),
+        read_iv: s2c_iv,
+        read_count: 0,
+        read_mask: ShakeMask::new(&s2c_iv),
+        expected_resp_v: 0,
+        resp_header_done: true,
+        raw_in: BytesMut::new(),
+        plain_in: BytesMut::new(),
+        write_buf: BytesMut::new(),
+        pending_chunk_len: None,
+    };
+    let server = VmessStream {
+        inner: Box::new(b),
+        write_aead: VmessAead::new(VmessCipher::Aes128Gcm, &s2c_key),
+        write_iv: s2c_iv,
+        write_count: 0,
+        write_mask: ShakeMask::new(&s2c_iv),
+        read_key: c2s_key,
+        read_aead: VmessAead::new(VmessCipher::Aes128Gcm, &c2s_key),
+        read_iv: c2s_iv,
+        read_count: 0,
+        read_mask: ShakeMask::new(&c2s_iv),
+        expected_resp_v: 0,
+        resp_header_done: true,
+        raw_in: BytesMut::new(),
+        plain_in: BytesMut::new(),
+        write_buf: BytesMut::new(),
+        pending_chunk_len: None,
+    };
+    (Box::new(client), Box::new(server))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -755,6 +810,7 @@ mod tests {
     use chacha20poly1305::ChaCha20Poly1305;
     use nebula_core::Network;
     use nebula_transport::DirectDialer;
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -940,5 +996,55 @@ mod tests {
             drop(stream);
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn vmess_nested_read_does_not_panic() {
+        let key = [0x11u8; 16];
+        let iv = [0x22u8; 16];
+        let make_stream = move |inner: ProxyStream| VmessStream {
+            inner,
+            write_aead: VmessAead::new(VmessCipher::Aes128Gcm, &key),
+            write_iv: iv,
+            write_count: 0,
+            write_mask: ShakeMask::new(&iv),
+            read_key: key,
+            read_aead: VmessAead::new(VmessCipher::Aes128Gcm, &key),
+            read_iv: iv,
+            read_count: 0,
+            read_mask: ShakeMask::new(&iv),
+            expected_resp_v: 0,
+            resp_header_done: true,
+            raw_in: BytesMut::new(),
+            plain_in: BytesMut::new(),
+            write_buf: BytesMut::new(),
+            pending_chunk_len: None,
+        };
+
+        // 1. Nested pending read must not panic.
+        let (a, _b) = tokio::io::duplex(4096);
+        let inner = make_stream(Box::new(a));
+        let mut outer = make_stream(Box::new(inner));
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_millis(30), outer.read(&mut buf)).await;
+        assert!(res.is_err(), "expected pending read timeout, got {res:?}");
+
+        // 2. Nested encrypted roundtrip.
+        let (srv_end, cli_end) = tokio::io::duplex(64 * 1024);
+        let inner_cli = make_stream(Box::new(cli_end));
+        let mut outer_cli = make_stream(Box::new(inner_cli));
+        let payload: Vec<u8> = (0..20_000usize).map(|i| (i % 241) as u8).collect();
+        let payload_srv = payload.clone();
+        let writer = tokio::spawn(async move {
+            let inner_srv = make_stream(Box::new(srv_end));
+            let mut outer_srv = make_stream(Box::new(inner_srv));
+            outer_srv.write_all(&payload_srv).await.unwrap();
+            outer_srv.flush().await.unwrap();
+            outer_srv.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        outer_cli.read_to_end(&mut got).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(got, payload);
     }
 }

@@ -297,4 +297,43 @@ mod tests {
         s.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"late-ok");
     }
+
+    #[tokio::test]
+    async fn hundred_idle_waiting_udp_sockets_hold_zero_pool_bytes() {
+        use nebula_core::UdpBufPool;
+
+        let direct =
+            DirectOutbound::new("direct", Some(Arc::new(DummyDns)), None, None, false, true);
+        let dst = TargetAddr::from_socket_addr("127.0.0.1:9".parse().unwrap());
+        let mut conns = Vec::with_capacity(100);
+        let mut tasks = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let pc = Arc::new(direct.dial_udp(&dst, &meta(&dst)).await.unwrap());
+            conns.push(Arc::clone(&pc));
+            tasks.push(tokio::spawn(async move { pc.recv_packet().await }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            UdpBufPool::global().in_use_bytes(),
+            0,
+            "idle waiting UDP sockets must not hold pooled receive buffers"
+        );
+        assert_eq!(UdpBufPool::global().in_use_buffers(), 0);
+
+        // Verify waking one socket delivers the datagram cleanly.
+        let target_addr = conns[0].local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.send_to(b"udp-wake-ok", target_addr).await.unwrap();
+        let pkt = tokio::time::timeout(Duration::from_secs(2), tasks.swap_remove(0))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&pkt.payload[..], b"udp-wake-ok");
+        assert_eq!(UdpBufPool::global().in_use_bytes(), 0);
+
+        for t in tasks {
+            t.abort();
+        }
+    }
 }

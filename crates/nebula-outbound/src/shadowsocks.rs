@@ -530,10 +530,6 @@ impl AsyncRead for SsTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        thread_local! {
-            static SS_READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                std::cell::RefCell::new(vec![0u8; 32 * 1024]);
-        }
         loop {
             if !self.plain_in.is_empty() {
                 let n = buf.remaining().min(self.plain_in.len());
@@ -549,8 +545,8 @@ impl AsyncRead for SsTcpStream {
                 continue;
             }
 
-            let read_res = SS_READ_SCRATCH.with(|cell| {
-                let mut tmp = cell.borrow_mut();
+            let read_res = {
+                let mut tmp = nebula_core::buffer::checkout_scratch(32 * 1024);
                 let mut rbuf = ReadBuf::new(&mut tmp);
                 match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
                     Poll::Ready(Ok(())) => {
@@ -563,7 +559,7 @@ impl AsyncRead for SsTcpStream {
                     Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                     Poll::Pending => Poll::Pending,
                 }
-            });
+            };
             match read_res {
                 Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
                 Poll::Ready(Ok(_)) => continue,
@@ -666,71 +662,80 @@ struct SsUdpPacketConn {
 #[async_trait]
 impl PacketConn for SsUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut buf = UdpBufPool::global().checkout();
-        let n = self.socket.recv(&mut buf).await?;
-        let data = &buf[..n];
+        let (n, plaintext) = loop {
+            self.socket.readable().await?;
+            let mut buf = UdpBufPool::global().checkout();
+            let n = match self.socket.try_recv(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let data = &buf[..n];
 
-        let plaintext = if self.cipher == SsCipher::Ss2022ChaCha20Poly1305 {
-            if data.len() < 24 + TAG_LEN {
-                return Err(NebulaError::Protocol(
-                    "truncated SS-2022 XChaCha UDP packet".into(),
-                ));
-            }
-            let xnonce = XNonce::from_slice(&data[..24]);
-            let aead = XChaCha20Poly1305::new_from_slice(&self.master_key)
-                .map_err(|_| NebulaError::Protocol("invalid XChaCha key".into()))?;
-            let pt = aead
-                .decrypt(xnonce, &data[24..])
-                .map_err(|_| NebulaError::Protocol("SS-2022 XChaCha UDP decrypt failed".into()))?;
-            // Skip [session_id(8), packet_id(8), type(1), ts(8), client_sid(8), pad_len(2), pad]
-            let hdr_off = 8 + 8 + 1 + 8 + 8;
-            if pt.len() < hdr_off + 2 {
-                return Err(NebulaError::Protocol(
-                    "truncated SS-2022 XChaCha body".into(),
-                ));
-            }
-            let pad_len = u16::from_be_bytes([pt[hdr_off], pt[hdr_off + 1]]) as usize;
-            pt[hdr_off + 2 + pad_len..].to_vec()
-        } else if self.cipher.is_2022() {
-            if data.len() < 16 + TAG_LEN {
-                return Err(NebulaError::Protocol(
-                    "truncated SS-2022 AES UDP packet".into(),
-                ));
-            }
-            let sep_enc: [u8; 16] = data[..16].try_into().unwrap();
-            let mut sep = sep_enc;
-            match self.cipher {
-                SsCipher::Ss2022Aes128Gcm => {
-                    Aes128::new(GenericArray::from_slice(&self.master_key))
-                        .decrypt_block(GenericArray::from_mut_slice(&mut sep));
+            let pt = if self.cipher == SsCipher::Ss2022ChaCha20Poly1305 {
+                if data.len() < 24 + TAG_LEN {
+                    return Err(NebulaError::Protocol(
+                        "truncated SS-2022 XChaCha UDP packet".into(),
+                    ));
                 }
-                SsCipher::Ss2022Aes256Gcm => {
-                    Aes256::new(GenericArray::from_slice(&self.master_key))
-                        .decrypt_block(GenericArray::from_mut_slice(&mut sep));
+                let xnonce = XNonce::from_slice(&data[..24]);
+                let aead = XChaCha20Poly1305::new_from_slice(&self.master_key)
+                    .map_err(|_| NebulaError::Protocol("invalid XChaCha key".into()))?;
+                let pt = aead.decrypt(xnonce, &data[24..]).map_err(|_| {
+                    NebulaError::Protocol("SS-2022 XChaCha UDP decrypt failed".into())
+                })?;
+                // Skip [session_id(8), packet_id(8), type(1), ts(8), client_sid(8), pad_len(2), pad]
+                let hdr_off = 8 + 8 + 1 + 8 + 8;
+                if pt.len() < hdr_off + 2 {
+                    return Err(NebulaError::Protocol(
+                        "truncated SS-2022 XChaCha body".into(),
+                    ));
                 }
-                _ => unreachable!(),
-            }
-            let subkey = derive_subkey(self.cipher, &self.master_key, &sep[..8])?;
-            let aead = AeadBox::new(self.cipher, &subkey)?;
-            let mut nonce = [0u8; 12];
-            nonce.copy_from_slice(&sep[4..16]);
-            let pt = aead.decrypt(&nonce, &data[16..])?;
-            // Skip [type(1), ts(8), client_sid(8), pad_len(2), pad]
-            let hdr_off = 1 + 8 + 8;
-            if pt.len() < hdr_off + 2 {
-                return Err(NebulaError::Protocol("truncated SS-2022 AES body".into()));
-            }
-            let pad_len = u16::from_be_bytes([pt[hdr_off], pt[hdr_off + 1]]) as usize;
-            pt[hdr_off + 2 + pad_len..].to_vec()
-        } else {
-            let salt_len = self.cipher.key_len();
-            if data.len() < salt_len + TAG_LEN {
-                return Err(NebulaError::Protocol("truncated SS AEAD UDP packet".into()));
-            }
-            let subkey = derive_subkey(self.cipher, &self.master_key, &data[..salt_len])?;
-            let aead = AeadBox::new(self.cipher, &subkey)?;
-            aead.decrypt(&[0u8; 12], &data[salt_len..])?
+                let pad_len = u16::from_be_bytes([pt[hdr_off], pt[hdr_off + 1]]) as usize;
+                pt[hdr_off + 2 + pad_len..].to_vec()
+            } else if self.cipher.is_2022() {
+                if data.len() < 16 + TAG_LEN {
+                    return Err(NebulaError::Protocol(
+                        "truncated SS-2022 AES UDP packet".into(),
+                    ));
+                }
+                let sep_enc: [u8; 16] = data[..16].try_into().unwrap();
+                let mut sep = sep_enc;
+                match self.cipher {
+                    SsCipher::Ss2022Aes128Gcm => {
+                        Aes128::new(GenericArray::from_slice(&self.master_key))
+                            .decrypt_block(GenericArray::from_mut_slice(&mut sep));
+                    }
+                    SsCipher::Ss2022Aes256Gcm => {
+                        Aes256::new(GenericArray::from_slice(&self.master_key))
+                            .decrypt_block(GenericArray::from_mut_slice(&mut sep));
+                    }
+                    _ => unreachable!(),
+                }
+                let subkey = derive_subkey(self.cipher, &self.master_key, &sep[..8])?;
+                let aead = AeadBox::new(self.cipher, &subkey)?;
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&sep[4..16]);
+                let pt = aead.decrypt(&nonce, &data[16..])?;
+                // Skip [type(1), ts(8), client_sid(8), pad_len(2), pad]
+                let hdr_off = 1 + 8 + 8;
+                if pt.len() < hdr_off + 2 {
+                    return Err(NebulaError::Protocol("truncated SS-2022 AES body".into()));
+                }
+                let pad_len = u16::from_be_bytes([pt[hdr_off], pt[hdr_off + 1]]) as usize;
+                pt[hdr_off + 2 + pad_len..].to_vec()
+            } else {
+                let salt_len = self.cipher.key_len();
+                if data.len() < salt_len + TAG_LEN {
+                    return Err(NebulaError::Protocol("truncated SS AEAD UDP packet".into()));
+                }
+                let subkey = derive_subkey(self.cipher, &self.master_key, &data[..salt_len])?;
+                let aead = AeadBox::new(self.cipher, &subkey)?;
+                aead.decrypt(&[0u8; 12], &data[salt_len..])?
+            };
+            break (n, pt);
         };
+        let _ = n;
 
         let mut cursor = Cursor::new(&plaintext);
         let src = TargetAddr::decode_socks5(&mut cursor).await?;
@@ -830,6 +835,49 @@ async fn resolve_socket_addr(target: &TargetAddr) -> Result<SocketAddr> {
         .await?
         .next()
         .ok_or_else(|| NebulaError::Dns(format!("no IP for Shadowsocks server {dom}")))
+}
+
+/// Constructs a paired `(client, server)` AES-256-GCM Shadowsocks duplex stream for benchmarking.
+#[doc(hidden)]
+pub fn bench_ss_aes256_pair(capacity: usize) -> (ProxyStream, ProxyStream) {
+    let cipher = SsCipher::Aes256Gcm;
+    let master_key = vec![0x42u8; 32];
+    let c2s_salt = [0x01u8; 32];
+    let s2c_salt = [0x02u8; 32];
+    let c2s_key = derive_subkey(cipher, &master_key, &c2s_salt).unwrap();
+    let s2c_key = derive_subkey(cipher, &master_key, &s2c_salt).unwrap();
+    let (a, b) = tokio::io::duplex(capacity);
+    let client = SsTcpStream {
+        inner: Box::new(a),
+        cipher,
+        master_key: master_key.clone(),
+        req_salt: None,
+        write_aead: AeadBox::new(cipher, &c2s_key).unwrap(),
+        write_nonce: [0u8; 12],
+        read_aead: Some(AeadBox::new(cipher, &s2c_key).unwrap()),
+        read_nonce: [0u8; 12],
+        raw_in: BytesMut::new(),
+        plain_in: BytesMut::new(),
+        write_buf: BytesMut::new(),
+        pending_chunk_len: None,
+        ss2022_resp_header_done: true,
+    };
+    let server = SsTcpStream {
+        inner: Box::new(b),
+        cipher,
+        master_key,
+        req_salt: None,
+        write_aead: AeadBox::new(cipher, &s2c_key).unwrap(),
+        write_nonce: [0u8; 12],
+        read_aead: Some(AeadBox::new(cipher, &c2s_key).unwrap()),
+        read_nonce: [0u8; 12],
+        raw_in: BytesMut::new(),
+        plain_in: BytesMut::new(),
+        write_buf: BytesMut::new(),
+        pending_chunk_len: None,
+        ss2022_resp_header_done: true,
+    };
+    (Box::new(client), Box::new(server))
 }
 
 #[cfg(test)]
@@ -1106,5 +1154,53 @@ mod tests {
             );
             srv_udp.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_nested_read_does_not_panic() {
+        let cipher = SsCipher::Aes256Gcm;
+        let master_key = vec![0x11u8; 32];
+        let subkey = derive_subkey(cipher, &master_key, &[0x22u8; 32]).unwrap();
+        let make_stream = move |inner: ProxyStream| SsTcpStream {
+            inner,
+            cipher,
+            master_key: master_key.clone(),
+            req_salt: None,
+            write_aead: AeadBox::new(cipher, &subkey).unwrap(),
+            write_nonce: [0u8; 12],
+            read_aead: Some(AeadBox::new(cipher, &subkey).unwrap()),
+            read_nonce: [0u8; 12],
+            raw_in: BytesMut::new(),
+            plain_in: BytesMut::new(),
+            write_buf: BytesMut::new(),
+            pending_chunk_len: None,
+            ss2022_resp_header_done: true,
+        };
+
+        // 1. Nested pending poll must not panic with RefCell already borrowed.
+        let (a, _b) = tokio::io::duplex(4096);
+        let inner = make_stream(Box::new(a));
+        let mut outer = make_stream(Box::new(inner));
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_millis(30), outer.read(&mut buf)).await;
+        assert!(res.is_err(), "expected pending read timeout, got {res:?}");
+
+        // 2. Full nested encrypted roundtrip (outer -> inner -> inner_srv -> outer_srv).
+        let (srv_end, cli_end) = tokio::io::duplex(64 * 1024);
+        let inner_cli = make_stream(Box::new(cli_end));
+        let mut outer_cli = make_stream(Box::new(inner_cli));
+        let payload: Vec<u8> = (0..20_000usize).map(|i| (i % 251) as u8).collect();
+        let payload_srv = payload.clone();
+        let writer = tokio::spawn(async move {
+            let inner_srv = make_stream(Box::new(srv_end));
+            let mut outer_srv = make_stream(Box::new(inner_srv));
+            outer_srv.write_all(&payload_srv).await.unwrap();
+            outer_srv.flush().await.unwrap();
+            outer_srv.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        outer_cli.read_to_end(&mut got).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(got, payload);
     }
 }

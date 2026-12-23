@@ -10,11 +10,16 @@ description = "Command-line interface for the Nebula pure-Rust proxy kernel"
 name = "nebula"
 path = "src/main.rs"
 
+[features]
+default = []
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true
 data-encoding.workspace = true
+mimalloc = { workspace = true, optional = true }
 nebula-config.workspace = true
 nebula-core.workspace = true
 nebula-inbound.workspace = true

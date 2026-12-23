@@ -193,23 +193,31 @@ struct Socks5UdpPacketConn {
 #[async_trait]
 impl PacketConn for Socks5UdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut buf = UdpBufPool::global().checkout();
-        let n = self.socket.recv(&mut buf).await?;
-        if n < 4 {
-            return Err(NebulaError::Protocol("truncated SOCKS5 UDP packet".into()));
-        }
-        if buf[2] != 0x00 {
-            return Err(NebulaError::Unsupported(
-                "fragmented SOCKS5 UDP packet".into(),
-            ));
-        }
-        let mut cursor = Cursor::new(&buf[3..n]);
+        let frame = loop {
+            self.socket.readable().await?;
+            let mut buf = UdpBufPool::global().checkout();
+            let n = match self.socket.try_recv(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if n < 4 {
+                return Err(NebulaError::Protocol("truncated SOCKS5 UDP packet".into()));
+            }
+            if buf[2] != 0x00 {
+                return Err(NebulaError::Unsupported(
+                    "fragmented SOCKS5 UDP packet".into(),
+                ));
+            }
+            break Bytes::copy_from_slice(&buf[3..n]);
+        };
+        let mut cursor = Cursor::new(&frame[..]);
         let src = TargetAddr::decode_socks5(&mut cursor).await?;
-        let pos = 3 + cursor.position() as usize;
+        let pos = cursor.position() as usize;
         Ok(Packet {
             src: Some(src.clone()),
             dst: src,
-            payload: Bytes::copy_from_slice(&buf[pos..n]),
+            payload: frame.slice(pos..),
         })
     }
 

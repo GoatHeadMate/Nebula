@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod address;
+pub mod buffer;
 pub mod error;
 pub mod metadata;
 pub mod stream;
@@ -10,7 +11,12 @@ pub mod tracker;
 pub mod traits;
 pub mod udp_pool;
 
-pub use address::{Host, Network, TargetAddr, normalize_domain};
+pub use address::{Host, Network, TargetAddr, normalize_domain, normalize_domain_cow};
+pub use buffer::{
+    BufferPoolMetrics, BufferPoolSnapshot, ByteBudget, ByteBudgetObserver, ByteLease, PooledUdpBuf,
+    ReserveOutcome, ScopedByteBudget, ScratchGuard, TieredBufGuard, TieredBufPool,
+    UDP_MAX_PACKET_SIZE, UdpBufPool, UdpMetrics, checkout_scratch,
+};
 pub use error::{NebulaError, Result};
 pub use metadata::{
     ConnId, ProcessInfo, ResolveStrategy, SessionMetadata, SharedStr, SniffProtocol, SniffResult,
@@ -23,7 +29,6 @@ pub use tracker::{
     ConnEvent, ConnTracker, ConnectionSnapshot, TrackedConnection, TrafficSnapshot, TrafficStats,
 };
 pub use traits::{DnsResolver, Inbound, Outbound};
-pub use udp_pool::{PooledUdpBuf, UDP_MAX_PACKET_SIZE, UdpBufPool, UdpMetrics};
 
 #[cfg(test)]
 mod tests {

@@ -13,7 +13,9 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use ipnet::IpNet;
 use nebula_config::{DnsConfig, DnsPolicyRule};
-use nebula_core::{DnsResolver, NebulaError, ResolveStrategy, Result, normalize_domain};
+use nebula_core::{
+    DnsResolver, NebulaError, ResolveStrategy, Result, normalize_domain, normalize_domain_cow,
+};
 use parking_lot::{Mutex, RwLock};
 use rustls::RootCertStore;
 use tokio::sync::Notify;
@@ -27,7 +29,7 @@ use crate::upstream::{
 /// Callback returning the uppercased ISO country code (e.g., `"CN"`) for an IP address.
 pub type GeoIpLookupFn = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
 
-type InflightResult = std::result::Result<(Vec<IpAddr>, u32), String>;
+type InflightResult = std::result::Result<(Arc<[IpAddr]>, u32), String>;
 
 struct InflightSlot {
     notify: Notify,
@@ -310,14 +312,15 @@ impl NebulaDnsResolver {
 
     /// Returns `true` if `domain` is excluded from Fake-IP by this resolver snapshot.
     pub fn should_skip_fake_ip(&self, domain: &str) -> bool {
-        let norm = normalize_domain(domain);
+        let norm = normalize_domain_cow(domain);
+        let norm_ref = norm.as_ref();
         self.fake_ip_skip_domains.iter().any(|pat| {
             if let Some(suffix) = pat.strip_prefix("*.") {
-                norm == suffix || norm.ends_with(&format!(".{suffix}"))
+                domain_matches_suffix(norm_ref, suffix)
             } else if let Some(suffix) = pat.strip_prefix('.') {
-                norm == suffix || norm.ends_with(&format!(".{suffix}"))
+                domain_matches_suffix(norm_ref, suffix)
             } else {
-                norm == *pat
+                norm_ref == pat
             }
         })
     }
@@ -358,7 +361,8 @@ impl NebulaDnsResolver {
 
     /// Looks up a static host override.
     pub fn lookup_host(&self, host: &str) -> Option<Vec<IpAddr>> {
-        self.hosts.get(&normalize_domain(host)).cloned()
+        let norm = normalize_domain_cow(host);
+        self.hosts.get(norm.as_ref()).cloned()
     }
 
     fn spawn_swr_refresh(&self, domain: String, rtype: RecordType) {
@@ -393,29 +397,39 @@ impl NebulaDnsResolver {
         &self,
         host: &str,
         rtype: RecordType,
-    ) -> Result<(Vec<IpAddr>, u32)> {
-        let norm = normalize_domain(host);
-        if let Ok(ip) = norm.parse::<IpAddr>() {
-            return Ok((vec![ip], 60));
+    ) -> Result<(Arc<[IpAddr]>, u32)> {
+        let norm = normalize_domain_cow(host);
+        let norm_ref = norm.as_ref();
+        if let Ok(ip) = norm_ref.parse::<IpAddr>() {
+            return Ok((Arc::from([ip]), 60));
         }
-        if let Some(ips) = self.hosts.get(&norm) {
-            return Ok((filter_by_rtype(ips, rtype), 60));
+        if let Some(ips) = self.hosts.get(norm_ref) {
+            return Ok((Arc::from(filter_by_rtype(ips, rtype)), 60));
         }
 
         let qtype_u16: u16 = rtype.into();
-        match self.cache.get(&norm, qtype_u16) {
+        match self.cache.get(norm_ref, qtype_u16) {
             CacheLookup::Hit(entry) => {
                 let ttl = entry.remaining_ttl_secs();
                 return Ok((entry.ips, ttl));
             }
             CacheLookup::Stale(entry) => {
-                self.spawn_swr_refresh(norm, rtype);
+                self.spawn_swr_refresh(norm.into_owned(), rtype);
                 return Ok((entry.ips, 1));
             }
             CacheLookup::Miss => {}
         }
 
-        self.query_singleflight(&norm, rtype).await
+        self.query_singleflight(norm_ref, rtype).await
+    }
+
+    /// Resolves records returning shared `(Arc<[IpAddr]>, ttl_secs)` with zero `Vec` cloning on cache hits.
+    pub async fn resolve_record_shared(
+        self: &Arc<Self>,
+        host: &str,
+        rtype: RecordType,
+    ) -> Result<(Arc<[IpAddr]>, u32)> {
+        self.resolve_with_ttl_inner(host, rtype).await
     }
 
     /// Resolves records returning `(ips, ttl_secs)` with real cached/upstream TTL,
@@ -425,7 +439,8 @@ impl NebulaDnsResolver {
         host: &str,
         rtype: RecordType,
     ) -> Result<(Vec<IpAddr>, u32)> {
-        self.resolve_with_ttl_inner(host, rtype).await
+        let (ips, ttl) = self.resolve_with_ttl_inner(host, rtype).await?;
+        Ok((ips.to_vec(), ttl))
     }
 
     async fn resolve_record_type(
@@ -433,14 +448,14 @@ impl NebulaDnsResolver {
         host: &str,
         rtype: RecordType,
     ) -> Result<Vec<IpAddr>> {
-        Ok(self.resolve_with_ttl_inner(host, rtype).await?.0)
+        Ok(self.resolve_with_ttl_inner(host, rtype).await?.0.to_vec())
     }
 
     async fn query_singleflight(
         &self,
         domain: &str,
         rtype: RecordType,
-    ) -> Result<(Vec<IpAddr>, u32)> {
+    ) -> Result<(Arc<[IpAddr]>, u32)> {
         let key = (domain.to_string(), rtype.into());
         let (slot, is_leader) = {
             let mut map = self.inflight.lock();
@@ -479,7 +494,7 @@ impl NebulaDnsResolver {
         &self,
         domain: &str,
         rtype: RecordType,
-    ) -> Result<(Vec<IpAddr>, u32)> {
+    ) -> Result<(Arc<[IpAddr]>, u32)> {
         let query_bytes = build_query_wire(domain, rtype)?;
         let selected_tags = self.select_upstreams_for_domain(domain);
         let resp_bytes = self.race_upstreams(&selected_tags, &query_bytes).await?;
@@ -514,10 +529,12 @@ impl NebulaDnsResolver {
             ttl = fb_ttl;
         }
 
-        if !ips.is_empty() {
-            self.cache.insert(domain, rtype.into(), ips.clone(), ttl);
+        let shared: Arc<[IpAddr]> = Arc::from(ips);
+        if !shared.is_empty() {
+            self.cache
+                .insert(domain, rtype.into(), Arc::clone(&shared), ttl);
         }
-        Ok((ips, ttl.max(1)))
+        Ok((shared, ttl.max(1)))
     }
 
     fn select_upstreams_for_domain(&self, domain: &str) -> Vec<String> {
@@ -569,21 +586,22 @@ impl DnsResolver for NebulaDnsResolver {
             ResolveStrategy::PreferIpv4 => self.strategy,
             other => other,
         };
-        let norm = normalize_domain(host);
-        if let Ok(ip) = norm.parse::<IpAddr>() {
+        let norm = normalize_domain_cow(host);
+        let norm_ref = norm.as_ref();
+        if let Ok(ip) = norm_ref.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        if let Some(ips) = self.hosts.get(&norm) {
+        if let Some(ips) = self.hosts.get(norm_ref) {
             return Ok(apply_strategy(ips.clone(), effective));
         }
 
         let (v4_res, v6_res) = match effective {
-            ResolveStrategy::Ipv4Only => (Some(self.resolve_v4(&norm).await), None),
-            ResolveStrategy::Ipv6Only => (None, Some(self.resolve_v6(&norm).await)),
+            ResolveStrategy::Ipv4Only => (Some(self.resolve_v4(norm_ref).await), None),
+            ResolveStrategy::Ipv6Only => (None, Some(self.resolve_v6(norm_ref).await)),
             ResolveStrategy::PreferIpv4
             | ResolveStrategy::PreferIpv6
             | ResolveStrategy::DualStack => {
-                let (a, b) = tokio::join!(self.resolve_v4(&norm), self.resolve_v6(&norm));
+                let (a, b) = tokio::join!(self.resolve_v4(norm_ref), self.resolve_v6(norm_ref));
                 (Some(a), Some(b))
             }
         };
@@ -614,9 +632,9 @@ impl DnsResolver for NebulaDnsResolver {
     async fn resolve_v4(&self, host: &str) -> Result<Vec<Ipv4Addr>> {
         let (ips, _) = self.resolve_with_ttl_inner(host, RecordType::A).await?;
         Ok(ips
-            .into_iter()
+            .iter()
             .filter_map(|ip| match ip {
-                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V4(v4) => Some(*v4),
                 IpAddr::V6(_) => None,
             })
             .collect())
@@ -625,9 +643,9 @@ impl DnsResolver for NebulaDnsResolver {
     async fn resolve_v6(&self, host: &str) -> Result<Vec<Ipv6Addr>> {
         let (ips, _) = self.resolve_with_ttl_inner(host, RecordType::AAAA).await?;
         Ok(ips
-            .into_iter()
+            .iter()
             .filter_map(|ip| match ip {
-                IpAddr::V6(v6) => Some(v6),
+                IpAddr::V6(v6) => Some(*v6),
                 IpAddr::V4(_) => None,
             })
             .collect())
@@ -725,16 +743,28 @@ fn apply_strategy(mut ips: Vec<IpAddr>, strategy: ResolveStrategy) -> Vec<IpAddr
     }
 }
 
+#[inline]
+fn domain_matches_suffix(norm: &str, suffix: &str) -> bool {
+    if norm == suffix {
+        return true;
+    }
+    norm.len() > suffix.len()
+        && norm.ends_with(suffix)
+        && norm.as_bytes()[norm.len() - suffix.len() - 1] == b'.'
+}
+
 fn matches_any_pattern(domain: &str, patterns: &[String]) -> bool {
-    let norm = normalize_domain(domain);
+    let norm = normalize_domain_cow(domain);
+    let norm_ref = norm.as_ref();
     patterns.iter().any(|raw| {
-        let pat = normalize_domain(raw);
-        if let Some(suffix) = pat.strip_prefix("*.") {
-            norm == suffix || norm.ends_with(&format!(".{suffix}"))
-        } else if let Some(suffix) = pat.strip_prefix('.') {
-            norm == suffix || norm.ends_with(&format!(".{suffix}"))
+        let pat = normalize_domain_cow(raw);
+        let pat_ref = pat.as_ref();
+        if let Some(suffix) = pat_ref.strip_prefix("*.") {
+            domain_matches_suffix(norm_ref, suffix)
+        } else if let Some(suffix) = pat_ref.strip_prefix('.') {
+            domain_matches_suffix(norm_ref, suffix)
         } else {
-            norm == pat
+            norm_ref == pat_ref
         }
     })
 }

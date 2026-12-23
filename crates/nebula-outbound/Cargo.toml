@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "All 13 proxy outbound protocols for Nebula (Direct, Reject, DNS, SOCKS5, HTTP, SS/2022, Trojan, VMess, VLESS+Vision, Hysteria2, TUIC v5, WireGuard, SSH)"
 
+[features]
+default = []
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 aes.workspace = true
 aes-gcm.workspace = true
@@ -22,6 +26,7 @@ hkdf.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
 md-5.workspace = true
+mimalloc = { workspace = true, optional = true }
 nebula-config.workspace = true
 nebula-core.workspace = true
 nebula-dns.workspace = true

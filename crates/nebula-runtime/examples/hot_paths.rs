@@ -1,9 +1,15 @@
 //! Local, network-independent benchmarks. Run with cargo run --release -p nebula-runtime --example hot_paths.
-use nebula_config::{NebulaConfig, parse_shorthand_rule};
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use nebula_config::{DnsConfig, NebulaConfig, parse_shorthand_rule};
 use nebula_core::{ConnTracker, Network, SessionMetadata, copy_bidirectional_counted};
+use nebula_dns::NebulaDnsResolver;
 use nebula_router::CompiledRouter;
 use std::{
     hint::black_box,
+    net::{IpAddr, Ipv4Addr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -78,4 +84,34 @@ async fn main() {
     assert_eq!(bytes, 512 * 1024 * 1024);
     assert_eq!(counts.unwrap(), (bytes, 0));
     println!("relay MiB/s {:.1}", 512.0 / t.elapsed().as_secs_f64());
+
+    // DNS cache-hit benchmark (shared Arc<[IpAddr]> + Cow lowercase lookup).
+    let dns_cfg = DnsConfig {
+        enabled: true,
+        ..DnsConfig::default()
+    };
+    let resolver = NebulaDnsResolver::with_upstreams(&dns_cfg, Default::default()).unwrap();
+    let sample_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+    resolver
+        .cache()
+        .insert("api.cached.example.com", 1, vec![sample_ip], 300);
+    let q_count = 200_000usize;
+    let t_dns = Instant::now();
+    for _ in 0..q_count {
+        black_box(
+            resolver
+                .resolve_record_shared(
+                    black_box("api.cached.example.com"),
+                    nebula_dns::RecordType::A,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let dt_dns = t_dns.elapsed().as_secs_f64();
+    println!(
+        "dns_cache_hit qps {:.0} ({:.1} ns/op)",
+        q_count as f64 / dt_dns,
+        dt_dns * 1e9 / q_count as f64
+    );
 }

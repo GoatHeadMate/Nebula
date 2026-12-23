@@ -2,6 +2,10 @@
 //! with full receiver byte-count verification.
 //! Run with: `cargo run --release -p nebula-tun --example tun_bench`
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

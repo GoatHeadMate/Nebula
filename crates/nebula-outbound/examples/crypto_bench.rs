@@ -2,12 +2,19 @@
 //! vs `ring::aead` on identical 16 KiB Shadowsocks/VMess-sized frames.
 //! Run with: `cargo run --release -p nebula-outbound --example crypto_bench`
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::time::Instant;
 
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce as RcNonce};
 use chacha20poly1305::ChaCha20Poly1305;
+use nebula_outbound::shadowsocks::bench_ss_aes256_pair;
+use nebula_outbound::vmess::bench_vmess_aes128_pair;
 use ring::aead::{self as ring_aead, Aad, LessSafeKey, Nonce as RingNonce, UnboundKey};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const FRAME_LEN: usize = 16_368;
 const TOTAL_MIB: usize = 256;
@@ -198,11 +205,94 @@ fn bench_ring_chacha20() {
     );
 }
 
+fn proc_cpu_seconds() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let s = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let close = s.rfind(')')?;
+        let fields: Vec<&str> = s[close + 2..].split_whitespace().collect();
+        let utime: u64 = fields.get(11)?.parse().ok()?;
+        let stime: u64 = fields.get(12)?.parse().ok()?;
+        // Linux USER_HZ is 100 on x86_64.
+        Some((utime + stime) as f64 / 100.0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+async fn bench_e2e_stream(
+    label: &str,
+    total_mib: usize,
+    pair: (nebula_core::ProxyStream, nebula_core::ProxyStream),
+) {
+    let (mut cli, mut srv) = pair;
+    let total_bytes = total_mib * 1024 * 1024;
+    let chunk = vec![0x5Au8; 64 * 1024];
+    let cpu0 = proc_cpu_seconds();
+    let t0 = Instant::now();
+    let writer = tokio::spawn(async move {
+        let mut left = total_bytes;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            cli.write_all(&chunk[..n]).await.unwrap();
+            left -= n;
+        }
+        cli.flush().await.unwrap();
+        cli.shutdown().await.unwrap();
+    });
+    let mut rbuf = vec![0u8; 64 * 1024];
+    let mut got = 0usize;
+    while let Ok(n) = srv.read(&mut rbuf).await {
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    writer.await.unwrap();
+    let dt = t0.elapsed().as_secs_f64();
+    assert_eq!(got, total_bytes, "{label}: short read {got}/{total_bytes}");
+    let mib_s = total_mib as f64 / dt;
+    let cpu_str = match (cpu0, proc_cpu_seconds()) {
+        (Some(c0), Some(c1)) => {
+            let gib = total_mib as f64 / 1024.0;
+            format!(" cpu_s_per_gib={:.3}", (c1 - c0).max(0.0) / gib)
+        }
+        _ => String::new(),
+    };
+    println!("{label:<32} {:>8.1} ({dt:.3}s){cpu_str}", mib_s);
+}
+
 fn main() {
+    let stream_mib: usize = std::env::var("CRYPTO_BENCH_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
     bench_rc_aes128();
     bench_ring_aes128();
     bench_rc_aes256();
     bench_ring_aes256();
     bench_rc_chacha20();
     bench_ring_chacha20();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        bench_e2e_stream(
+            "e2e_ss_aes256_gcm_mib_s",
+            stream_mib,
+            bench_ss_aes256_pair(256 * 1024),
+        )
+        .await;
+        bench_e2e_stream(
+            "e2e_vmess_aes128_gcm_mib_s",
+            stream_mib,
+            bench_vmess_aes128_pair(256 * 1024),
+        )
+        .await;
+    });
 }

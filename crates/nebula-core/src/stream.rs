@@ -1,6 +1,5 @@
 //! Async stream, datagram, and metered bidirectional relay utilities.
 
-use std::cell::RefCell;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -291,10 +290,6 @@ const RELAY_SCRATCH_SIZE: usize = 64 * 1024;
 const GLOBAL_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const MAX_PUMP_ITERS: usize = 16;
 
-thread_local! {
-    static RELAY_SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0u8; RELAY_SCRATCH_SIZE]);
-}
-
 struct DirectionState<'a> {
     pending: Vec<u8>,
     pos: usize,
@@ -458,8 +453,8 @@ impl<'a> DirectionState<'a> {
                 };
             }
 
-            let step = RELAY_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
+            let step = {
+                let mut scratch = crate::buffer::checkout_scratch(RELAY_SCRATCH_SIZE);
                 let mut read_buf = ReadBuf::new(&mut scratch);
                 match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
                     Poll::Ready(Ok(())) => {
@@ -510,7 +505,7 @@ impl<'a> DirectionState<'a> {
                     Poll::Ready(Err(e)) => Err(NebulaError::Io(e)),
                     Poll::Pending => Ok(false),
                 }
-            });
+            };
 
             match step {
                 Ok(true) => continue,

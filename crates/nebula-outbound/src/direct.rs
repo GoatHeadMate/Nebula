@@ -101,8 +101,15 @@ struct DirectUdpPacketConn {
 #[async_trait]
 impl PacketConn for DirectUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut buf = UdpBufPool::global().checkout();
-        let (n, src) = self.socket.recv_from(&mut buf).await?;
+        let (src, payload) = loop {
+            self.socket.readable().await?;
+            let mut buf = UdpBufPool::global().checkout();
+            match self.socket.try_recv_from(&mut buf) {
+                Ok((n, src)) => break (src, Bytes::copy_from_slice(&buf[..n])),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
         let local = self
             .socket
             .local_addr()
@@ -111,7 +118,7 @@ impl PacketConn for DirectUdpPacketConn {
         Ok(Packet {
             src: Some(TargetAddr::from_socket_addr(src)),
             dst: local,
-            payload: Bytes::copy_from_slice(&buf[..n]),
+            payload,
         })
     }
 

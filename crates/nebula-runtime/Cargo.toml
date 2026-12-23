@@ -6,11 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "Unified Nebula kernel runtime orchestrating inbounds, sniffer, DNS, router, groups, hot-reload, and API"
 
+[features]
+default = []
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 arc-swap.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
+mimalloc = { workspace = true, optional = true }
 nebula-api.workspace = true
 nebula-config.workspace = true
 nebula-core.workspace = true

@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
 use nebula_core::{
-    NebulaError, Network, Packet, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
+    ByteBudget, ByteBudgetObserver, ByteLease, NebulaError, Network, Packet, PacketConn,
+    ProxyStream, ReserveOutcome, Result, ScopedByteBudget, SessionMetadata, TargetAddr,
 };
 use nebula_inbound::SessionHandler;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
@@ -278,16 +279,42 @@ impl Device for TunVirtDevice {
     }
 }
 
+struct TunBudgetObserver {
+    metrics: Arc<TunStackMetrics>,
+    global_rx_paused: Arc<AtomicBool>,
+    io_notify: Arc<tokio::sync::Notify>,
+}
+
+impl ByteBudgetObserver for TunBudgetObserver {
+    #[inline]
+    fn on_reserve(&self, bytes: usize) {
+        self.metrics.add_queued(bytes);
+    }
+
+    #[inline]
+    fn on_release(&self, bytes: usize) {
+        self.metrics.sub_queued(bytes);
+    }
+
+    #[inline]
+    fn on_released_wake(&self) {
+        if self.global_rx_paused.swap(false, Ordering::AcqRel) {
+            self.io_notify.notify_one();
+        }
+    }
+}
+
 enum TxMsg {
-    Data(Bytes),
+    Data(Bytes, ByteLease),
     Shutdown,
 }
 
 struct AcceptedTcpBridge {
     handle: SocketHandle,
     from_handler: Option<mpsc::Receiver<TxMsg>>,
-    to_handler: Option<mpsc::Sender<Bytes>>,
+    to_handler: Option<mpsc::Sender<(Bytes, ByteLease)>>,
     pending_tx: BytesMut,
+    pending_tx_lease: Option<ByteLease>,
     max_pending_tx: usize,
     sock_buf_bytes: usize,
     phase: FlowPhase,
@@ -296,7 +323,7 @@ struct AcceptedTcpBridge {
     src_addr: SocketAddr,
     dst_addr: SocketAddr,
     handler_shutdown: bool,
-    conn_queued: Arc<AtomicUsize>,
+    budget: Arc<ScopedByteBudget>,
     tx_queued: Arc<AtomicBool>,
     rx_queued: Arc<AtomicBool>,
     rx_backpressure: Arc<AtomicBool>,
@@ -334,11 +361,13 @@ fn spawn_bridge_handler(
         tx_queued: Arc::clone(&bridge.tx_queued),
         rx_queued: Arc::clone(&bridge.rx_queued),
         rx_backpressure: Arc::clone(&bridge.rx_backpressure),
-        conn_queued: Arc::clone(&bridge.conn_queued),
+        budget: Arc::clone(&bridge.budget),
         metrics: Arc::clone(metrics),
         io_notify: Arc::clone(io_notify),
         read_buf: Bytes::new(),
+        read_lease: None,
         reserve_fut: std::sync::Mutex::new(None),
+        budget_wait_fut: std::sync::Mutex::new(None),
         shutdown_sent: false,
     });
     let meta = SessionMetadata::new(
@@ -455,6 +484,15 @@ pub async fn run_tun_stack_with_config(
     let ready_tx: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ready_rx: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let io_notify = Arc::new(tokio::sync::Notify::new());
+    let global_rx_paused = Arc::new(AtomicBool::new(false));
+    let global_budget = ByteBudget::with_observer(
+        stack_cfg.max_total_queue_bytes,
+        Arc::new(TunBudgetObserver {
+            metrics: Arc::clone(&metrics),
+            global_rx_paused: Arc::clone(&global_rx_paused),
+            io_notify: Arc::clone(&io_notify),
+        }),
+    );
 
     let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(RX_BATCH_SIZE);
     let mut active_ids: Vec<usize> = Vec::with_capacity(RX_BATCH_SIZE);
@@ -621,6 +659,7 @@ pub async fn run_tun_stack_with_config(
                             from_handler: None,
                             to_handler: None,
                             pending_tx: BytesMut::new(),
+                            pending_tx_lease: None,
                             max_pending_tx: per_dir_buf.min(stack_cfg.max_conn_queue_bytes),
                             sock_buf_bytes,
                             phase: FlowPhase::HalfOpen,
@@ -629,7 +668,7 @@ pub async fn run_tun_stack_with_config(
                             src_addr: src,
                             dst_addr: dst,
                             handler_shutdown: false,
-                            conn_queued: Arc::new(AtomicUsize::new(0)),
+                            budget: global_budget.scope(stack_cfg.max_conn_queue_bytes),
                             tx_queued: Arc::new(AtomicBool::new(false)),
                             rx_queued: Arc::new(AtomicBool::new(false)),
                             rx_backpressure: Arc::new(AtomicBool::new(false)),
@@ -673,6 +712,17 @@ pub async fn run_tun_stack_with_config(
         for id in pending_tx_ids.drain(..) {
             mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
         }
+        if !global_rx_paused.load(Ordering::Acquire) {
+            for &id in active_tcp_flows.values() {
+                if let Some(b) = tcp_bridges.get(id).and_then(Option::as_ref)
+                    && b.rx_backpressure.load(Ordering::Acquire)
+                    && b.budget.available() > 0
+                {
+                    b.rx_backpressure.store(false, Ordering::Release);
+                    mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+                }
+            }
+        }
         if timer_fired {
             for &id in active_tcp_flows.values() {
                 mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
@@ -705,7 +755,13 @@ pub async fn run_tun_stack_with_config(
             if let Some(from_handler) = b.from_handler.as_mut() {
                 while !b.handler_shutdown && b.pending_tx.len() < b.max_pending_tx {
                     match from_handler.try_recv() {
-                        Ok(TxMsg::Data(chunk)) => b.pending_tx.extend_from_slice(&chunk),
+                        Ok(TxMsg::Data(chunk, lease)) => {
+                            b.pending_tx.extend_from_slice(&chunk);
+                            match b.pending_tx_lease.as_mut() {
+                                Some(held) => held.merge(lease),
+                                None => b.pending_tx_lease = Some(lease),
+                            }
+                        }
                         Ok(TxMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
                             b.handler_shutdown = true;
                             break;
@@ -721,9 +777,13 @@ pub async fn run_tun_stack_with_config(
                 && let Ok(sent) = s.send_slice(&b.pending_tx)
             {
                 b.pending_tx.advance(sent);
-                if sent > 0 {
-                    b.conn_queued.fetch_sub(sent, Ordering::AcqRel);
-                    metrics.sub_queued(sent);
+                if sent > 0
+                    && let Some(held) = b.pending_tx_lease.as_mut()
+                {
+                    held.release(sent);
+                    if held.is_empty() {
+                        b.pending_tx_lease = None;
+                    }
                 }
             }
             if b.handler_shutdown && b.pending_tx.is_empty() && s.may_send() {
@@ -775,8 +835,12 @@ pub async fn run_tun_stack_with_config(
                 && sent > 0
             {
                 b.pending_tx.advance(sent);
-                b.conn_queued.fetch_sub(sent, Ordering::AcqRel);
-                metrics.sub_queued(sent);
+                if let Some(held) = b.pending_tx_lease.as_mut() {
+                    held.release(sent);
+                    if held.is_empty() {
+                        b.pending_tx_lease = None;
+                    }
+                }
                 need_repoll = true;
             }
             if b.handler_spawned && b.handler_shutdown && b.pending_tx.is_empty() && s.may_send() {
@@ -793,40 +857,53 @@ pub async fn run_tun_stack_with_config(
 
             if let Some(to_handler) = b.to_handler.as_ref() {
                 while s.can_recv() {
-                    if metrics.queued_bytes.load(Ordering::Acquire)
-                        >= stack_cfg.max_total_queue_bytes
-                        || b.conn_queued.load(Ordering::Acquire) >= stack_cfg.max_conn_queue_bytes
-                    {
-                        b.rx_backpressure.store(true, Ordering::Release);
-                        metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
                     let Ok(permit) = to_handler.try_reserve() else {
                         b.rx_backpressure.store(true, Ordering::Release);
                         metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
                         break;
                     };
+                    let mut paused_reason: Option<bool> = None; // Some(true)=global, Some(false)=conn
                     let pulled = s.recv(|buf| {
-                        let n = buf.len();
-                        if n > 0 {
-                            if rx_slab.capacity() < n {
-                                rx_slab.reserve(n.max(64 * 1024));
+                        if buf.is_empty() {
+                            return (0, None);
+                        }
+                        match b.budget.try_reserve_up_to(buf.len()) {
+                            ReserveOutcome::Reserved(lease) => {
+                                let n = lease.len();
+                                if rx_slab.capacity() < n {
+                                    rx_slab.reserve(n.max(64 * 1024));
+                                }
+                                rx_slab.extend_from_slice(&buf[..n]);
+                                (n, Some((rx_slab.split().freeze(), lease)))
                             }
-                            rx_slab.extend_from_slice(buf);
-                            (n, Some(rx_slab.split().freeze()))
-                        } else {
-                            (0, None)
+                            ReserveOutcome::ConnFull => {
+                                paused_reason = Some(false);
+                                (0, None)
+                            }
+                            ReserveOutcome::GlobalFull => {
+                                paused_reason = Some(true);
+                                (0, None)
+                            }
                         }
                     });
+                    if let Some(is_global) = paused_reason {
+                        drop(permit);
+                        b.rx_backpressure.store(true, Ordering::Release);
+                        if is_global {
+                            global_rx_paused.store(true, Ordering::Release);
+                        }
+                        metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                     match pulled {
-                        Ok(Some(chunk)) => {
-                            let clen = chunk.len();
-                            b.conn_queued.fetch_add(clen, Ordering::AcqRel);
-                            metrics.add_queued(clen);
-                            permit.send(chunk);
+                        Ok(Some((chunk, lease))) => {
+                            permit.send((chunk, lease));
                             need_repoll = true;
                         }
-                        _ => break,
+                        _ => {
+                            drop(permit);
+                            break;
+                        }
                     }
                 }
                 if matches!(
@@ -855,18 +932,10 @@ pub async fn run_tun_stack_with_config(
             if let Some(mut removed) = tcp_bridges[id].take() {
                 active_tcp_flows.remove(&(removed.src_addr, removed.dst_addr));
                 sockets.remove(removed.handle);
-                let mut released = removed.pending_tx.len();
-                if let Some(rx) = removed.from_handler.as_mut() {
-                    while let Ok(msg) = rx.try_recv() {
-                        if let TxMsg::Data(d) = msg {
-                            released += d.len();
-                        }
-                    }
-                }
-                if released > 0 {
-                    removed.conn_queued.fetch_sub(released, Ordering::AcqRel);
-                    metrics.sub_queued(released);
-                }
+                removed.pending_tx.clear();
+                removed.pending_tx_lease = None;
+                removed.from_handler = None;
+                removed.to_handler = None;
                 metrics
                     .allocated_tcp_buffer_bytes
                     .fetch_sub(removed.sock_buf_bytes, Ordering::Relaxed);
@@ -963,20 +1032,24 @@ type PermitFuture = Pin<
     >,
 >;
 
+type WaitFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
 struct TunChannelStream {
     bridge_id: usize,
     tx: mpsc::Sender<TxMsg>,
-    rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<(Bytes, ByteLease)>,
     ready_tx: Arc<std::sync::Mutex<Vec<usize>>>,
     ready_rx: Arc<std::sync::Mutex<Vec<usize>>>,
     tx_queued: Arc<AtomicBool>,
     rx_queued: Arc<AtomicBool>,
     rx_backpressure: Arc<AtomicBool>,
-    conn_queued: Arc<AtomicUsize>,
+    budget: Arc<ScopedByteBudget>,
     metrics: Arc<TunStackMetrics>,
     io_notify: Arc<tokio::sync::Notify>,
     read_buf: Bytes,
+    read_lease: Option<ByteLease>,
     reserve_fut: std::sync::Mutex<Option<PermitFuture>>,
+    budget_wait_fut: std::sync::Mutex<Option<WaitFuture>>,
     shutdown_sent: bool,
 }
 
@@ -1006,15 +1079,9 @@ impl TunChannelStream {
 
 impl Drop for TunChannelStream {
     fn drop(&mut self) {
-        let mut unread = self.read_buf.len();
         self.read_buf = Bytes::new();
-        while let Ok(chunk) = self.rx.try_recv() {
-            unread += chunk.len();
-        }
-        if unread > 0 {
-            self.conn_queued.fetch_sub(unread, Ordering::AcqRel);
-            self.metrics.sub_queued(unread);
-        }
+        self.read_lease = None;
+        while self.rx.try_recv().is_ok() {}
         if !self.shutdown_sent {
             self.wake_tx();
         }
@@ -1031,8 +1098,12 @@ impl AsyncRead for TunChannelStream {
             let n = buf.remaining().min(self.read_buf.len());
             buf.put_slice(&self.read_buf[..n]);
             self.read_buf.advance(n);
-            self.conn_queued.fetch_sub(n, Ordering::AcqRel);
-            self.metrics.sub_queued(n);
+            if let Some(lease) = self.read_lease.as_mut() {
+                lease.release(n);
+                if lease.is_empty() {
+                    self.read_lease = None;
+                }
+            }
             if self.rx_backpressure.load(Ordering::Relaxed)
                 && self.rx_backpressure.swap(false, Ordering::AcqRel)
             {
@@ -1041,13 +1112,15 @@ impl AsyncRead for TunChannelStream {
             return Poll::Ready(Ok(()));
         }
         match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(chunk)) => {
+            Poll::Ready(Some((chunk, mut lease))) => {
                 let n = buf.remaining().min(chunk.len());
                 buf.put_slice(&chunk[..n]);
-                self.conn_queued.fetch_sub(n, Ordering::AcqRel);
-                self.metrics.sub_queued(n);
+                lease.release(n);
                 if n < chunk.len() {
                     self.read_buf = chunk.slice(n..);
+                    self.read_lease = Some(lease);
+                } else {
+                    drop(lease);
                 }
                 if self.rx_backpressure.load(Ordering::Relaxed)
                     && self.rx_backpressure.swap(false, Ordering::AcqRel)
@@ -1069,13 +1142,8 @@ impl AsyncWrite for TunChannelStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Ok(permit) = this.tx.clone().try_reserve_owned() {
-            let len = buf.len();
-            this.conn_queued.fetch_add(len, Ordering::AcqRel);
-            this.metrics.add_queued(len);
-            permit.send(TxMsg::Data(Bytes::copy_from_slice(buf)));
-            this.wake_tx();
-            return Poll::Ready(Ok(len));
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
         if this.tx.is_closed() {
             return Poll::Ready(Err(io::Error::new(
@@ -1083,27 +1151,103 @@ impl AsyncWrite for TunChannelStream {
                 "TUN tx channel closed",
             )));
         }
-        let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
-        let tx_clone = this.tx.clone();
-        let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(permit)) => {
-                *guard = None;
-                let len = buf.len();
-                this.conn_queued.fetch_add(len, Ordering::AcqRel);
-                this.metrics.add_queued(len);
-                permit.send(TxMsg::Data(Bytes::copy_from_slice(buf)));
-                this.wake_tx();
-                Poll::Ready(Ok(len))
+
+        loop {
+            // If waiting on a previous budget notification, poll it first.
+            {
+                let mut bguard = this
+                    .budget_wait_fut
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(fut) = bguard.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(()) => *bguard = None,
+                        Poll::Pending => {
+                            // Double-check after polling to prevent lost wakeups.
+                            if this.budget.available() > 0 {
+                                *bguard = None;
+                            } else {
+                                return Poll::Pending;
+                            }
+                        }
+                    }
+                }
             }
-            Poll::Ready(Err(_)) => {
-                *guard = None;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "TUN tx channel closed",
-                )))
+
+            // Acquire a channel permit before reserving byte quota.
+            let permit = if let Ok(p) = this.tx.clone().try_reserve_owned() {
+                p
+            } else {
+                let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
+                let tx_clone = this.tx.clone();
+                let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(p)) => {
+                        *guard = None;
+                        p
+                    }
+                    Poll::Ready(Err(_)) => {
+                        *guard = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "TUN tx channel closed",
+                        )));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            };
+
+            // Strictly reserve 1..=buf.len() bytes against both conn and global budgets.
+            match this.budget.try_reserve_up_to(buf.len()) {
+                ReserveOutcome::Reserved(lease) => {
+                    let n = lease.len();
+                    permit.send(TxMsg::Data(Bytes::copy_from_slice(&buf[..n]), lease));
+                    this.wake_tx();
+                    return Poll::Ready(Ok(n));
+                }
+                ReserveOutcome::ConnFull => {
+                    drop(permit);
+                    this.metrics
+                        .backpressure_events
+                        .fetch_add(1, Ordering::Relaxed);
+                    let b = Arc::clone(&this.budget);
+                    let mut fut: WaitFuture = Box::pin(async move {
+                        b.wait_conn().await;
+                    });
+                    if fut.as_mut().poll(cx).is_ready() {
+                        continue;
+                    }
+                    if this.budget.available() > 0 {
+                        continue;
+                    }
+                    *this
+                        .budget_wait_fut
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(fut);
+                    return Poll::Pending;
+                }
+                ReserveOutcome::GlobalFull => {
+                    drop(permit);
+                    this.metrics
+                        .backpressure_events
+                        .fetch_add(1, Ordering::Relaxed);
+                    let b = Arc::clone(&this.budget);
+                    let mut fut: WaitFuture = Box::pin(async move {
+                        b.wait_global().await;
+                    });
+                    if fut.as_mut().poll(cx).is_ready() {
+                        continue;
+                    }
+                    if this.budget.available() > 0 {
+                        continue;
+                    }
+                    *this
+                        .budget_wait_fut
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(fut);
+                    return Poll::Pending;
+                }
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 
