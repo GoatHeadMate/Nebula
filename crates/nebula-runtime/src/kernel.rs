@@ -1672,4 +1672,30 @@ members = ["direct"]
 
         kernel.shutdown();
     }
+
+    #[tokio::test]
+    async fn large_ruleset_10k_hot_reload_releases_old_state() {
+        let mut cfg = NebulaConfig::default();
+        cfg.api.enabled = false;
+        cfg.dns.enabled = false;
+        for i in 0..10_000 {
+            cfg.rules.push(nebula_config::RuleConfig {
+                matcher: nebula_config::RuleMatcher::DomainSuffix(format!("r{i}.reload.test")),
+                action: RuleAction::Direct,
+                no_resolve: true,
+                comment: None,
+            });
+        }
+        let kernel = NebulaKernel::start(cfg.clone()).await.unwrap();
+        let mut weaks = Vec::new();
+        for _ in 0..10 {
+            let prev = kernel.state();
+            weaks.push(Arc::downgrade(&prev));
+            drop(prev);
+            kernel.reload(cfg.clone()).unwrap();
+        }
+        let alive = weaks.iter().filter(|w| w.upgrade().is_some()).count();
+        assert_eq!(alive, 0, "expected all 10k-rule previous states released");
+        kernel.shutdown();
+    }
 }

@@ -1738,6 +1738,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tun_idle_established_flows_removed_from_timer_set() {
+        let metrics = Arc::new(TunStackMetrics::new());
+        let (stack_dev, client_dev) = ChannelTunTransport::pair(256);
+        let cancel = CancellationToken::new();
+        let srv = tokio::spawn(run_tun_stack_with_config(
+            "tun-idle-timer".into(),
+            stack_dev,
+            1500,
+            Arc::new(EchoHandler),
+            cancel.clone(),
+            TunStackConfig::default(),
+            Arc::clone(&metrics),
+        ));
+
+        let mut dev = TestDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::now(),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut handles = Vec::with_capacity(32);
+        for i in 0..32u16 {
+            let mut tcp = smol_tcp::Socket::new(
+                smol_tcp::SocketBuffer::new(vec![0u8; 4096]),
+                smol_tcp::SocketBuffer::new(vec![0u8; 4096]),
+            );
+            tcp.connect(
+                iface.context(),
+                (IpAddress::v4(93, 184, 216, 34), 443),
+                53000 + i,
+            )
+            .unwrap();
+            handles.push(sockets.add(tcp));
+        }
+
+        for _ in 0..300 {
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            while let Some(pkt) = dev.tx.pop_front() {
+                client_dev.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(2), client_dev.recv_packet()).await
+            {
+                dev.rx.push_back(pkt);
+            }
+            let est = handles
+                .iter()
+                .filter(|&&h| {
+                    sockets.get::<smol_tcp::Socket>(h).state() == smol_tcp::State::Established
+                })
+                .count();
+            if est == 32 && metrics.active_timer_flows.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+        }
+        assert_eq!(metrics.established_tcp_flows.load(Ordering::Relaxed), 32);
+        assert_eq!(
+            metrics.active_timer_flows.load(Ordering::Relaxed),
+            0,
+            "idle established flows must be removed from timer_ids"
+        );
+
+        // Sending data on one flow still works and returns active_timer_flows to 0.
+        let h0 = handles[0];
+        sockets
+            .get_mut::<smol_tcp::Socket>(h0)
+            .send_slice(b"wake-timer")
+            .unwrap();
+        let mut echoed = Vec::new();
+        for _ in 0..200 {
+            let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            let s = sockets.get_mut::<smol_tcp::Socket>(h0);
+            if s.can_recv() {
+                let mut b = [0u8; 32];
+                if let Ok(n) = s.recv_slice(&mut b) {
+                    echoed.extend_from_slice(&b[..n]);
+                }
+            }
+            while let Some(pkt) = dev.tx.pop_front() {
+                client_dev.send_packet(&pkt).await.unwrap();
+            }
+            while let Ok(Ok(pkt)) =
+                tokio::time::timeout(Duration::from_millis(2), client_dev.recv_packet()).await
+            {
+                dev.rx.push_back(pkt);
+            }
+            if echoed == b"wake-timer" && metrics.active_timer_flows.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+        }
+        assert_eq!(echoed, b"wake-timer");
+        assert_eq!(metrics.active_timer_flows.load(Ordering::Relaxed), 0);
+
+        cancel.cancel();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
     async fn tun_udp_closed_session_recreates_immediately() {
         use std::sync::atomic::AtomicUsize;
 

@@ -107,14 +107,17 @@ impl FairWaitQueue {
         false
     }
 
-    fn cancel(&self, existing_id: &mut Option<u64>) {
+    fn cancel(&self, existing_id: &mut Option<u64>) -> bool {
         let Some(id) = existing_id.take() else {
-            return;
+            return false;
         };
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = q.iter().position(|e| e.id == id) {
             q.remove(pos);
             self.count.fetch_sub(1, Ordering::SeqCst);
+            true
+        } else {
+            false
         }
     }
 
@@ -365,16 +368,22 @@ impl ScopedByteBudget {
         rx + tx
     }
 
-    /// Returns currently available bytes for `dir` under both connection and global limits.
+    /// Returns currently available bytes for `dir` under this connection's own limit only.
     #[inline]
-    pub fn available_for(&self, dir: BudgetDirection) -> usize {
-        let conn_avail = available_in_packed(
+    pub fn conn_available_for(&self, dir: BudgetDirection) -> usize {
+        available_in_packed(
             self.conn_limit,
             self.conn_floor,
             self.conn_used.load(Ordering::SeqCst),
             dir,
-        );
-        conn_avail.min(self.global.available_for(dir))
+        )
+    }
+
+    /// Returns currently available bytes for `dir` under both connection and global limits.
+    #[inline]
+    pub fn available_for(&self, dir: BudgetDirection) -> usize {
+        self.conn_available_for(dir)
+            .min(self.global.available_for(dir))
     }
 
     /// Returns currently available bytes for RX under both connection and global limits.
@@ -436,7 +445,7 @@ impl ScopedByteBudget {
         self.try_reserve_up_to_dir(BudgetDirection::Rx, want)
     }
 
-    /// Returns a cancellation-safe fair FIFO wait future for this connection's budget.
+    /// Returns a cancellation-safe fair FIFO wait future for this connection's own budget.
     pub fn wait_conn(self: &Arc<Self>, dir: BudgetDirection, wanted: usize) -> BudgetWaitFuture {
         BudgetWaitFuture {
             budget: Arc::clone(self),
@@ -444,6 +453,8 @@ impl ScopedByteBudget {
             is_global: false,
             wanted,
             entry_id: None,
+            registered: false,
+            consumed: false,
         }
     }
 
@@ -455,6 +466,8 @@ impl ScopedByteBudget {
             is_global: true,
             wanted,
             entry_id: None,
+            registered: false,
+            consumed: false,
         }
     }
 
@@ -471,16 +484,14 @@ impl ScopedByteBudget {
         let conn_after = atomic_sub_packed(&self.conn_used, dir, bytes);
 
         let opp = dir.opposite();
+        // Wake per-connection waiters strictly against local connection availability
+        // so a conn-waiter woken while global is still full transitions to wait_global().
         if self.waiters(dir).has_waiters() {
-            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, dir).min(
-                available_in_packed(self.global.limit, self.global.floor, global_after, dir),
-            );
+            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, dir);
             self.waiters(dir).wake_up_to(avail);
         }
         if self.waiters(opp).has_waiters() {
-            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, opp).min(
-                available_in_packed(self.global.limit, self.global.floor, global_after, opp),
-            );
+            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, opp);
             self.waiters(opp).wake_up_to(avail);
         }
         if self.global.waiters(dir).has_waiters() {
@@ -506,15 +517,17 @@ pub struct BudgetWaitFuture {
     is_global: bool,
     wanted: usize,
     entry_id: Option<u64>,
+    registered: bool,
+    consumed: bool,
 }
 
 impl BudgetWaitFuture {
     #[inline]
-    fn available(&self) -> usize {
+    fn wait_available(&self) -> usize {
         if self.is_global {
             self.budget.global.available_for(self.dir)
         } else {
-            self.budget.available_for(self.dir)
+            self.budget.conn_available_for(self.dir)
         }
     }
 }
@@ -541,19 +554,29 @@ impl Future for BudgetWaitFuture {
         let avail = if this.is_global {
             this.budget.global.available_for(this.dir)
         } else {
-            this.budget.available_for(this.dir)
+            this.budget.conn_available_for(this.dir)
         };
         if avail > 0 {
-            queue.cancel(&mut this.entry_id);
+            let was_queued = queue.cancel(&mut this.entry_id);
+            if this.registered && !was_queued {
+                this.registered = false;
+            }
+            this.consumed = true;
             return Poll::Ready(());
         }
         if queue.register_or_poll(&mut this.entry_id, this.wanted, cx.waker()) {
+            this.registered = false;
+            this.consumed = true;
             return Poll::Ready(());
         }
+        this.registered = true;
         // Double-check after registration under SeqCst to eliminate lost wakeups.
-        if this.available() > 0 {
+        if this.wait_available() > 0 {
             let queue = wait_queue_for(&this.budget, this.dir, this.is_global);
-            queue.cancel(&mut this.entry_id);
+            if queue.cancel(&mut this.entry_id) {
+                this.registered = false;
+            }
+            this.consumed = true;
             return Poll::Ready(());
         }
         Poll::Pending
@@ -562,7 +585,17 @@ impl Future for BudgetWaitFuture {
 
 impl Drop for BudgetWaitFuture {
     fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
         let queue = wait_queue_for(&self.budget, self.dir, self.is_global);
-        queue.cancel(&mut self.entry_id);
+        let was_queued = queue.cancel(&mut self.entry_id);
+        // If we were already popped & woken by a releaser before being polled to completion,
+        // hand the wakeup off to the next FIFO waiter so it cannot stall.
+        if self.registered && !was_queued {
+            self.registered = false;
+            let avail = self.wait_available();
+            queue.wake_up_to(avail);
+        }
     }
 }

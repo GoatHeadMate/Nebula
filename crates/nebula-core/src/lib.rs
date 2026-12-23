@@ -548,4 +548,118 @@ mod tests {
         assert_eq!(global.used(), 0);
         assert!(global.peak() <= 100);
     }
+
+    #[test]
+    fn budget_cancellation_after_wake_hands_off_to_next_waiter() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let reserve = |b: &Arc<ScopedByteBudget>, dir: BudgetDirection, n: usize| match b
+            .try_reserve_up_to_dir(dir, n)
+        {
+            ReserveOutcome::Reserved(l) => {
+                assert_eq!(l.len(), n);
+                l
+            }
+            _ => panic!("cannot reserve"),
+        };
+        let register = |f: &mut BudgetWaitFuture| {
+            let count = Arc::new(Count::default());
+            let waker = Waker::from(Arc::clone(&count));
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(f).poll(&mut cx).is_pending());
+            count
+        };
+
+        let g = ByteBudget::new(100);
+        let (a, b, c) = (g.scope(100), g.scope(100), g.scope(100));
+        let mut held = reserve(&a, BudgetDirection::Tx, 75);
+        let mut w1 = b.wait_global(BudgetDirection::Tx, 10);
+        let mut w2 = c.wait_global(BudgetDirection::Tx, 10);
+        let first = register(&mut w1);
+        let second = register(&mut w2);
+        held.release(10);
+        assert_eq!(first.0.load(Ordering::SeqCst), 1);
+        drop(w1);
+        assert!(
+            second.0.load(Ordering::SeqCst) > 0,
+            "dropping woken-but-unconsumed waiter must hand off wakeup to next FIFO waiter"
+        );
+    }
+
+    #[test]
+    fn budget_conn_then_global_release_wakes_waiter() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let reserve = |b: &Arc<ScopedByteBudget>, dir: BudgetDirection, n: usize| match b
+            .try_reserve_up_to_dir(dir, n)
+        {
+            ReserveOutcome::Reserved(l) => {
+                assert_eq!(l.len(), n);
+                l
+            }
+            _ => panic!("cannot reserve"),
+        };
+
+        let g = ByteBudget::new(100);
+        let (a, b) = (g.scope(40), g.scope(100));
+        let mut rx = reserve(&a, BudgetDirection::Rx, 20);
+        let _tx = reserve(&a, BudgetDirection::Tx, 20);
+        let mut other = reserve(&b, BudgetDirection::Tx, 55);
+        assert!(matches!(
+            a.try_reserve_up_to_dir(BudgetDirection::Tx, 10),
+            ReserveOutcome::ConnFull
+        ));
+
+        let mut wait_conn = a.wait_conn(BudgetDirection::Tx, 10);
+        let c1 = Arc::new(Count::default());
+        let w1 = Waker::from(Arc::clone(&c1));
+        assert!(
+            Pin::new(&mut wait_conn)
+                .poll(&mut Context::from_waker(&w1))
+                .is_pending()
+        );
+
+        // Local conn frees first while global is still full.
+        rx.release(10);
+        assert!(
+            c1.0.load(Ordering::SeqCst) > 0,
+            "conn release must wake wait_conn even when global is full"
+        );
+        assert_eq!(a.available_for(BudgetDirection::Tx), 0);
+        assert!(matches!(
+            a.try_reserve_up_to_dir(BudgetDirection::Tx, 10),
+            ReserveOutcome::GlobalFull
+        ));
+
+        // Caller transitions cleanly to wait_global, which wakes on other connection release.
+        let mut wait_global = a.wait_global(BudgetDirection::Tx, 10);
+        let c2 = Arc::new(Count::default());
+        let w2 = Waker::from(Arc::clone(&c2));
+        assert!(
+            Pin::new(&mut wait_global)
+                .poll(&mut Context::from_waker(&w2))
+                .is_pending()
+        );
+        other.release(10);
+        assert_eq!(a.available_for(BudgetDirection::Tx), 10);
+        assert!(c2.0.load(Ordering::SeqCst) > 0);
+    }
 }

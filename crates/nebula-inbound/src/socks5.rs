@@ -122,19 +122,6 @@ pub async fn handle_socks5_tcp_with_buf(
     udp_enabled: bool,
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
-    if !users.is_empty() {
-        return handle_socks5_stream_with_buf(
-            stream,
-            initial,
-            peer,
-            local_ip,
-            tag,
-            users,
-            udp_enabled,
-            handler,
-        )
-        .await;
-    }
     let mut header = [0u8; 2];
     read_exact_prefixed(&mut initial, &mut stream, &mut header).await?;
     if header[0] != 0x05 {
@@ -146,8 +133,45 @@ pub async fn handle_socks5_tcp_with_buf(
     let nmethods = header[1] as usize;
     let mut methods = vec![0u8; nmethods];
     read_exact_prefixed(&mut initial, &mut stream, &mut methods).await?;
-    stream.write_all(&[0x05, 0x00]).await?;
-    stream.flush().await?;
+    if !users.is_empty() {
+        if !methods.contains(&0x02) {
+            stream.write_all(&[0x05, 0xFF]).await?;
+            return Err(NebulaError::Auth(
+                "SOCKS5 client lacks username/password auth".into(),
+            ));
+        }
+        stream.write_all(&[0x05, 0x02]).await?;
+        stream.flush().await?;
+
+        let auth_ver = read_u8_prefixed(&mut initial, &mut stream).await?;
+        if auth_ver != 0x01 {
+            return Err(NebulaError::Auth(
+                "invalid SOCKS5 auth subnegotiation version".into(),
+            ));
+        }
+        let ulen = read_u8_prefixed(&mut initial, &mut stream).await? as usize;
+        let mut user_bytes = vec![0u8; ulen];
+        read_exact_prefixed(&mut initial, &mut stream, &mut user_bytes).await?;
+        let plen = read_u8_prefixed(&mut initial, &mut stream).await? as usize;
+        let mut pass_bytes = vec![0u8; plen];
+        read_exact_prefixed(&mut initial, &mut stream, &mut pass_bytes).await?;
+
+        let username = std::str::from_utf8(&user_bytes).unwrap_or("");
+        let password = std::str::from_utf8(&pass_bytes).unwrap_or("");
+        let ok = users
+            .iter()
+            .any(|u| u.username == username && u.password == password);
+        if !ok {
+            stream.write_all(&[0x01, 0x01]).await?;
+            stream.flush().await?;
+            return Err(NebulaError::Auth("SOCKS5 authentication failed".into()));
+        }
+        stream.write_all(&[0x01, 0x00]).await?;
+        stream.flush().await?;
+    } else {
+        stream.write_all(&[0x05, 0x00]).await?;
+        stream.flush().await?;
+    }
 
     let mut req_head = [0u8; 3];
     read_exact_prefixed(&mut initial, &mut stream, &mut req_head).await?;
@@ -458,7 +482,7 @@ impl Socks5Inbound {
                     let udp = self.udp;
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
-                        let _ = handle_socks5_stream_with_buf(
+                        let _ = handle_socks5_tcp_with_buf(
                             stream,
                             BytesMut::new(),
                             peer,

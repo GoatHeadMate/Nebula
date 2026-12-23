@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Mixed PGO training workload for Nebula (Linux / WSL2).
-# Uses distinct training inputs (rules, domains, payload sizes, ports) separate from
-# the validation suite run by scripts/compare-builds.py.
+# Uses distinct training inputs separate from the validation suite, isolates profraw
+# files per stage, shuts down `nebula` gracefully via SIGINT (asserting exit code 0),
+# and verifies non-empty profraw files exist for every stage.
 
 if [[ $# -lt 2 ]]; then
   echo "Usage: $0 <bin-dir> <pgo-raw-dir>" >&2
@@ -14,39 +15,61 @@ BIN_DIR="$1"
 PGO_RAW_DIR="$2"
 mkdir -p "$PGO_RAW_DIR"
 
-export LLVM_PROFILE_FILE="${PGO_RAW_DIR}/nebula-%p-%m.profraw"
+require_non_empty_profraw() {
+  local stage_dir="$1"
+  local count=0
+  local total_bytes=0
+  while IFS= read -r -d '' f; do
+    local sz
+    sz="$(stat -c%s "$f")"
+    if [[ "$sz" -gt 0 ]]; then
+      count=$((count + 1))
+      total_bytes=$((total_bytes + sz))
+    fi
+  done < <(find "$stage_dir" -name '*.profraw' -print0)
+  if [[ "$count" -eq 0 || "$total_bytes" -eq 0 ]]; then
+    echo "[train-pgo] ERROR: no non-empty .profraw generated in $stage_dir" >&2
+    exit 1
+  fi
+  echo "[train-pgo]   -> captured $count non-empty profraw file(s), ${total_bytes} bytes"
+}
 
-echo "[train-pgo] Training directory: $BIN_DIR"
-echo "[train-pgo] Profile output:     $PGO_RAW_DIR"
+run_stage() {
+  local name="$1"
+  shift
+  local sdir="${PGO_RAW_DIR}/stage-${name}"
+  rm -rf "$sdir"
+  mkdir -p "$sdir"
+  echo "[train-pgo] -> stage ${name}"
+  LLVM_PROFILE_FILE="${sdir}/nebula-%p-%m.profraw" "$@"
+  require_non_empty_profraw "$sdir"
+}
 
-# 1. Router + tracker + in-memory relay + DNS cache hits (disjoint --train dataset)
+# 1. Disjoint micro-benchmarks (router, tracker, relay, DNS cache, TUN, crypto)
 if [[ -x "$BIN_DIR/examples/hot_paths" ]]; then
-  echo "[train-pgo] -> hot_paths --train"
-  "$BIN_DIR/examples/hot_paths" --train >/dev/null
+  run_stage "hot_paths" "$BIN_DIR/examples/hot_paths" --train >/dev/null
 fi
-
-# 2. TUN userspace smoltcp TCP stack (disjoint --train dataset)
 if [[ -x "$BIN_DIR/examples/tun_bench" ]]; then
-  echo "[train-pgo] -> tun_bench --train"
-  "$BIN_DIR/examples/tun_bench" --train >/dev/null
+  run_stage "tun_bench" "$BIN_DIR/examples/tun_bench" --train >/dev/null
 fi
-
-# 3. Crypto stream training (disjoint --train dataset: ChaCha20 + 128 MiB loopback/inmem)
 if [[ -x "$BIN_DIR/examples/crypto_bench" ]]; then
-  echo "[train-pgo] -> crypto_bench --train"
-  "$BIN_DIR/examples/crypto_bench" --train >/dev/null
+  run_stage "crypto_bench" "$BIN_DIR/examples/crypto_bench" --train >/dev/null
 fi
 
-# 4. Real `nebula` binary: CLI check/explain + live loopback HTTP CONNECT & SOCKS5 & API reload
+# 2. Real `nebula` binary: Mixed + HTTP + SOCKS5 + DNS + hot reload + CLI check/explain
 if [[ -x "$BIN_DIR/nebula" ]]; then
-  echo "[train-pgo] -> nebula CLI check/explain/live proxy training"
+  sdir="${PGO_RAW_DIR}/stage-nebula"
+  rm -rf "$sdir"
+  mkdir -p "$sdir"
   TMP_CFG="$(mktemp /tmp/nebula-pgo-cfg.XXXXXX.toml)"
   trap 'rm -f "$TMP_CFG"' EXIT
 
-  python3 - "$BIN_DIR/nebula" "$TMP_CFG" <<'PY'
+  echo "[train-pgo] -> stage nebula (live proxy + graceful SIGINT)"
+  LLVM_PROFILE_FILE="${sdir}/nebula-%p-%m.profraw" python3 - "$BIN_DIR/nebula" "$TMP_CFG" <<'PY'
 import http.client
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -61,6 +84,8 @@ def free_port(kind=socket.SOCK_STREAM):
         return s.getsockname()[1]
 
 mixed_port = free_port()
+http_port = free_port()
+socks_port = free_port()
 api_port = free_port()
 echo_port = free_port()
 
@@ -98,6 +123,16 @@ cfg = "\n".join([
     'type = "mixed"',
     f'listen = "127.0.0.1:{mixed_port}"',
     '',
+    '[[inbounds]]',
+    'tag = "http-train"',
+    'type = "http"',
+    f'listen = "127.0.0.1:{http_port}"',
+    '',
+    '[[inbounds]]',
+    'tag = "socks-train"',
+    'type = "socks5"',
+    f'listen = "127.0.0.1:{socks_port}"',
+    '',
     '[[outbounds]]',
     'tag = "direct"',
     'type = "direct"',
@@ -114,7 +149,6 @@ for dom in ["svc.train-5.internal:443", "api.train-420.internal:80", "other.exam
         stdout=subprocess.DEVNULL,
     )
 
-# Start local TCP echo server in this process.
 stop_evt = threading.Event()
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -145,8 +179,7 @@ def accept_loop():
         except OSError:
             break
 
-t_srv = threading.Thread(target=accept_loop, daemon=True)
-t_srv.start()
+threading.Thread(target=accept_loop, daemon=True).start()
 
 proc = subprocess.Popen(
     [nebula_bin, "run", "--config", cfg_path],
@@ -154,6 +187,7 @@ proc = subprocess.Popen(
     stderr=subprocess.DEVNULL,
     env=os.environ.copy(),
 )
+exit_code = None
 try:
     deadline = time.time() + 10.0
     while time.time() < deadline:
@@ -163,38 +197,56 @@ try:
         except OSError:
             time.sleep(0.05)
 
-    # HTTP CONNECT short connections + payload transfers
-    payload = b"P" * 32768
-    for _ in range(120):
-        with socket.create_connection(("127.0.0.1", mixed_port), timeout=2.0) as s:
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            s.sendall(f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n".encode())
-            resp = s.recv(1024)
-            if b"200" not in resp:
-                raise RuntimeError(f"bad CONNECT resp: {resp!r}")
-            s.sendall(payload)
-            got = 0
-            while got < len(payload):
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                got += len(chunk)
+    def run_http_connect(port, count, payload_size, pad_header=False):
+        payload = b"P" * payload_size
+        extra = ("X-Pad: " + ("a" * 900) + "\r\n") if pad_header else ""
+        for _ in range(count):
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                hdr = f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n{extra}\r\n".encode()
+                if pad_header:
+                    s.sendall(hdr[:40])
+                    time.sleep(0.001)
+                    s.sendall(hdr[40:])
+                else:
+                    s.sendall(hdr)
+                resp = s.recv(1024)
+                if b"200" not in resp:
+                    raise RuntimeError(f"bad CONNECT resp: {resp!r}")
+                s.sendall(payload)
+                got = 0
+                while got < len(payload):
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                assert got == len(payload)
 
-    # SOCKS5 connections
-    for _ in range(60):
-        with socket.create_connection(("127.0.0.1", mixed_port), timeout=2.0) as s:
-            s.sendall(b"\x05\x01\x00")
-            assert s.recv(2) == b"\x05\x00"
-            ip_b = socket.inet_aton("127.0.0.1")
-            s.sendall(b"\x05\x01\x00\x01" + ip_b + echo_port.to_bytes(2, "big"))
-            rep = s.recv(10)
-            assert rep[:2] == b"\x05\x00"
-            s.sendall(b"socks-pgo-ping")
-            assert s.recv(64) == b"socks-pgo-ping"
+    def run_socks5_connect(port, count):
+        ip_b = socket.inet_aton("127.0.0.1")
+        for _ in range(count):
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.sendall(b"\x05\x01\x00")
+                assert s.recv(2) == b"\x05\x00"
+                s.sendall(b"\x05\x01\x00\x01" + ip_b + echo_port.to_bytes(2, "big"))
+                rep = s.recv(10)
+                assert rep[:2] == b"\x05\x00"
+                s.sendall(b"socks-pgo-ping")
+                assert s.recv(64) == b"socks-pgo-ping"
 
-    # Trigger 10 hot reloads via controller API
+    # MixedInbound: normal + fragmented >512B HTTP CONNECT + SOCKS5 + bulk relay
+    run_http_connect(mixed_port, 120, 65536, pad_header=False)
+    run_http_connect(mixed_port, 20, 8192, pad_header=True)
+    run_socks5_connect(mixed_port, 60)
+
+    # Standalone HttpInbound & Socks5Inbound
+    run_http_connect(http_port, 40, 16384, pad_header=True)
+    run_socks5_connect(socks_port, 40)
+
+    # Trigger 12 hot reloads via real POST /v1/config/reload endpoint
     reload_body = json.dumps({"raw": cfg, "format": "toml"})
-    for _ in range(10):
+    for _ in range(12):
         conn = http.client.HTTPConnection("127.0.0.1", api_port, timeout=3.0)
         conn.request(
             "POST",
@@ -211,16 +263,24 @@ try:
             raise RuntimeError(f"reload failed: HTTP {r.status} {body!r}")
         conn.close()
 finally:
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=3)
+    # Graceful SIGINT so LLVM writes complete .profraw files on exit.
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            exit_code = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            exit_code = proc.wait(timeout=3)
+    else:
+        exit_code = proc.returncode
     stop_evt.set()
     srv.close()
+
+if exit_code != 0:
+    raise RuntimeError(f"nebula did not exit cleanly on SIGINT: exit_code={exit_code}")
 PY
+  require_non_empty_profraw "$sdir"
 fi
 
-RAW_COUNT="$(find "$PGO_RAW_DIR" -name '*.profraw' | wc -l)"
-echo "[train-pgo] Collected $RAW_COUNT .profraw files in $PGO_RAW_DIR"
+TOTAL_RAW="$(find "$PGO_RAW_DIR" -name '*.profraw' | wc -l)"
+echo "[train-pgo] Total non-empty stages collected: $TOTAL_RAW .profraw files"

@@ -58,7 +58,7 @@ impl MixedInbound {
                     let udp = self.udp;
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
-                        let mut first_buf = [0u8; 512];
+                        let mut first_buf = [0u8; 2048];
                         let n = match stream.try_read(&mut first_buf) {
                             Ok(n) if n > 0 => n,
                             Ok(_) => return,

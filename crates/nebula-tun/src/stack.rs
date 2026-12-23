@@ -114,6 +114,8 @@ pub struct TunStackMetrics {
     pub half_open_tcp_flows: AtomicUsize,
     /// Number of established TCP flows whose session handler has been spawned.
     pub established_tcp_flows: AtomicUsize,
+    /// Number of TCP flows currently tracked in the timer wheel/set.
+    pub active_timer_flows: AtomicUsize,
     /// Number of TCP flows in closing/teardown states (`FinWait*`, `Closing`, `LastAck`, `TimeWait`).
     pub closing_tcp_flows: AtomicUsize,
     /// Count of half-open TCP flows reaped due to `half_open_timeout`.
@@ -335,8 +337,58 @@ struct AcceptedTcpBridge {
     rx_queued: Arc<AtomicBool>,
     rx_backpressure: Arc<AtomicBool>,
     in_rx_wait_queue: bool,
-    in_timer_set: bool,
+    timer_idx: Option<usize>,
+    bridge_gen: u64,
     visited_gen: u64,
+}
+
+#[inline]
+fn timer_set_insert(
+    id: usize,
+    bridges: &mut [Option<AcceptedTcpBridge>],
+    timer_ids: &mut Vec<(usize, u64)>,
+    metrics: &TunStackMetrics,
+) {
+    if let Some(b) = bridges.get_mut(id).and_then(Option::as_mut)
+        && b.timer_idx.is_none()
+    {
+        let idx = timer_ids.len();
+        timer_ids.push((id, b.bridge_gen));
+        b.timer_idx = Some(idx);
+        metrics
+            .active_timer_flows
+            .store(timer_ids.len(), Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn timer_set_remove(
+    id: usize,
+    bridges: &mut [Option<AcceptedTcpBridge>],
+    timer_ids: &mut Vec<(usize, u64)>,
+    metrics: &TunStackMetrics,
+) {
+    let idx = {
+        let Some(b) = bridges.get_mut(id).and_then(Option::as_mut) else {
+            return;
+        };
+        let Some(idx) = b.timer_idx.take() else {
+            return;
+        };
+        idx
+    };
+    timer_ids.swap_remove(idx);
+    if idx < timer_ids.len() {
+        let (swapped_id, swapped_gen) = timer_ids[idx];
+        if let Some(swapped) = bridges.get_mut(swapped_id).and_then(Option::as_mut)
+            && swapped.bridge_gen == swapped_gen
+        {
+            swapped.timer_idx = Some(idx);
+        }
+    }
+    metrics
+        .active_timer_flows
+        .store(timer_ids.len(), Ordering::Relaxed);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,7 +562,8 @@ pub async fn run_tun_stack_with_config(
     let mut pending_tx_ids: Vec<usize> = Vec::new();
     let mut rx_budget_waiters: VecDeque<usize> = VecDeque::new();
     let mut half_open_queue: VecDeque<(Instant, usize)> = VecDeque::new();
-    let mut timer_ids: Vec<usize> = Vec::new();
+    let mut timer_ids: Vec<(usize, u64)> = Vec::new();
+    let mut next_bridge_gen: u64 = 1;
     let mut to_remove: Vec<usize> = Vec::new();
     let mut rx_slab = BytesMut::with_capacity(64 * 1024);
     let mut visit_gen = 0u64;
@@ -669,6 +722,8 @@ pub async fn run_tun_stack_with_config(
 
                         let handle = sockets.add(tcp);
                         let created_at = Instant::now();
+                        let bridge_gen = next_bridge_gen;
+                        next_bridge_gen = next_bridge_gen.wrapping_add(1).max(1);
                         let bridge = AcceptedTcpBridge {
                             handle,
                             from_handler: None,
@@ -688,7 +743,8 @@ pub async fn run_tun_stack_with_config(
                             rx_queued: Arc::new(AtomicBool::new(false)),
                             rx_backpressure: Arc::new(AtomicBool::new(false)),
                             in_rx_wait_queue: false,
-                            in_timer_set: true,
+                            timer_idx: None,
+                            bridge_gen,
                             visited_gen: visit_gen,
                         };
                         let id = if let Some(slot) = free_ids.pop() {
@@ -700,7 +756,7 @@ pub async fn run_tun_stack_with_config(
                             slot
                         };
                         half_open_queue.push_back((created_at, id));
-                        timer_ids.push(id);
+                        timer_set_insert(id, &mut tcp_bridges, &mut timer_ids, &metrics);
                         active_tcp_flows.insert(flow_key, id);
                         active_ids.push(id);
                         device.rx_queue.push_back(pkt);
@@ -752,19 +808,15 @@ pub async fn run_tun_stack_with_config(
                 has_rx_waiters.store(false, Ordering::Release);
             }
         }
-        // On smoltcp timer fire, wake ONLY connections with pending state/queues (not idle Established flows).
+        // On smoltcp timer fire, wake ONLY connections currently in the timer set.
         if timer_fired {
-            let mut write = 0usize;
-            for i in 0..timer_ids.len() {
-                let id = timer_ids[i];
-                let keep = tcp_bridges.get(id).and_then(Option::as_ref).is_some();
-                if keep {
+            for &(id, bgen) in &timer_ids {
+                if let Some(b) = tcp_bridges.get(id).and_then(Option::as_ref)
+                    && b.bridge_gen == bgen
+                {
                     mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
-                    timer_ids[write] = id;
-                    write += 1;
                 }
             }
-            timer_ids.truncate(write);
         }
 
         if gc_fired {
@@ -975,21 +1027,21 @@ pub async fn run_tun_stack_with_config(
                 || !b.pending_tx.is_empty()
                 || s.send_queue() > 0
                 || s.recv_queue() > 0;
-            if needs_timer && !b.in_timer_set {
-                b.in_timer_set = true;
-                timer_ids.push(id);
-            }
-
-            if matches!(s.state(), smol_tcp::State::Closed)
+            let removing = matches!(s.state(), smol_tcp::State::Closed)
                 || (matches!(s.state(), smol_tcp::State::TimeWait)
                     && b.to_handler.is_none()
-                    && (!b.handler_spawned || b.handler_shutdown))
-            {
+                    && (!b.handler_spawned || b.handler_shutdown));
+            if removing {
                 to_remove.push(id);
+            } else if needs_timer {
+                timer_set_insert(id, &mut tcp_bridges, &mut timer_ids, &metrics);
+            } else {
+                timer_set_remove(id, &mut tcp_bridges, &mut timer_ids, &metrics);
             }
         }
 
         for id in to_remove.drain(..) {
+            timer_set_remove(id, &mut tcp_bridges, &mut timer_ids, &metrics);
             if let Some(mut removed) = tcp_bridges[id].take() {
                 active_tcp_flows.remove(&(removed.src_addr, removed.dst_addr));
                 sockets.remove(removed.handle);

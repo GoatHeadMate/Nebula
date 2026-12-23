@@ -48,6 +48,7 @@ uuid.workspace = true
 x25519-dalek.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
 

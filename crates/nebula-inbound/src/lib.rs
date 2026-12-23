@@ -200,4 +200,123 @@ mod tests {
         client.read_to_end(&mut buf).await.unwrap();
         assert!(buf.ends_with(b"\r\n\r\nDST=example.org:443|payload"));
     }
+
+    #[tokio::test]
+    async fn fragmented_and_authenticated_connect_use_native_tcp_fast_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHandler {
+            native_calls: AtomicUsize,
+            boxed_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl SessionHandler for CountingHandler {
+            async fn handle_tcp_native(
+                &self,
+                mut stream: tokio::net::TcpStream,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                self.native_calls.fetch_add(1, Ordering::SeqCst);
+                let mut b = [0u8; 4];
+                if stream.read_exact(&mut b).await.is_ok() {
+                    let _ = stream.write_all(&b).await;
+                }
+                Ok(())
+            }
+            async fn handle_tcp(
+                &self,
+                mut stream: ProxyStream,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                self.boxed_calls.fetch_add(1, Ordering::SeqCst);
+                let mut b = [0u8; 4];
+                if stream.read_exact(&mut b).await.is_ok() {
+                    let _ = stream.write_all(&b).await;
+                }
+                Ok(())
+            }
+            async fn handle_udp(
+                &self,
+                _client: Box<dyn PacketConn>,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let counter = Arc::new(CountingHandler {
+            native_calls: AtomicUsize::new(0),
+            boxed_calls: AtomicUsize::new(0),
+        });
+        let users = vec![nebula_config::UserCredential {
+            username: "u".into(),
+            password: "p".into(),
+        }];
+
+        // 1. Standalone HttpInbound with auth + fragmented CONNECT header -> native fast path.
+        let h_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h_addr = h_listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let http_in = HttpInbound::new(
+            "http".into(),
+            h_addr,
+            users.clone(),
+            Arc::clone(&counter) as Arc<dyn SessionHandler>,
+        );
+        let c1 = cancel.clone();
+        tokio::spawn(async move {
+            let _ = http_in.serve(h_listener, c1).await;
+        });
+        let mut hc = TcpStream::connect(h_addr).await.unwrap();
+        hc.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        hc.write_all(b"Proxy-Authorization: Basic dTpw\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = [0u8; b"HTTP/1.1 200 Connection Established\r\n\r\n".len()];
+        hc.read_exact(&mut resp).await.unwrap();
+        hc.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        hc.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+
+        // 2. Standalone Socks5Inbound with auth -> native fast path.
+        let s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s_addr = s_listener.local_addr().unwrap();
+        let s5_in = Socks5Inbound::new(
+            "s5".into(),
+            s_addr,
+            users,
+            false,
+            Arc::clone(&counter) as Arc<dyn SessionHandler>,
+        );
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            let _ = s5_in.serve(s_listener, c2).await;
+        });
+        let mut sc = TcpStream::connect(s_addr).await.unwrap();
+        sc.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut ch = [0u8; 2];
+        sc.read_exact(&mut ch).await.unwrap();
+        assert_eq!(ch, [0x05, 0x02]);
+        sc.write_all(&[0x01, 0x01, b'u', 0x01, b'p']).await.unwrap();
+        let mut ar = [0u8; 2];
+        sc.read_exact(&mut ar).await.unwrap();
+        assert_eq!(ar, [0x01, 0x00]);
+        sc.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb])
+            .await
+            .unwrap();
+        let mut rep = [0u8; 10];
+        sc.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+        sc.write_all(b"pong").await.unwrap();
+        sc.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"pong");
+
+        assert_eq!(counter.native_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(counter.boxed_calls.load(Ordering::SeqCst), 0);
+        cancel.cancel();
+    }
 }

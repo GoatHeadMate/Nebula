@@ -209,15 +209,35 @@ async fn bench_connect_stages(
     )
 }
 
+fn process_cpu_seconds() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        if rc == 0 {
+            return Some(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 async fn bench_loopback_throughput(
     proxy: SocketAddr,
     sink: SocketAddr,
     conns: usize,
     bytes_per_conn: usize,
-) -> f64 {
+) -> (f64, Option<f64>) {
     let req = format!("CONNECT {sink} HTTP/1.1\r\nHost: {sink}\r\n\r\n");
     let chunk = Arc::new(vec![0x5Au8; 64 * 1024]);
     let barrier = Arc::new(Barrier::new(conns));
+    let cpu0 = process_cpu_seconds();
     let mut handles = Vec::with_capacity(conns);
     for _ in 0..conns {
         let req = req.clone();
@@ -251,8 +271,14 @@ async fn bench_loopback_throughput(
             None => t0,
         });
     }
+    let elapsed = earliest.unwrap().elapsed().as_secs_f64();
+    let cpu1 = process_cpu_seconds();
     let total_mib = (conns * bytes_per_conn) as f64 / (1024.0 * 1024.0);
-    total_mib / earliest.unwrap().elapsed().as_secs_f64()
+    let cpu_s_per_gib = match (cpu0, cpu1) {
+        (Some(a), Some(b)) => Some((b - a).max(0.0) / (total_mib / 1024.0)),
+        _ => None,
+    };
+    (total_mib / elapsed, cpu_s_per_gib)
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -298,10 +324,16 @@ type = "direct"
     println!("connect_raw.first_echo_us    p50={ep50:.1} p95={ep95:.1}");
     println!("connect_raw.total_ttfb_us    p50={tot50:.1} p95={tot95:.1}");
 
-    let mb1 = bench_loopback_throughput(proxy, sink_addr, 1, 64 * 1024 * 1024).await;
-    let mb4 = bench_loopback_throughput(proxy, sink_addr, 4, 32 * 1024 * 1024).await;
-    println!("loopback_1conn_mib_s         {mb1:.1}");
-    println!("loopback_4conn_mib_s         {mb4:.1}");
+    let (mb1, cpu1) = bench_loopback_throughput(proxy, sink_addr, 1, 64 * 1024 * 1024).await;
+    let (mb4, cpu4) = bench_loopback_throughput(proxy, sink_addr, 4, 32 * 1024 * 1024).await;
+    match cpu1 {
+        Some(c) => println!("loopback_1conn_mib_s         {mb1:.1} cpu_s_per_gib={c:.3}"),
+        None => println!("loopback_1conn_mib_s         {mb1:.1}"),
+    }
+    match cpu4 {
+        Some(c) => println!("loopback_4conn_mib_s         {mb4:.1} cpu_s_per_gib={c:.3}"),
+        None => println!("loopback_4conn_mib_s         {mb4:.1}"),
+    }
     kernel.shutdown();
 
     // 2. Domain + DNS + Sniffer active (override_destination = false)

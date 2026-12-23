@@ -168,10 +168,16 @@ async fn main() -> Result<()> {
             {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut hup = signal(SignalKind::hangup())?;
+                let mut term = signal(SignalKind::terminate())?;
                 loop {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
                             println!("Shutting down Nebula...");
+                            kernel.shutdown();
+                            break;
+                        }
+                        _ = term.recv() => {
+                            println!("Shutting down Nebula (SIGTERM)...");
                             kernel.shutdown();
                             break;
                         }

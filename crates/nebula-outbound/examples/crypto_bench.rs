@@ -209,19 +209,16 @@ fn bench_ring_chacha20() {
 fn proc_cpu_seconds() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
-        // Prefer nanosecond-precision CPU runtime from /proc/self/schedstat.
-        if let Ok(s) = std::fs::read_to_string("/proc/self/schedstat")
-            && let Some(ns_str) = s.split_whitespace().next()
-            && let Ok(ns) = ns_str.parse::<u64>()
-        {
-            return Some(ns as f64 / 1e9);
+        // Whole-process CPU time across ALL threads at nanosecond resolution.
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        if rc == 0 {
+            return Some(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9);
         }
-        let s = std::fs::read_to_string("/proc/self/stat").ok()?;
-        let close = s.rfind(')')?;
-        let fields: Vec<&str> = s[close + 2..].split_whitespace().collect();
-        let utime: u64 = fields.get(11)?.parse().ok()?;
-        let stime: u64 = fields.get(12)?.parse().ok()?;
-        Some((utime + stime) as f64 / 100.0)
+        None
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -284,6 +281,7 @@ async fn tcp_pair() -> (nebula_core::ProxyStream, nebula_core::ProxyStream) {
 
 fn main() {
     let train_mode = std::env::args().any(|a| a == "--train");
+    let inmem_only = std::env::args().any(|a| a == "--inmem-only");
     let stream_mib: usize = std::env::var("CRYPTO_BENCH_MIB")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -318,6 +316,9 @@ fn main() {
             bench_vmess_aes128_pair(256 * 1024),
         )
         .await;
+        if inmem_only {
+            return;
+        }
         let (c1, s1) = tcp_pair().await;
         bench_e2e_stream(
             "loopback_ss_aes256_gcm_mib_s",

@@ -75,7 +75,134 @@ pub async fn handle_http_tcp_with_initial(
     }
     let mut buf = BytesMut::with_capacity(initial.len().max(512));
     buf.extend_from_slice(initial);
-    handle_http_stream_with_buf(stream, buf, peer, tag, users, handler).await
+    handle_http_tcp_with_buf(stream, buf, peer, tag, users, handler).await
+}
+
+/// Native `TcpStream` HTTP proxy parser keeping fragmented and authenticated `CONNECT`
+/// requests (with no leftover pipelined bytes) on `handle_tcp_native`.
+pub async fn handle_http_tcp_with_buf(
+    mut stream: tokio::net::TcpStream,
+    mut buf: BytesMut,
+    peer: SocketAddr,
+    tag: Arc<str>,
+    users: &[UserCredential],
+    handler: Arc<dyn SessionHandler>,
+) -> Result<()> {
+    let mut scan_from = 0;
+    let header_end = loop {
+        if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scan_from + pos + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            return Err(NebulaError::Protocol("HTTP proxy header too large".into()));
+        }
+        scan_from = buf.len().saturating_sub(3);
+        let n = (&mut stream).take(1024).read_buf(&mut buf).await?;
+        if n == 0 {
+            return Err(NebulaError::Closed("EOF reading HTTP proxy header".into()));
+        }
+    };
+
+    let (header, leftover) = buf.split_at(header_end);
+
+    if users.is_empty()
+        && let Some(line_end) = header.windows(2).position(|w| w == b"\r\n")
+        && let Ok(req_line) = std::str::from_utf8(&header[..line_end])
+    {
+        let mut parts = req_line.split_whitespace();
+        if let (Some(method), Some(target_raw)) = (parts.next(), parts.next())
+            && method.eq_ignore_ascii_case("CONNECT")
+        {
+            let dst: TargetAddr = target_raw.parse()?;
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            stream.flush().await?;
+            let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
+            if leftover.is_empty() {
+                return handler.handle_tcp_native(stream, meta).await;
+            }
+            let wrapped: ProxyStream = Box::new(PrefixedStream::new(
+                Box::new(stream),
+                buf.split_off(header_end),
+            ));
+            return handler.handle_tcp(wrapped, meta).await;
+        }
+    }
+
+    let head = std::str::from_utf8(header)
+        .map_err(|_| NebulaError::Protocol("non-UTF8 HTTP proxy header".into()))?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| NebulaError::Protocol("empty HTTP proxy request".into()))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| NebulaError::Protocol("missing HTTP method".into()))?;
+    let target_raw = parts
+        .next()
+        .ok_or_else(|| NebulaError::Protocol("missing HTTP target".into()))?;
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    if !users.is_empty() {
+        let auth_val = lines
+            .clone()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("proxy-authorization"))
+            .map(|(_, v)| v.trim());
+        let authorized = auth_val.is_some_and(|val| verify_basic_auth(val, users));
+        if !authorized {
+            stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Nebula\"\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await?;
+            stream.flush().await?;
+            return Err(NebulaError::Auth("HTTP proxy authentication failed".into()));
+        }
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let dst: TargetAddr = target_raw.parse()?;
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        stream.flush().await?;
+        let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
+        if leftover.is_empty() {
+            return handler.handle_tcp_native(stream, meta).await;
+        }
+        let wrapped: ProxyStream = Box::new(PrefixedStream::new(
+            Box::new(stream),
+            buf.split_off(header_end),
+        ));
+        return handler.handle_tcp(wrapped, meta).await;
+    }
+
+    // Plain HTTP forward proxy: rewrite absolute-form URI to origin-form.
+    let (dst, origin_path) = parse_forward_target(target_raw, head)?;
+    let mut rewritten = BytesMut::with_capacity(head.len() + leftover.len());
+    rewritten.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, _)) = line.split_once(':')
+            && (k.trim().eq_ignore_ascii_case("proxy-connection")
+                || k.trim().eq_ignore_ascii_case("proxy-authorization"))
+        {
+            continue;
+        }
+        rewritten.extend_from_slice(line.as_bytes());
+        rewritten.extend_from_slice(b"\r\n");
+    }
+    rewritten.extend_from_slice(b"\r\n");
+    rewritten.extend_from_slice(leftover);
+
+    let wrapped: ProxyStream = Box::new(PrefixedStream::new(Box::new(stream), rewritten));
+    let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
+    handler.handle_tcp(wrapped, meta).await
 }
 
 /// Zero-allocation fast path for HTTP CONNECT when the full header arrived in the initial read.
@@ -344,7 +471,7 @@ impl HttpInbound {
                     let users = Arc::clone(&self.users);
                     let handler = Arc::clone(&self.handler);
                     tokio::spawn(async move {
-                        let _ = handle_http_stream_with_buf(
+                        let _ = handle_http_tcp_with_buf(
                             stream,
                             BytesMut::with_capacity(512),
                             peer,
