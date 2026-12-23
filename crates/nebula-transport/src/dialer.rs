@@ -129,6 +129,57 @@ impl DirectDialer {
         self.bind_std_udp_inner(target.is_ipv4(), target.ip().is_loopback())
     }
 
+    /// Dials a concrete `tokio::net::TcpStream` without boxing it into a trait object.
+    pub async fn dial_tcp_native(
+        &self,
+        dst: &TargetAddr,
+        meta: &SessionMetadata,
+    ) -> Result<TcpStream> {
+        // Pure-IP fast path avoids allocating a temporary Vec<SocketAddr>.
+        if let Some(ip) = dst.as_ip() {
+            return self.connect_one(SocketAddr::new(ip, dst.port)).await;
+        }
+        // Reuse router-resolved IPs (preserving full multi-IP fallback and racing)
+        // when dialing the exact domain already resolved in this session.
+        let addrs = if dst.as_domain().is_some()
+            && !meta.resolved_ips.is_empty()
+            && meta.effective_domain() == dst.as_domain()
+        {
+            meta.resolved_ips
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, dst.port))
+                .collect()
+        } else {
+            self.resolve_target(dst).await?
+        };
+        if !self.tcp_concurrent || addrs.len() == 1 {
+            let mut last_err = NebulaError::Io(std::io::Error::other("no addresses to connect"));
+            for addr in addrs {
+                match self.connect_one(addr).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last_err = e,
+                }
+            }
+            return Err(last_err);
+        }
+
+        // Concurrent connect racing across resolved addresses.
+        let mut futs = addrs
+            .into_iter()
+            .map(|addr| Box::pin(self.connect_one(addr)))
+            .collect::<Vec<_>>();
+        let mut last_err = NebulaError::Io(std::io::Error::other("all connects failed"));
+        while !futs.is_empty() {
+            let (res, _idx, remaining) = select_all(futs).await;
+            futs = remaining;
+            match res {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
     fn bind_std_udp_inner(&self, ipv4: bool, loopback: bool) -> Result<std::net::UdpSocket> {
         let domain = if ipv4 { Domain::IPV4 } else { Domain::IPV6 };
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
@@ -164,50 +215,7 @@ fn udp_bind_addr(ipv6: bool, loopback: bool) -> SocketAddr {
 #[async_trait]
 impl Dialer for DirectDialer {
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
-        // Pure-IP fast path avoids allocating a temporary Vec<SocketAddr>.
-        if let Some(ip) = dst.as_ip() {
-            let stream = self.connect_one(SocketAddr::new(ip, dst.port)).await?;
-            return Ok(Box::new(stream));
-        }
-        // Reuse router-resolved IPs (preserving full multi-IP fallback and racing)
-        // when dialing the exact domain already resolved in this session.
-        let addrs = if dst.as_domain().is_some()
-            && !meta.resolved_ips.is_empty()
-            && meta.effective_domain() == dst.as_domain()
-        {
-            meta.resolved_ips
-                .iter()
-                .map(|ip| SocketAddr::new(*ip, dst.port))
-                .collect()
-        } else {
-            self.resolve_target(dst).await?
-        };
-        if !self.tcp_concurrent || addrs.len() == 1 {
-            let mut last_err = NebulaError::Io(std::io::Error::other("no addresses to connect"));
-            for addr in addrs {
-                match self.connect_one(addr).await {
-                    Ok(stream) => return Ok(Box::new(stream)),
-                    Err(e) => last_err = e,
-                }
-            }
-            return Err(last_err);
-        }
-
-        // Concurrent connect racing across resolved addresses.
-        let mut futs = addrs
-            .into_iter()
-            .map(|addr| Box::pin(self.connect_one(addr)))
-            .collect::<Vec<_>>();
-        let mut last_err = NebulaError::Io(std::io::Error::other("all connects failed"));
-        while !futs.is_empty() {
-            let (res, _idx, remaining) = select_all(futs).await;
-            futs = remaining;
-            match res {
-                Ok(stream) => return Ok(Box::new(stream)),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        Ok(Box::new(self.dial_tcp_native(dst, meta).await?))
     }
 }
 

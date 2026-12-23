@@ -110,6 +110,98 @@ async fn decode_target_prefixed<S: AsyncStream>(
     }
 }
 
+/// Native `TcpStream` fast path for SOCKS5 avoiding `Box<dyn AsyncStream>` when no pipelined bytes remain.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_socks5_tcp_with_buf(
+    mut stream: tokio::net::TcpStream,
+    mut initial: BytesMut,
+    peer: SocketAddr,
+    local_ip: std::net::IpAddr,
+    tag: Arc<str>,
+    users: &[UserCredential],
+    udp_enabled: bool,
+    handler: Arc<dyn SessionHandler>,
+) -> Result<()> {
+    if !users.is_empty() {
+        return handle_socks5_stream_with_buf(
+            stream,
+            initial,
+            peer,
+            local_ip,
+            tag,
+            users,
+            udp_enabled,
+            handler,
+        )
+        .await;
+    }
+    let mut header = [0u8; 2];
+    read_exact_prefixed(&mut initial, &mut stream, &mut header).await?;
+    if header[0] != 0x05 {
+        return Err(NebulaError::Protocol(format!(
+            "expected SOCKS5 version 5, got {}",
+            header[0]
+        )));
+    }
+    let nmethods = header[1] as usize;
+    let mut methods = vec![0u8; nmethods];
+    read_exact_prefixed(&mut initial, &mut stream, &mut methods).await?;
+    stream.write_all(&[0x05, 0x00]).await?;
+    stream.flush().await?;
+
+    let mut req_head = [0u8; 3];
+    read_exact_prefixed(&mut initial, &mut stream, &mut req_head).await?;
+    if req_head[0] != 0x05 {
+        return Err(NebulaError::Protocol(
+            "invalid SOCKS5 request version".into(),
+        ));
+    }
+    let cmd = req_head[1];
+    let dst = decode_target_prefixed(&mut initial, &mut stream).await?;
+    if cmd == 0x01 {
+        let mut reply = BytesMut::with_capacity(32);
+        reply.put_slice(&[0x05, 0x00, 0x00]);
+        TargetAddr::from_socket_addr(SocketAddr::new(local_ip, 0)).encode_socks5(&mut reply)?;
+        stream.write_all(&reply).await?;
+        stream.flush().await?;
+
+        let meta = SessionMetadata::new(tag, "socks5", Network::Tcp, peer, dst);
+        if initial.is_empty() {
+            return handler.handle_tcp_native(stream, meta).await;
+        }
+        let wrapped: ProxyStream = Box::new(PrefixedStream::new(Box::new(stream), initial));
+        return handler.handle_tcp(wrapped, meta).await;
+    }
+    if cmd == 0x03 && udp_enabled {
+        let bind_addr = SocketAddr::new(local_ip, 0);
+        let udp_sock = Arc::new(UdpSocket::bind(bind_addr).await?);
+        let relay_addr = udp_sock.local_addr()?;
+
+        let mut reply = BytesMut::with_capacity(32);
+        reply.put_slice(&[0x05, 0x00, 0x00]);
+        TargetAddr::from_socket_addr(relay_addr).encode_socks5(&mut reply)?;
+        stream.write_all(&reply).await?;
+        stream.flush().await?;
+
+        let client_hint = dst
+            .as_ip()
+            .filter(|ip| !ip.is_unspecified())
+            .map(|ip| SocketAddr::new(ip, dst.port));
+        let pc: Box<dyn PacketConn> = Box::new(Socks5InboundPacketConn {
+            socket: udp_sock,
+            client_addr: Mutex::new(client_hint),
+        });
+        let meta = SessionMetadata::new(tag, "socks5", Network::Udp, peer, dst);
+        return handler.handle_udp(pc, meta).await;
+    }
+    stream
+        .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+    Err(NebulaError::Unsupported(format!(
+        "unsupported SOCKS5 CMD {cmd:#x}"
+    )))
+}
+
 /// Handles a SOCKS5 client stream starting from any pre-read bytes in `initial`,
 /// passing the bare underlying stream downstream when no pipelined payload remains.
 #[allow(clippy::too_many_arguments)]

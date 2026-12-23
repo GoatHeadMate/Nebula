@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
 use nebula_core::{
-    ByteBudget, ByteBudgetObserver, ByteLease, NebulaError, Network, Packet, PacketConn,
-    ProxyStream, ReserveOutcome, Result, ScopedByteBudget, SessionMetadata, TargetAddr,
+    BudgetDirection, ByteBudget, ByteBudgetObserver, ByteLease, NebulaError, Network, Packet,
+    PacketConn, ProxyStream, ReserveOutcome, Result, ScopedByteBudget, SessionMetadata, TargetAddr,
 };
 use nebula_inbound::SessionHandler;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
@@ -281,7 +281,8 @@ impl Device for TunVirtDevice {
 
 struct TunBudgetObserver {
     metrics: Arc<TunStackMetrics>,
-    global_rx_paused: Arc<AtomicBool>,
+    has_rx_waiters: Arc<AtomicBool>,
+    rx_budget_woken: Arc<AtomicBool>,
     io_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -297,11 +298,17 @@ impl ByteBudgetObserver for TunBudgetObserver {
     }
 
     #[inline]
-    fn on_released_wake(&self) {
-        if self.global_rx_paused.swap(false, Ordering::AcqRel) {
+    fn on_released_wake(&self, _dir: BudgetDirection) {
+        if self.has_rx_waiters.load(Ordering::Acquire) {
+            self.rx_budget_woken.store(true, Ordering::Release);
             self.io_notify.notify_one();
         }
     }
+}
+
+struct PendingChunk {
+    data: Bytes,
+    lease: ByteLease,
 }
 
 enum TxMsg {
@@ -313,8 +320,8 @@ struct AcceptedTcpBridge {
     handle: SocketHandle,
     from_handler: Option<mpsc::Receiver<TxMsg>>,
     to_handler: Option<mpsc::Sender<(Bytes, ByteLease)>>,
-    pending_tx: BytesMut,
-    pending_tx_lease: Option<ByteLease>,
+    pending_tx: VecDeque<PendingChunk>,
+    pending_tx_bytes: usize,
     max_pending_tx: usize,
     sock_buf_bytes: usize,
     phase: FlowPhase,
@@ -327,6 +334,8 @@ struct AcceptedTcpBridge {
     tx_queued: Arc<AtomicBool>,
     rx_queued: Arc<AtomicBool>,
     rx_backpressure: Arc<AtomicBool>,
+    in_rx_wait_queue: bool,
+    in_timer_set: bool,
     visited_gen: u64,
 }
 
@@ -484,12 +493,14 @@ pub async fn run_tun_stack_with_config(
     let ready_tx: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ready_rx: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let io_notify = Arc::new(tokio::sync::Notify::new());
-    let global_rx_paused = Arc::new(AtomicBool::new(false));
+    let has_rx_waiters = Arc::new(AtomicBool::new(false));
+    let rx_budget_woken = Arc::new(AtomicBool::new(false));
     let global_budget = ByteBudget::with_observer(
         stack_cfg.max_total_queue_bytes,
         Arc::new(TunBudgetObserver {
             metrics: Arc::clone(&metrics),
-            global_rx_paused: Arc::clone(&global_rx_paused),
+            has_rx_waiters: Arc::clone(&has_rx_waiters),
+            rx_budget_woken: Arc::clone(&rx_budget_woken),
             io_notify: Arc::clone(&io_notify),
         }),
     );
@@ -497,6 +508,9 @@ pub async fn run_tun_stack_with_config(
     let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(RX_BATCH_SIZE);
     let mut active_ids: Vec<usize> = Vec::with_capacity(RX_BATCH_SIZE);
     let mut pending_tx_ids: Vec<usize> = Vec::new();
+    let mut rx_budget_waiters: VecDeque<usize> = VecDeque::new();
+    let mut half_open_queue: VecDeque<(Instant, usize)> = VecDeque::new();
+    let mut timer_ids: Vec<usize> = Vec::new();
     let mut to_remove: Vec<usize> = Vec::new();
     let mut rx_slab = BytesMut::with_capacity(64 * 1024);
     let mut visit_gen = 0u64;
@@ -654,16 +668,17 @@ pub async fn run_tun_stack_with_config(
                         metrics.half_open_tcp_flows.fetch_add(1, Ordering::Relaxed);
 
                         let handle = sockets.add(tcp);
+                        let created_at = Instant::now();
                         let bridge = AcceptedTcpBridge {
                             handle,
                             from_handler: None,
                             to_handler: None,
-                            pending_tx: BytesMut::new(),
-                            pending_tx_lease: None,
+                            pending_tx: VecDeque::new(),
+                            pending_tx_bytes: 0,
                             max_pending_tx: per_dir_buf.min(stack_cfg.max_conn_queue_bytes),
                             sock_buf_bytes,
                             phase: FlowPhase::HalfOpen,
-                            created_at: Instant::now(),
+                            created_at,
                             handler_spawned: false,
                             src_addr: src,
                             dst_addr: dst,
@@ -672,6 +687,8 @@ pub async fn run_tun_stack_with_config(
                             tx_queued: Arc::new(AtomicBool::new(false)),
                             rx_queued: Arc::new(AtomicBool::new(false)),
                             rx_backpressure: Arc::new(AtomicBool::new(false)),
+                            in_rx_wait_queue: false,
+                            in_timer_set: true,
                             visited_gen: visit_gen,
                         };
                         let id = if let Some(slot) = free_ids.pop() {
@@ -682,6 +699,8 @@ pub async fn run_tun_stack_with_config(
                             tcp_bridges.push(Some(bridge));
                             slot
                         };
+                        half_open_queue.push_back((created_at, id));
+                        timer_ids.push(id);
                         active_tcp_flows.insert(flow_key, id);
                         active_ids.push(id);
                         device.rx_queue.push_back(pkt);
@@ -712,21 +731,40 @@ pub async fn run_tun_stack_with_config(
         for id in pending_tx_ids.drain(..) {
             mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
         }
-        if !global_rx_paused.load(Ordering::Acquire) {
-            for &id in active_tcp_flows.values() {
-                if let Some(b) = tcp_bridges.get(id).and_then(Option::as_ref)
-                    && b.rx_backpressure.load(Ordering::Acquire)
-                    && b.budget.available() > 0
-                {
-                    b.rx_backpressure.store(false, Ordering::Release);
-                    mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+        // Wake ONLY connections queued on RX budget backpressure (no O(N) flow scan).
+        if rx_budget_woken.swap(false, Ordering::AcqRel) {
+            let n = rx_budget_waiters.len();
+            for _ in 0..n {
+                let Some(id) = rx_budget_waiters.pop_front() else {
+                    break;
+                };
+                if let Some(b) = tcp_bridges.get_mut(id).and_then(Option::as_mut) {
+                    if b.budget.available_for(BudgetDirection::Rx) > 0 {
+                        b.in_rx_wait_queue = false;
+                        b.rx_backpressure.store(false, Ordering::Release);
+                        mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+                    } else {
+                        rx_budget_waiters.push_back(id);
+                    }
                 }
             }
-        }
-        if timer_fired {
-            for &id in active_tcp_flows.values() {
-                mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+            if rx_budget_waiters.is_empty() {
+                has_rx_waiters.store(false, Ordering::Release);
             }
+        }
+        // On smoltcp timer fire, wake ONLY connections with pending state/queues (not idle Established flows).
+        if timer_fired {
+            let mut write = 0usize;
+            for i in 0..timer_ids.len() {
+                let id = timer_ids[i];
+                let keep = tcp_bridges.get(id).and_then(Option::as_ref).is_some();
+                if keep {
+                    mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+                    timer_ids[write] = id;
+                    write += 1;
+                }
+            }
+            timer_ids.truncate(write);
         }
 
         if gc_fired {
@@ -737,30 +775,36 @@ pub async fn run_tun_stack_with_config(
                     !tx.is_closed() && now.duration_since(*last_seen) < UDP_IDLE_TIMEOUT
                 });
             }
-            for &id in active_tcp_flows.values() {
-                if let Some(b) = tcp_bridges.get(id).and_then(Option::as_ref)
-                    && b.phase == FlowPhase::HalfOpen
-                    && now.duration_since(b.created_at) >= stack_cfg.half_open_timeout
-                {
+            // Pop expired half-open flows strictly in creation-time order (O(expired), not O(N)).
+            while let Some(&(created_at, id)) = half_open_queue.front() {
+                let Some(b) = tcp_bridges.get(id).and_then(Option::as_ref) else {
+                    half_open_queue.pop_front();
+                    continue;
+                };
+                if b.phase != FlowPhase::HalfOpen || b.created_at != created_at {
+                    half_open_queue.pop_front();
+                    continue;
+                }
+                if now.duration_since(created_at) >= stack_cfg.half_open_timeout {
+                    half_open_queue.pop_front();
                     mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
+                } else {
+                    break;
                 }
             }
         }
 
-        // 3. Pump handler -> smoltcp TCP sockets up to per-connection max_pending_tx.
+        // 3. Pump handler -> smoltcp TCP sockets up to per-connection max_pending_tx (zero intermediate copy).
         for &id in &active_ids {
             let Some(b) = tcp_bridges[id].as_mut() else {
                 continue;
             };
             if let Some(from_handler) = b.from_handler.as_mut() {
-                while !b.handler_shutdown && b.pending_tx.len() < b.max_pending_tx {
+                while !b.handler_shutdown && b.pending_tx_bytes < b.max_pending_tx {
                     match from_handler.try_recv() {
                         Ok(TxMsg::Data(chunk, lease)) => {
-                            b.pending_tx.extend_from_slice(&chunk);
-                            match b.pending_tx_lease.as_mut() {
-                                Some(held) => held.merge(lease),
-                                None => b.pending_tx_lease = Some(lease),
-                            }
+                            b.pending_tx_bytes += chunk.len();
+                            b.pending_tx.push_back(PendingChunk { data: chunk, lease });
                         }
                         Ok(TxMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
                             b.handler_shutdown = true;
@@ -772,17 +816,18 @@ pub async fn run_tun_stack_with_config(
             }
             let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
             transition_phase(b, s.state(), &metrics);
-            if s.can_send()
-                && !b.pending_tx.is_empty()
-                && let Ok(sent) = s.send_slice(&b.pending_tx)
+            while s.can_send()
+                && let Some(front) = b.pending_tx.front_mut()
             {
-                b.pending_tx.advance(sent);
-                if sent > 0
-                    && let Some(held) = b.pending_tx_lease.as_mut()
-                {
-                    held.release(sent);
-                    if held.is_empty() {
-                        b.pending_tx_lease = None;
+                match s.send_slice(&front.data) {
+                    Ok(0) | Err(_) => break,
+                    Ok(sent) => {
+                        front.data.advance(sent);
+                        front.lease.release(sent);
+                        b.pending_tx_bytes -= sent;
+                        if front.data.is_empty() {
+                            b.pending_tx.pop_front();
+                        }
                     }
                 }
             }
@@ -829,19 +874,21 @@ pub async fn run_tun_stack_with_config(
                     &io_notify,
                 );
             }
-            if s.can_send()
-                && !b.pending_tx.is_empty()
-                && let Ok(sent) = s.send_slice(&b.pending_tx)
-                && sent > 0
+            while s.can_send()
+                && let Some(front) = b.pending_tx.front_mut()
             {
-                b.pending_tx.advance(sent);
-                if let Some(held) = b.pending_tx_lease.as_mut() {
-                    held.release(sent);
-                    if held.is_empty() {
-                        b.pending_tx_lease = None;
+                match s.send_slice(&front.data) {
+                    Ok(0) | Err(_) => break,
+                    Ok(sent) => {
+                        front.data.advance(sent);
+                        front.lease.release(sent);
+                        b.pending_tx_bytes -= sent;
+                        if front.data.is_empty() {
+                            b.pending_tx.pop_front();
+                        }
+                        need_repoll = true;
                     }
                 }
-                need_repoll = true;
             }
             if b.handler_spawned && b.handler_shutdown && b.pending_tx.is_empty() && s.may_send() {
                 s.close();
@@ -867,7 +914,10 @@ pub async fn run_tun_stack_with_config(
                         if buf.is_empty() {
                             return (0, None);
                         }
-                        match b.budget.try_reserve_up_to(buf.len()) {
+                        match b
+                            .budget
+                            .try_reserve_up_to_dir(BudgetDirection::Rx, buf.len())
+                        {
                             ReserveOutcome::Reserved(lease) => {
                                 let n = lease.len();
                                 if rx_slab.capacity() < n {
@@ -886,11 +936,13 @@ pub async fn run_tun_stack_with_config(
                             }
                         }
                     });
-                    if let Some(is_global) = paused_reason {
+                    if paused_reason.is_some() {
                         drop(permit);
                         b.rx_backpressure.store(true, Ordering::Release);
-                        if is_global {
-                            global_rx_paused.store(true, Ordering::Release);
+                        if !b.in_rx_wait_queue {
+                            b.in_rx_wait_queue = true;
+                            rx_budget_waiters.push_back(id);
+                            has_rx_waiters.store(true, Ordering::Release);
                         }
                         metrics.backpressure_events.fetch_add(1, Ordering::Relaxed);
                         break;
@@ -919,6 +971,15 @@ pub async fn run_tun_stack_with_config(
                 }
             }
 
+            let needs_timer = !matches!(s.state(), smol_tcp::State::Established)
+                || !b.pending_tx.is_empty()
+                || s.send_queue() > 0
+                || s.recv_queue() > 0;
+            if needs_timer && !b.in_timer_set {
+                b.in_timer_set = true;
+                timer_ids.push(id);
+            }
+
             if matches!(s.state(), smol_tcp::State::Closed)
                 || (matches!(s.state(), smol_tcp::State::TimeWait)
                     && b.to_handler.is_none()
@@ -933,7 +994,7 @@ pub async fn run_tun_stack_with_config(
                 active_tcp_flows.remove(&(removed.src_addr, removed.dst_addr));
                 sockets.remove(removed.handle);
                 removed.pending_tx.clear();
-                removed.pending_tx_lease = None;
+                removed.pending_tx_bytes = 0;
                 removed.from_handler = None;
                 removed.to_handler = None;
                 metrics
@@ -1164,7 +1225,7 @@ impl AsyncWrite for TunChannelStream {
                         Poll::Ready(()) => *bguard = None,
                         Poll::Pending => {
                             // Double-check after polling to prevent lost wakeups.
-                            if this.budget.available() > 0 {
+                            if this.budget.available_for(BudgetDirection::Tx) > 0 {
                                 *bguard = None;
                             } else {
                                 return Poll::Pending;
@@ -1197,8 +1258,11 @@ impl AsyncWrite for TunChannelStream {
                 }
             };
 
-            // Strictly reserve 1..=buf.len() bytes against both conn and global budgets.
-            match this.budget.try_reserve_up_to(buf.len()) {
+            // Strictly reserve 1..=buf.len() bytes against both conn and global TX budgets.
+            match this
+                .budget
+                .try_reserve_up_to_dir(BudgetDirection::Tx, buf.len())
+            {
                 ReserveOutcome::Reserved(lease) => {
                     let n = lease.len();
                     permit.send(TxMsg::Data(Bytes::copy_from_slice(&buf[..n]), lease));
@@ -1210,14 +1274,12 @@ impl AsyncWrite for TunChannelStream {
                     this.metrics
                         .backpressure_events
                         .fetch_add(1, Ordering::Relaxed);
-                    let b = Arc::clone(&this.budget);
-                    let mut fut: WaitFuture = Box::pin(async move {
-                        b.wait_conn().await;
-                    });
+                    let mut fut: WaitFuture =
+                        Box::pin(this.budget.wait_conn(BudgetDirection::Tx, buf.len()));
                     if fut.as_mut().poll(cx).is_ready() {
                         continue;
                     }
-                    if this.budget.available() > 0 {
+                    if this.budget.available_for(BudgetDirection::Tx) > 0 {
                         continue;
                     }
                     *this
@@ -1231,14 +1293,12 @@ impl AsyncWrite for TunChannelStream {
                     this.metrics
                         .backpressure_events
                         .fetch_add(1, Ordering::Relaxed);
-                    let b = Arc::clone(&this.budget);
-                    let mut fut: WaitFuture = Box::pin(async move {
-                        b.wait_global().await;
-                    });
+                    let mut fut: WaitFuture =
+                        Box::pin(this.budget.wait_global(BudgetDirection::Tx, buf.len()));
                     if fut.as_mut().poll(cx).is_ready() {
                         continue;
                     }
-                    if this.budget.available() > 0 {
+                    if this.budget.available_for(BudgetDirection::Tx) > 0 {
                         continue;
                     }
                     *this

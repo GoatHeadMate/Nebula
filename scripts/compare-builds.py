@@ -109,18 +109,31 @@ def parse_kv_metrics(output: str) -> dict:
             (r"^tun_smoltcp_1flow_4m_mib_s\s+([\d.]+)", "tun_1f_mib_s"),
             (r"^tun_smoltcp_4flow_8m_mib_s\s+([\d.]+)", "tun_4f_mib_s"),
             (r"^tun_sust_128k_0rtt_mib_s\s+([\d.]+)", "tun_128k_0rtt_mib_s"),
-            # crypto_bench patterns
+            # crypto_bench patterns (clearly separating in-memory vs real TCP loopback)
             (r"^ring_aes128_gcm_rt_mib_s\s+([\d.]+)", "ring_aes128_mib_s"),
             (r"^ring_aes256_gcm_rt_mib_s\s+([\d.]+)", "ring_aes256_mib_s"),
-            (r"^e2e_ss_aes256_gcm_mib_s\s+([\d.]+)", "e2e_ss_mib_s"),
-            (r"^e2e_vmess_aes128_gcm_mib_s\s+([\d.]+)", "e2e_vmess_mib_s"),
+            (r"^inmem_ss_aes256_gcm_mib_s\s+([\d.]+)", "inmem_ss_mib_s"),
+            (r"^inmem_vmess_aes128_gcm_mib_s\s+([\d.]+)", "inmem_vmess_mib_s"),
+            (r"^loopback_ss_aes256_gcm_mib_s\s+([\d.]+)", "loopback_ss_mib_s"),
+            (r"^loopback_vmess_aes128_gcm_mib_s\s+([\d.]+)", "loopback_vmess_mib_s"),
         ]:
             hit = re.match(pat, line)
             if hit:
                 m[key] = float(hit.group(1))
-        cpu_hit = re.search(r"^(e2e_ss_aes256_gcm_mib_s|e2e_vmess_aes128_gcm_mib_s).*cpu_s_per_gib=([\d.]+)", line)
+        cpu_hit = re.search(
+            r"^(inmem_ss_aes256_gcm_mib_s|inmem_vmess_aes128_gcm_mib_s|loopback_ss_aes256_gcm_mib_s|loopback_vmess_aes128_gcm_mib_s).*cpu_s_per_gib=([\d.]+)",
+            line,
+        )
         if cpu_hit:
-            ckey = "e2e_ss_cpu_s_gib" if cpu_hit.group(1).startswith("e2e_ss_") else "e2e_vmess_cpu_s_gib"
+            label = cpu_hit.group(1)
+            if label.startswith("inmem_ss_"):
+                ckey = "inmem_ss_cpu_s_gib"
+            elif label.startswith("inmem_vmess_"):
+                ckey = "inmem_vmess_cpu_s_gib"
+            elif label.startswith("loopback_ss_"):
+                ckey = "loopback_ss_cpu_s_gib"
+            else:
+                ckey = "loopback_vmess_cpu_s_gib"
             m[ckey] = float(cpu_hit.group(2))
     return m
 
@@ -238,7 +251,7 @@ def measure_nebula_rss(nebula_bin: Path, reloads: int = 50) -> dict:
             pass
 
 
-def eval_variant(out_dir: Path, runs: int) -> dict:
+def eval_variant(out_dir: Path, runs: int, rss_runs: int) -> dict:
     examples = out_dir / "examples"
     collected = {}
 
@@ -247,21 +260,31 @@ def eval_variant(out_dir: Path, runs: int) -> dict:
             collected.setdefault(k, []).append(v)
 
     for i in range(runs):
-        print(f"  [eval {out_dir.name}] run {i + 1}/{runs}", flush=True)
+        print(f"  [eval {out_dir.name}] bench run {i + 1}/{runs}", flush=True)
         for name, env_extra in [
             ("perf_suite", {}),
             ("hot_paths", {}),
             ("tun_bench", {}),
-            ("crypto_bench", {"CRYPTO_BENCH_MIB": "256"}),
+            ("crypto_bench", {"CRYPTO_BENCH_MIB": "512"}),
         ]:
             env = os.environ.copy()
             env.update(env_extra)
             res = run([str(examples / name)], env=env, capture=True)
             record(parse_kv_metrics(res.stdout))
 
+    rss_samples = {"idle": [], "post50": [], "peak": []}
+    for i in range(rss_runs):
+        print(f"  [eval {out_dir.name}] rss run {i + 1}/{rss_runs}", flush=True)
+        r = measure_nebula_rss(out_dir / "nebula", reloads=50)
+        rss_samples["idle"].append(r["nebula_idle_rss_mib"])
+        rss_samples["post50"].append(r["nebula_post50_rss_mib"])
+        rss_samples["peak"].append(r["nebula_peak_rss_mib"])
+
     summary = {k: round(statistics.median(vs), 3) for k, vs in collected.items()}
-    summary.update(measure_nebula_rss(out_dir / "nebula", reloads=50))
-    return summary
+    summary["nebula_idle_rss_mib"] = round(statistics.median(rss_samples["idle"]), 2)
+    summary["nebula_post50_rss_mib"] = round(statistics.median(rss_samples["post50"]), 2)
+    summary["nebula_peak_rss_mib"] = round(statistics.median(rss_samples["peak"]), 2)
+    return {"median": summary, "raw_bench": collected, "raw_rss": rss_samples}
 
 
 def format_markdown(results: dict) -> str:
@@ -282,20 +305,24 @@ def format_markdown(results: dict) -> str:
         ("tun_128k_0rtt_mib_s", "TUN 128K 0RTT (MiB/s)", True),
         ("ring_aes128_mib_s", "ring AES-128-GCM (MiB/s)", True),
         ("ring_aes256_mib_s", "ring AES-256-GCM (MiB/s)", True),
-        ("e2e_ss_mib_s", "E2E SS AES-256-GCM (MiB/s)", True),
-        ("e2e_ss_cpu_s_gib", "E2E SS CPU (s/GiB)", False),
-        ("e2e_vmess_mib_s", "E2E VMess AES-128-GCM (MiB/s)", True),
-        ("e2e_vmess_cpu_s_gib", "E2E VMess CPU (s/GiB)", False),
-        ("nebula_idle_rss_mib", "nebula idle RSS (MiB)", False),
-        ("nebula_post50_rss_mib", "nebula post-50-reload RSS (MiB)", False),
-        ("nebula_peak_rss_mib", "nebula peak RSS (MiB)", False),
+        ("inmem_ss_mib_s", "In-mem SS AES-256-GCM (MiB/s)", True),
+        ("inmem_ss_cpu_s_gib", "In-mem SS CPU (s/GiB)", False),
+        ("inmem_vmess_mib_s", "In-mem VMess AES-128-GCM (MiB/s)", True),
+        ("inmem_vmess_cpu_s_gib", "In-mem VMess CPU (s/GiB)", False),
+        ("loopback_ss_mib_s", "TCP Loopback SS AES-256-GCM (MiB/s)", True),
+        ("loopback_ss_cpu_s_gib", "TCP Loopback SS CPU (s/GiB)", False),
+        ("loopback_vmess_mib_s", "TCP Loopback VMess AES-128-GCM (MiB/s)", True),
+        ("loopback_vmess_cpu_s_gib", "TCP Loopback VMess CPU (s/GiB)", False),
+        ("nebula_idle_rss_mib", "nebula idle RSS med5 (MiB)", False),
+        ("nebula_post50_rss_mib", "nebula post-50-reload RSS med5 (MiB)", False),
+        ("nebula_peak_rss_mib", "nebula peak RSS med5 (MiB)", False),
     ]
     headers = ["Metric"] + [label for _, label, _, _ in VARIANTS]
     lines = ["| " + " | ".join(headers) + " |", "|---|" + "---:|" * len(VARIANTS)]
     for key, label, _higher_better in metrics:
         row = [label]
         for vkey, _, _, _ in VARIANTS:
-            val = results.get(vkey, {}).get(key)
+            val = results.get(vkey, {}).get("median", {}).get(key)
             row.append("-" if val is None else f"{val}")
         lines.append("| " + " | ".join(row) + " |")
     return "\n".join(lines)
@@ -303,9 +330,10 @@ def format_markdown(results: dict) -> str:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--matrix-dir", default="/tmp/nebula-r6-matrix")
+    parser.add_argument("--matrix-dir", default="/home/ubuntu/.cache/nebula-r7-matrix")
     parser.add_argument("--target-dir", default=os.environ.get("CARGO_TARGET_DIR", "/home/ubuntu/.cache/nebula-target"))
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--rss-runs", type=int, default=5)
     parser.add_argument("--skip-build", action="store_true")
     args = parser.parse_args()
 
@@ -320,7 +348,7 @@ def main():
 
     results = {}
     for key, _label, _use_mimalloc, _use_pgo in VARIANTS:
-        results[key] = eval_variant(matrix_dir / key, args.runs)
+        results[key] = eval_variant(matrix_dir / key, args.runs, args.rss_runs)
 
     report_path = matrix_dir / "report.json"
     with open(report_path, "w", encoding="utf-8") as f:

@@ -21,6 +21,14 @@ pub trait Outbound: Send + Sync {
     fn supports_udp(&self) -> bool;
     /// Establishes a TCP stream to `dst`.
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream>;
+    /// Optional native `TcpStream` fast path avoiding `Box<dyn AsyncStream>` dynamic dispatch.
+    async fn dial_tcp_native(
+        &self,
+        _dst: &TargetAddr,
+        _meta: &SessionMetadata,
+    ) -> Option<Result<tokio::net::TcpStream>> {
+        None
+    }
     /// Establishes a UDP packet association targeting `dst`.
     async fn dial_udp(
         &self,

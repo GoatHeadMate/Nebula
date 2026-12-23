@@ -14,8 +14,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::handler::SessionHandler;
-use crate::http::handle_http_stream_with_initial;
-use crate::socks5::handle_socks5_stream_with_buf;
+use crate::http::handle_http_tcp_with_initial;
+use crate::socks5::handle_socks5_tcp_with_buf;
 
 /// Single-port inbound that auto-detects SOCKS5 (leading `0x05`) vs HTTP proxy traffic.
 pub struct MixedInbound {
@@ -80,7 +80,7 @@ impl MixedInbound {
                         };
                         if first_buf[0] == 0x05 {
                             let buf = BytesMut::from(&first_buf[..n]);
-                            let _ = handle_socks5_stream_with_buf(
+                            let _ = handle_socks5_tcp_with_buf(
                                 stream,
                                 buf,
                                 peer,
@@ -92,7 +92,7 @@ impl MixedInbound {
                             )
                             .await;
                         } else {
-                            let _ = handle_http_stream_with_initial(
+                            let _ = handle_http_tcp_with_initial(
                                 stream,
                                 &first_buf[..n],
                                 peer,

@@ -19,31 +19,25 @@ export LLVM_PROFILE_FILE="${PGO_RAW_DIR}/nebula-%p-%m.profraw"
 echo "[train-pgo] Training directory: $BIN_DIR"
 echo "[train-pgo] Profile output:     $PGO_RAW_DIR"
 
-# 1. Core runtime benchmarks (TCP relay, HTTP CONNECT, contention)
-if [[ -x "$BIN_DIR/examples/perf_suite" ]]; then
-  echo "[train-pgo] -> perf_suite"
-  "$BIN_DIR/examples/perf_suite" >/dev/null
-fi
-
-# 2. Router + tracker + in-memory relay + DNS cache hits
+# 1. Router + tracker + in-memory relay + DNS cache hits (disjoint --train dataset)
 if [[ -x "$BIN_DIR/examples/hot_paths" ]]; then
-  echo "[train-pgo] -> hot_paths"
-  "$BIN_DIR/examples/hot_paths" >/dev/null
+  echo "[train-pgo] -> hot_paths --train"
+  "$BIN_DIR/examples/hot_paths" --train >/dev/null
 fi
 
-# 3. TUN userspace smoltcp TCP stack
+# 2. TUN userspace smoltcp TCP stack (disjoint --train dataset)
 if [[ -x "$BIN_DIR/examples/tun_bench" ]]; then
-  echo "[train-pgo] -> tun_bench"
-  "$BIN_DIR/examples/tun_bench" >/dev/null
+  echo "[train-pgo] -> tun_bench --train"
+  "$BIN_DIR/examples/tun_bench" --train >/dev/null
 fi
 
-# 4. AEAD micro-benches + end-to-end SS (AES-256-GCM) & VMess (AES-128-GCM)
+# 3. Crypto stream training (disjoint --train dataset: ChaCha20 + 128 MiB loopback/inmem)
 if [[ -x "$BIN_DIR/examples/crypto_bench" ]]; then
-  echo "[train-pgo] -> crypto_bench (training size: 128 MiB)"
-  CRYPTO_BENCH_MIB=128 "$BIN_DIR/examples/crypto_bench" >/dev/null
+  echo "[train-pgo] -> crypto_bench --train"
+  "$BIN_DIR/examples/crypto_bench" --train >/dev/null
 fi
 
-# 5. Real `nebula` binary: CLI check/explain + live loopback HTTP CONNECT & SOCKS5 & API reload
+# 4. Real `nebula` binary: CLI check/explain + live loopback HTTP CONNECT & SOCKS5 & API reload
 if [[ -x "$BIN_DIR/nebula" ]]; then
   echo "[train-pgo] -> nebula CLI check/explain/live proxy training"
   TMP_CFG="$(mktemp /tmp/nebula-pgo-cfg.XXXXXX.toml)"

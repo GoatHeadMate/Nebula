@@ -11,10 +11,11 @@ use std::time::Instant;
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce as RcNonce};
 use chacha20poly1305::ChaCha20Poly1305;
-use nebula_outbound::shadowsocks::bench_ss_aes256_pair;
-use nebula_outbound::vmess::bench_vmess_aes128_pair;
+use nebula_outbound::shadowsocks::{bench_ss_aes256_pair, bench_ss_aes256_wrap};
+use nebula_outbound::vmess::{bench_vmess_aes128_pair, bench_vmess_aes128_wrap};
 use ring::aead::{self as ring_aead, Aad, LessSafeKey, Nonce as RingNonce, UnboundKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 const FRAME_LEN: usize = 16_368;
 const TOTAL_MIB: usize = 256;
@@ -208,12 +209,18 @@ fn bench_ring_chacha20() {
 fn proc_cpu_seconds() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
+        // Prefer nanosecond-precision CPU runtime from /proc/self/schedstat.
+        if let Ok(s) = std::fs::read_to_string("/proc/self/schedstat")
+            && let Some(ns_str) = s.split_whitespace().next()
+            && let Ok(ns) = ns_str.parse::<u64>()
+        {
+            return Some(ns as f64 / 1e9);
+        }
         let s = std::fs::read_to_string("/proc/self/stat").ok()?;
         let close = s.rfind(')')?;
         let fields: Vec<&str> = s[close + 2..].split_whitespace().collect();
         let utime: u64 = fields.get(11)?.parse().ok()?;
         let stime: u64 = fields.get(12)?.parse().ok()?;
-        // Linux USER_HZ is 100 on x86_64.
         Some((utime + stime) as f64 / 100.0)
     }
     #[cfg(not(target_os = "linux"))]
@@ -264,17 +271,34 @@ async fn bench_e2e_stream(
     println!("{label:<32} {:>8.1} ({dt:.3}s){cpu_str}", mib_s);
 }
 
+async fn tcp_pair() -> (nebula_core::ProxyStream, nebula_core::ProxyStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (cli, srv) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let cli = cli.unwrap();
+    let (srv, _) = srv.unwrap();
+    let _ = cli.set_nodelay(true);
+    let _ = srv.set_nodelay(true);
+    (Box::new(cli), Box::new(srv))
+}
+
 fn main() {
+    let train_mode = std::env::args().any(|a| a == "--train");
     let stream_mib: usize = std::env::var("CRYPTO_BENCH_MIB")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(256);
-    bench_rc_aes128();
-    bench_ring_aes128();
-    bench_rc_aes256();
-    bench_ring_aes256();
-    bench_rc_chacha20();
-    bench_ring_chacha20();
+        .unwrap_or(if train_mode { 128 } else { 512 });
+    if train_mode {
+        bench_rc_chacha20();
+        bench_ring_chacha20();
+    } else {
+        bench_rc_aes128();
+        bench_ring_aes128();
+        bench_rc_aes256();
+        bench_ring_aes256();
+        bench_rc_chacha20();
+        bench_ring_chacha20();
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -283,15 +307,35 @@ fn main() {
         .unwrap();
     rt.block_on(async move {
         bench_e2e_stream(
-            "e2e_ss_aes256_gcm_mib_s",
+            "inmem_ss_aes256_gcm_mib_s",
             stream_mib,
             bench_ss_aes256_pair(256 * 1024),
         )
         .await;
         bench_e2e_stream(
-            "e2e_vmess_aes128_gcm_mib_s",
+            "inmem_vmess_aes128_gcm_mib_s",
             stream_mib,
             bench_vmess_aes128_pair(256 * 1024),
+        )
+        .await;
+        let (c1, s1) = tcp_pair().await;
+        bench_e2e_stream(
+            "loopback_ss_aes256_gcm_mib_s",
+            stream_mib,
+            (
+                bench_ss_aes256_wrap(c1, false),
+                bench_ss_aes256_wrap(s1, true),
+            ),
+        )
+        .await;
+        let (c2, s2) = tcp_pair().await;
+        bench_e2e_stream(
+            "loopback_vmess_aes128_gcm_mib_s",
+            stream_mib,
+            (
+                bench_vmess_aes128_wrap(c2, false),
+                bench_vmess_aes128_wrap(s2, true),
+            ),
         )
         .await;
     });

@@ -17,32 +17,57 @@ use tokio::io::{AsyncWriteExt, duplex};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let train_mode = std::env::args().any(|a| a == "--train");
     let tracker = ConnTracker::default();
     let session = SessionMetadata::new(
         "in",
         "mixed",
         Network::Tcp,
         "127.0.0.1:8000".parse().unwrap(),
-        "api.svc9999.test:443".parse().unwrap(),
+        if train_mode {
+            "edge.node-200.local:443".parse().unwrap()
+        } else {
+            "api.svc9999.test:443".parse().unwrap()
+        },
     );
     let t = Instant::now();
-    for _ in 0..100_000 {
+    let tr_iters = if train_mode { 50_000 } else { 100_000 };
+    for _ in 0..tr_iters {
         let c = tracker.register(session.clone());
         black_box(tracker.unregister(c.id));
     }
     println!(
         "tracker ns/pair {:.1}",
-        t.elapsed().as_nanos() as f64 / 100_000.
+        t.elapsed().as_nanos() as f64 / tr_iters as f64
     );
-    for (n, count) in [(5, 100_000), (10_000, 1_000)] {
+    let rule_sets: &[(usize, usize)] = if train_mode {
+        &[(250, 2_000), (2_500, 500)]
+    } else {
+        &[(5, 100_000), (10_000, 1_000)]
+    };
+    let rule_prefix = if train_mode { "node" } else { "svc" };
+    let rule_tld = if train_mode { "local" } else { "test" };
+    for &(n, count) in rule_sets {
         let mut config = NebulaConfig::default();
         for i in 0..n {
             config.rules.push(
-                parse_shorthand_rule(&format!("domain_suffix:svc{i}.test -> reject")).unwrap(),
+                parse_shorthand_rule(&format!(
+                    "domain_suffix:{rule_prefix}{i}.{rule_tld} -> reject"
+                ))
+                .unwrap(),
             );
         }
         let router = CompiledRouter::compile(&config, Default::default(), None, None).unwrap();
-        for host in ["api.svc0.test:443", "api.svc9999.test:443", "miss.test:443"] {
+        let hosts = if train_mode {
+            [
+                "gw.node0.local:443",
+                "gw.node2499.local:443",
+                "unmatched.local:443",
+            ]
+        } else {
+            ["api.svc0.test:443", "api.svc9999.test:443", "miss.test:443"]
+        };
+        for host in hosts {
             let mut meta = session.clone();
             meta.dst = host.parse().unwrap();
             let t = Instant::now();
@@ -55,12 +80,14 @@ async fn main() {
             );
         }
     }
-    let data = vec![1u8; 64 * 1024];
+    let data = vec![1u8; if train_mode { 32 * 1024 } else { 64 * 1024 }];
+    let chunks = if train_mode { 4096usize } else { 8192usize };
+    let total_expected = (data.len() * chunks) as u64;
     let (mut client, a) = duplex(256 * 1024);
     let (b, mut server) = duplex(256 * 1024);
     let t = Instant::now();
     let send = async {
-        for _ in 0..8192 {
+        for _ in 0..chunks {
             client.write_all(&data).await.unwrap();
         }
         client.shutdown().await.unwrap();
@@ -81,9 +108,12 @@ async fn main() {
         Default::default(),
     );
     let (_, bytes, counts) = tokio::join!(send, receive, relay);
-    assert_eq!(bytes, 512 * 1024 * 1024);
+    assert_eq!(bytes, total_expected);
     assert_eq!(counts.unwrap(), (bytes, 0));
-    println!("relay MiB/s {:.1}", 512.0 / t.elapsed().as_secs_f64());
+    println!(
+        "relay MiB/s {:.1}",
+        (total_expected as f64 / (1024.0 * 1024.0)) / t.elapsed().as_secs_f64()
+    );
 
     // DNS cache-hit benchmark (shared Arc<[IpAddr]> + Cow lowercase lookup).
     let dns_cfg = DnsConfig {
@@ -92,18 +122,22 @@ async fn main() {
     };
     let resolver = NebulaDnsResolver::with_upstreams(&dns_cfg, Default::default()).unwrap();
     let sample_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
-    resolver
-        .cache()
-        .insert("api.cached.example.com", 1, vec![sample_ip], 300);
-    let q_count = 200_000usize;
+    let dns_name = if train_mode {
+        "train.cached.local"
+    } else {
+        "api.cached.example.com"
+    };
+    resolver.cache().insert(dns_name, 1, vec![sample_ip], 300);
+    let q_count = if train_mode {
+        100_000usize
+    } else {
+        200_000usize
+    };
     let t_dns = Instant::now();
     for _ in 0..q_count {
         black_box(
             resolver
-                .resolve_record_shared(
-                    black_box("api.cached.example.com"),
-                    nebula_dns::RecordType::A,
-                )
+                .resolve_record_shared(black_box(dns_name), nebula_dns::RecordType::A)
                 .await
                 .unwrap(),
         );

@@ -495,6 +495,14 @@ async fn run_ab_buffer_case(label: &str, per_dir_buf: usize, total_bytes: usize,
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
+    let train_mode = std::env::args().any(|a| a == "--train");
+    if train_mode {
+        run_case("tun_train_2flow_3m_mib_s", 2, 1536 * 1024, 49152).await;
+        run_case("tun_train_3flow_3m_mib_s", 3, 1024 * 1024, 98304).await;
+        run_echo_case("tun_train_echo_2m_mib_s", 2 * 1024 * 1024, 49152).await;
+        run_ab_buffer_case("tun_train_96k_0rtt_mib_s", 96 * 1024, 32 * 1024 * 1024, 0).await;
+        return;
+    }
     run_case("tun_smoltcp_1flow_4m_mib_s", 1, 4 * 1024 * 1024, 65535).await;
     run_case("tun_smoltcp_4flow_8m_mib_s", 4, 2 * 1024 * 1024, 65535).await;
     run_echo_case("tun_smoltcp_echo_4m_mib_s", 4 * 1024 * 1024, 65535).await;

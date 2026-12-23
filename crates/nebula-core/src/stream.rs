@@ -286,6 +286,34 @@ where
     }
 }
 
+/// Monomorphized native `tokio::net::TcpStream` bidirectional relay fast path.
+///
+/// Identical timeout, write-block protection, half-close, cancellation, and sharded
+/// traffic-accounting semantics as [`copy_bidirectional_refs`], with zero vtable dispatch.
+pub async fn copy_bidirectional_tcp<C>(
+    client: tokio::net::TcpStream,
+    upstream: tokio::net::TcpStream,
+    idle_timeout: Duration,
+    upload_counter: &AtomicU64,
+    download_counter: &AtomicU64,
+    global_stats: Option<&TrafficStats>,
+    cancel_fut: C,
+) -> Result<(u64, u64)>
+where
+    C: Future<Output = ()>,
+{
+    copy_bidirectional_refs(
+        client,
+        upstream,
+        idle_timeout,
+        upload_counter,
+        download_counter,
+        global_stats,
+        cancel_fut,
+    )
+    .await
+}
+
 const RELAY_SCRATCH_SIZE: usize = 64 * 1024;
 const GLOBAL_FLUSH_THRESHOLD: u64 = 256 * 1024;
 const MAX_PUMP_ITERS: usize = 16;

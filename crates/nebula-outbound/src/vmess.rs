@@ -756,6 +756,38 @@ impl AsyncWrite for VmessStream {
     }
 }
 
+/// Wraps a real async stream as a VMess AES-128-GCM endpoint for loopback benchmarking.
+#[doc(hidden)]
+pub fn bench_vmess_aes128_wrap(stream: ProxyStream, is_server: bool) -> ProxyStream {
+    let c2s_key = [0x11u8; 16];
+    let c2s_iv = [0x22u8; 16];
+    let s2c_key = [0x33u8; 16];
+    let s2c_iv = [0x44u8; 16];
+    let (write_key, write_iv, read_key, read_iv) = if is_server {
+        (s2c_key, s2c_iv, c2s_key, c2s_iv)
+    } else {
+        (c2s_key, c2s_iv, s2c_key, s2c_iv)
+    };
+    Box::new(VmessStream {
+        inner: stream,
+        write_aead: VmessAead::new(VmessCipher::Aes128Gcm, &write_key),
+        write_iv,
+        write_count: 0,
+        write_mask: ShakeMask::new(&write_iv),
+        read_key,
+        read_aead: VmessAead::new(VmessCipher::Aes128Gcm, &read_key),
+        read_iv,
+        read_count: 0,
+        read_mask: ShakeMask::new(&read_iv),
+        expected_resp_v: 0,
+        resp_header_done: true,
+        raw_in: BytesMut::new(),
+        plain_in: BytesMut::new(),
+        write_buf: BytesMut::new(),
+        pending_chunk_len: None,
+    })
+}
+
 /// Constructs a paired `(client, server)` AES-128-GCM VMess duplex stream for benchmarking.
 #[doc(hidden)]
 pub fn bench_vmess_aes128_pair(capacity: usize) -> (ProxyStream, ProxyStream) {

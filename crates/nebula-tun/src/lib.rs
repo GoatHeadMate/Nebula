@@ -1604,6 +1604,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tun_early_tx_response_never_deadlocks_under_saturated_rx() {
+        struct EarlyReplyHandler;
+        #[async_trait]
+        impl SessionHandler for EarlyReplyHandler {
+            async fn handle_tcp(&self, mut s: ProxyStream, _meta: SessionMetadata) -> Result<()> {
+                // Give the client time to fill the RX budget completely before replying.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::timeout(Duration::from_millis(500), s.write_all(&[0xAA]))
+                    .await
+                    .expect("early 1-byte TX reply timed out under saturated RX")?;
+                let mut buf = [0u8; 4096];
+                let mut total = 0u32;
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n as u32;
+                }
+                s.write_all(&total.to_be_bytes()).await?;
+                s.shutdown().await?;
+                Ok(())
+            }
+            async fn handle_udp(
+                &self,
+                _c: Box<dyn PacketConn>,
+                _meta: SessionMetadata,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        for (conn_k, global_k) in [(64usize, 128usize), (8, 16), (16, 8)] {
+            let metrics = Arc::new(TunStackMetrics::new());
+            let cfg = TunStackConfig {
+                base_tcp_socket_buf_bytes: 32 * 1024,
+                max_conn_queue_bytes: conn_k * 1024,
+                max_total_queue_bytes: global_k * 1024,
+                chan_cap: 32,
+                ..TunStackConfig::default()
+            };
+            let (stack_dev, client_dev) = ChannelTunTransport::pair(128);
+            let cancel = CancellationToken::new();
+            let srv = tokio::spawn(run_tun_stack_with_config(
+                "tun-early-reply".into(),
+                stack_dev,
+                1500,
+                Arc::new(EarlyReplyHandler),
+                cancel.clone(),
+                cfg,
+                Arc::clone(&metrics),
+            ));
+
+            let mut dev = TestDev {
+                rx: VecDeque::new(),
+                tx: VecDeque::new(),
+            };
+            let mut iface = Interface::new(
+                IfaceConfig::new(HardwareAddress::Ip),
+                &mut dev,
+                SmolInstant::now(),
+            );
+            iface.update_ip_addrs(|a| {
+                let _ = a.push(IpCidr::new(IpAddress::v4(198, 19, 0, 2), 30));
+            });
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(std::net::Ipv4Addr::new(198, 19, 0, 1));
+            let mut sockets = SocketSet::new(vec![]);
+            let mut tcp = smol_tcp::Socket::new(
+                smol_tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
+                smol_tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
+            );
+            tcp.connect(
+                iface.context(),
+                (IpAddress::v4(93, 184, 216, 34), 80),
+                52000 + conn_k as u16,
+            )
+            .unwrap();
+            let th = sockets.add(tcp);
+
+            let payload = vec![0x33u8; 48 * 1024];
+            let mut sent = 0usize;
+            let mut closed = false;
+            let mut ack = Vec::new();
+            for _ in 0..2500 {
+                let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+                let ts = sockets.get_mut::<smol_tcp::Socket>(th);
+                while ts.can_send() && sent < payload.len() {
+                    match ts.send_slice(&payload[sent..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => sent += n,
+                    }
+                }
+                if sent == payload.len() && !closed && ts.send_queue() == 0 {
+                    ts.close();
+                    closed = true;
+                }
+                if ts.can_recv() {
+                    let mut b = [0u8; 16];
+                    if let Ok(n) = ts.recv_slice(&mut b) {
+                        ack.extend_from_slice(&b[..n]);
+                    }
+                }
+                let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+                while let Some(pkt) = dev.tx.pop_front() {
+                    client_dev.send_packet(&pkt).await.unwrap();
+                }
+                while let Ok(Ok(pkt)) =
+                    tokio::time::timeout(Duration::from_millis(2), client_dev.recv_packet()).await
+                {
+                    dev.rx.push_back(pkt);
+                }
+                if ack.len() == 5 {
+                    break;
+                }
+            }
+            let mut expected = vec![0xAAu8];
+            expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            assert_eq!(
+                ack, expected,
+                "case ({conn_k}K, {global_k}K) failed early reply"
+            );
+            let peak = metrics.peak_queued_bytes.load(Ordering::Relaxed);
+            assert!(
+                peak <= cfg.max_conn_queue_bytes.min(cfg.max_total_queue_bytes),
+                "case ({conn_k}K, {global_k}K): peak {peak} exceeded cap"
+            );
+            cancel.cancel();
+            let _ = srv.await;
+            assert_eq!(metrics.queued_bytes.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn tun_udp_closed_session_recreates_immediately() {
         use std::sync::atomic::AtomicUsize;
 

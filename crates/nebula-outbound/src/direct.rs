@@ -69,6 +69,14 @@ impl Outbound for DirectOutbound {
         self.dialer.dial_tcp(dst, meta).await
     }
 
+    async fn dial_tcp_native(
+        &self,
+        dst: &TargetAddr,
+        meta: &SessionMetadata,
+    ) -> Option<Result<tokio::net::TcpStream>> {
+        Some(self.dialer.dial_tcp_native(dst, meta).await)
+    }
+
     async fn dial_udp(
         &self,
         dst: &TargetAddr,

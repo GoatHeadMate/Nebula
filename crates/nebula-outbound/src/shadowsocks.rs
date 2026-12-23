@@ -837,6 +837,37 @@ async fn resolve_socket_addr(target: &TargetAddr) -> Result<SocketAddr> {
         .ok_or_else(|| NebulaError::Dns(format!("no IP for Shadowsocks server {dom}")))
 }
 
+/// Wraps a real async stream as a Shadowsocks AES-256-GCM endpoint for loopback benchmarking.
+#[doc(hidden)]
+pub fn bench_ss_aes256_wrap(stream: ProxyStream, is_server: bool) -> ProxyStream {
+    let cipher = SsCipher::Aes256Gcm;
+    let master_key = vec![0x42u8; 32];
+    let c2s_salt = [0x01u8; 32];
+    let s2c_salt = [0x02u8; 32];
+    let (write_salt, read_salt) = if is_server {
+        (&s2c_salt, &c2s_salt)
+    } else {
+        (&c2s_salt, &s2c_salt)
+    };
+    let write_key = derive_subkey(cipher, &master_key, write_salt).unwrap();
+    let read_key = derive_subkey(cipher, &master_key, read_salt).unwrap();
+    Box::new(SsTcpStream {
+        inner: stream,
+        cipher,
+        master_key,
+        req_salt: None,
+        write_aead: AeadBox::new(cipher, &write_key).unwrap(),
+        write_nonce: [0u8; 12],
+        read_aead: Some(AeadBox::new(cipher, &read_key).unwrap()),
+        read_nonce: [0u8; 12],
+        raw_in: BytesMut::new(),
+        plain_in: BytesMut::new(),
+        write_buf: BytesMut::new(),
+        pending_chunk_len: None,
+        ss2022_resp_header_done: true,
+    })
+}
+
 /// Constructs a paired `(client, server)` AES-256-GCM Shadowsocks duplex stream for benchmarking.
 #[doc(hidden)]
 pub fn bench_ss_aes256_pair(capacity: usize) -> (ProxyStream, ProxyStream) {

@@ -89,9 +89,9 @@ impl DnsServer {
                         _ = cancel_tcp.cancelled() => break,
                         res = listener.accept() => {
                             let Ok((stream, _)) = res else { continue };
-                            let resolver = resolver_tcp.load_full();
+                            let resolver_slot = Arc::clone(&resolver_tcp);
                             tokio::spawn(async move {
-                                let _ = handle_tcp_conn(resolver, stream).await;
+                                let _ = handle_tcp_conn(resolver_slot, stream).await;
                             });
                         }
                     }
@@ -107,7 +107,10 @@ impl DnsServer {
     }
 }
 
-async fn handle_tcp_conn(resolver: Arc<NebulaDnsResolver>, mut stream: TcpStream) -> Result<()> {
+async fn handle_tcp_conn(
+    resolver_slot: Arc<ArcSwap<NebulaDnsResolver>>,
+    mut stream: TcpStream,
+) -> Result<()> {
     let _ = stream.set_nodelay(true);
     let mut len_buf = [0u8; 2];
     loop {
@@ -120,6 +123,8 @@ async fn handle_tcp_conn(resolver: Arc<NebulaDnsResolver>, mut stream: TcpStream
         let mut query = vec![0u8; qlen];
         stream.read_exact(&mut query).await?;
 
+        // Load the live resolver snapshot per query so long-lived TCP connections pick up reloads.
+        let resolver = resolver_slot.load_full();
         let reply = handle_dns_query(&resolver, &query).await?;
         let rlen = u16::try_from(reply.len())
             .map_err(|_| NebulaError::Dns("DNS reply exceeds 65535 bytes".into()))?;

@@ -19,7 +19,7 @@ use nebula_config::{
 use nebula_core::{
     ConnId, ConnTracker, ConnectionSnapshot, DnsResolver, NebulaError, Network, Outbound,
     PacketConn, ProxyStream, ResolveStrategy, Result, SessionMetadata, TargetAddr,
-    copy_bidirectional_refs,
+    copy_bidirectional_refs, copy_bidirectional_tcp,
 };
 use nebula_dns::{DnsServer, FakeIpPool, GeoIpLookupFn, NebulaDnsResolver};
 use nebula_group::{ProxyGroup, build_groups, probe_outbound_http_delay, resolve_outbound_chain};
@@ -202,19 +202,25 @@ pub struct BoundAddresses {
     pub api: Option<SocketAddr>,
 }
 
-/// Main Nebula proxy kernel runtime.
-pub struct NebulaKernel {
-    state: Arc<ArcSwap<RuntimeState>>,
+/// Single shared runtime coordinator referenced by the kernel handle, Control API,
+/// background schedulers, and session handlers so updates never split locks or generations.
+struct SharedRuntime {
+    state: ArcSwap<RuntimeState>,
     dns_slot: Arc<ArcSwap<NebulaDnsResolver>>,
     /// Serializes state swaps between config reload, provider refresh, and geodata update.
-    state_lock: parking_lot::Mutex<()>,
-    /// Monotonically incremented on every config reload / geodata swap to prevent stale refreshes.
-    reload_epoch: AtomicU64,
-    provider_stats: Arc<RwLock<HashMap<String, (usize, u64)>>>,
+    update_lock: parking_lot::Mutex<()>,
+    /// Monotonically incremented on every state swap to prevent stale async refreshes from overwriting.
+    generation: AtomicU64,
+    provider_stats: RwLock<HashMap<String, (usize, u64)>>,
     tracker: Arc<ConnTracker>,
     log_bus: Arc<LogBus>,
     started_at: Instant,
     cancel: CancellationToken,
+}
+
+/// Main Nebula proxy kernel runtime.
+pub struct NebulaKernel {
+    shared: Arc<SharedRuntime>,
     bound: BoundAddresses,
 }
 
@@ -231,31 +237,32 @@ impl NebulaKernel {
             apply_saved_selections(&initial_state.groups, &saved);
         }
 
-        let shared_state = Arc::new(ArcSwap::from(Arc::clone(&initial_state)));
         let dns_slot = Arc::new(ArcSwap::from(Arc::clone(&initial_state.dns)));
-        let provider_stats = Arc::new(RwLock::new(HashMap::new()));
-        let tracker = Arc::new(ConnTracker::new(512));
         let log_bus = Arc::new(LogBus::new_with_enabled(
             config.logging.ring_buffer_size,
             config.api.enabled,
         ));
         let cancel = CancellationToken::new();
 
-        let kernel = Arc::new(Self {
-            state: Arc::clone(&shared_state),
+        let shared = Arc::new(SharedRuntime {
+            state: ArcSwap::from(Arc::clone(&initial_state)),
             dns_slot: Arc::clone(&dns_slot),
-            state_lock: parking_lot::Mutex::new(()),
-            reload_epoch: AtomicU64::new(0),
-            provider_stats: Arc::clone(&provider_stats),
-            tracker: Arc::clone(&tracker),
+            update_lock: parking_lot::Mutex::new(()),
+            generation: AtomicU64::new(0),
+            provider_stats: RwLock::new(HashMap::new()),
+            tracker: Arc::new(ConnTracker::new(512)),
             log_bus: Arc::clone(&log_bus),
             started_at: Instant::now(),
             cancel: cancel.clone(),
+        });
+
+        let api_kernel = Arc::new(Self {
+            shared: Arc::clone(&shared),
             bound: BoundAddresses::default(),
         });
 
         let handler: Arc<dyn SessionHandler> = Arc::new(KernelSessionHandler {
-            kernel: Arc::clone(&kernel),
+            shared: Arc::clone(&shared),
         });
 
         let mut bound = BoundAddresses::default();
@@ -384,7 +391,7 @@ impl NebulaKernel {
             let addr = listener.local_addr()?;
             bound.api = Some(addr);
             let app = build_router_with_compat(
-                kernel.clone(),
+                api_kernel.clone(),
                 config.api.secret.clone(),
                 config.api.enable_ws,
                 config.api.clash_compat,
@@ -402,17 +409,9 @@ impl NebulaKernel {
         log_bus.publish("INFO", "nebula-runtime", "kernel started");
         info!(?bound, "Nebula kernel started");
 
-        // Return a fresh Arc carrying actual bound addresses while sharing the exact same ArcSwap/tracker/log_bus.
+        // Return a fresh handle carrying actual bound addresses while sharing the exact same SharedRuntime.
         let final_kernel = Arc::new(Self {
-            state: Arc::clone(&shared_state),
-            dns_slot: Arc::clone(&dns_slot),
-            state_lock: parking_lot::Mutex::new(()),
-            reload_epoch: AtomicU64::new(0),
-            provider_stats: Arc::clone(&provider_stats),
-            tracker: Arc::clone(&kernel.tracker),
-            log_bus: Arc::clone(&kernel.log_bus),
-            started_at: kernel.started_at,
-            cancel: kernel.cancel.clone(),
+            shared: Arc::clone(&shared),
             bound,
         });
 
@@ -512,7 +511,7 @@ impl NebulaKernel {
 
     /// Returns a lock-free snapshot of the current [`RuntimeState`].
     pub fn state(&self) -> Arc<RuntimeState> {
-        self.state.load_full()
+        self.shared.state.load_full()
     }
 
     /// Atomically validates, builds, and swaps in a new [`NebulaConfig`].
@@ -520,7 +519,7 @@ impl NebulaKernel {
     /// On any error, the previous active state stays completely untouched.
     pub fn reload(&self, new_config: NebulaConfig) -> Result<Vec<String>> {
         let report = new_config.validate()?;
-        let _guard = self.state_lock.lock();
+        let _guard = self.shared.update_lock.lock();
         let prev = self.state();
         let saved_sel = collect_selections(&prev.groups);
         let prev_pool = prev.dns.fake_ip_pool();
@@ -534,10 +533,11 @@ impl NebulaKernel {
         apply_saved_selections(&next_state.groups, &saved_sel);
         let _ = next_state.dns.save_fake_ip();
         let next_dns = Arc::clone(&next_state.dns);
-        self.state.store(Arc::new(next_state));
-        self.dns_slot.store(next_dns);
-        self.reload_epoch.fetch_add(1, Ordering::AcqRel);
-        self.log_bus
+        self.shared.state.store(Arc::new(next_state));
+        self.shared.dns_slot.store(next_dns);
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.shared
+            .log_bus
             .publish("INFO", "nebula-runtime", "configuration reloaded");
         Ok(report.warnings)
     }
@@ -545,26 +545,167 @@ impl NebulaKernel {
     /// Gracefully stops all listeners and cancels active connections.
     pub fn shutdown(&self) {
         let _ = self.state().dns.save_fake_ip();
-        self.cancel.cancel();
-        let closed = self.tracker.close_all();
-        self.log_bus.publish(
+        self.shared.cancel.cancel();
+        let closed = self.shared.tracker.close_all();
+        self.shared.log_bus.publish(
             "INFO",
             "nebula-runtime",
             format!("kernel shutdown signaled ({closed} connections closed)"),
         );
     }
+
+    /// Applies a fetched geodata update only if the snapshot has not changed since `start_gen`.
+    fn apply_geodata_if_current(
+        &self,
+        start_gen: u64,
+        prev_snapshot: &Arc<RuntimeState>,
+        geo_dir: std::path::PathBuf,
+        summary: &nebula_provider::GeoUpdateSummary,
+    ) -> Result<bool> {
+        let _guard = self.shared.update_lock.lock();
+        let cur = self.state();
+        if self.shared.generation.load(Ordering::Acquire) != start_gen
+            || !Arc::ptr_eq(prev_snapshot, &cur)
+        {
+            return Ok(false);
+        }
+        let mut cfg = cur.config.clone();
+        let prev_mode = cur.router.mode();
+        let saved_sel = collect_selections(&cur.groups);
+        cfg.kernel.geodata_dir = Some(geo_dir);
+        let prev_pool = cur.dns.fake_ip_pool();
+        let reuse_pool = if prev_pool.is_compatible(&cfg.dns.fake_ip) {
+            Some(prev_pool)
+        } else {
+            let _ = cur.dns.save_fake_ip();
+            None
+        };
+        let next_state = RuntimeState::build_with_fake_ip(cfg, reuse_pool)?;
+        next_state.router.set_mode(prev_mode);
+        apply_saved_selections(&next_state.groups, &saved_sel);
+        let _ = next_state.dns.save_fake_ip();
+        let next_dns = Arc::clone(&next_state.dns);
+        self.shared.state.store(Arc::new(next_state));
+        self.shared.dns_slot.store(next_dns);
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.shared.log_bus.publish(
+            "INFO",
+            "geodata",
+            format!(
+                "geodata updated (geoip={}, geosite={})",
+                summary.geoip_updated, summary.geosite_updated
+            ),
+        );
+        Ok(true)
+    }
 }
 
 struct KernelSessionHandler {
-    kernel: Arc<NebulaKernel>,
+    shared: Arc<SharedRuntime>,
 }
 
 #[async_trait]
 impl SessionHandler for KernelSessionHandler {
-    async fn handle_tcp(&self, stream: ProxyStream, mut meta: SessionMetadata) -> Result<()> {
-        let state = self.kernel.state();
+    async fn handle_tcp_native(
+        &self,
+        stream: tokio::net::TcpStream,
+        mut meta: SessionMetadata,
+    ) -> Result<()> {
+        let state = self.shared.state.load_full();
         if state.config.kernel.max_connections > 0
-            && self.kernel.tracker.stats_ref().active_connections()
+            && self.shared.tracker.stats_ref().active_connections()
+                >= state.config.kernel.max_connections as u64
+        {
+            return Err(NebulaError::Protocol("max_connections reached".into()));
+        }
+
+        // If sniffing is required, fall back seamlessly to the general PeekStream path.
+        if state
+            .sniffer
+            .should_sniff_for(&meta, state.router.needs_sniff())
+        {
+            return self.handle_tcp(Box::new(stream), meta).await;
+        }
+
+        if let Some(ip) = meta.dst.as_ip()
+            && let Some(dom) = state.dns.lookup_fake_ip(ip)
+        {
+            meta.fake_ip = Some(ip);
+            meta.fake_ip_domain = Some(dom);
+        }
+        if state
+            .router
+            .needs_process(state.config.kernel.find_process_mode)
+        {
+            meta.process = lookup_process(
+                Network::Tcp,
+                meta.src_addr,
+                state.config.kernel.find_process_mode,
+            );
+        }
+
+        let dns_ref: &dyn DnsResolver = state.dns.as_ref();
+        let decision = state.router.match_session(&meta, Some(dns_ref)).await?;
+        if let Some(ip) = decision.resolved_ips.first() {
+            meta.resolved_ip = Some(*ip);
+        }
+        meta.resolved_ips = decision.resolved_ips;
+        meta.matched_rule = Some(decision.matched_rule_desc);
+        let outbound = state.resolve_action_outbound(&decision.action)?;
+        meta.outbound_chain = if state.groups.is_empty() {
+            vec![outbound.tag().to_string()]
+        } else {
+            resolve_outbound_chain(outbound.tag(), &state.groups)
+        };
+
+        let dial_target = meta.effective_target();
+        let tracked = self.shared.tracker.track(meta);
+        self.shared.log_bus.publish_lazy("INFO", "router", || {
+            format!(
+                "TCP {} -> {} via {}",
+                dial_target,
+                decision.action,
+                outbound.tag()
+            )
+        });
+        let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
+
+        if let Some(res) = outbound
+            .dial_tcp_native(&dial_target, &tracked.metadata)
+            .await
+        {
+            let upstream = res?;
+            return copy_bidirectional_tcp(
+                stream,
+                upstream,
+                idle,
+                &tracked.upload_bytes,
+                &tracked.download_bytes,
+                Some(self.shared.tracker.stats_ref()),
+                tracked.wait_cancelled(),
+            )
+            .await
+            .map(|_| ());
+        }
+
+        let upstream = outbound.dial_tcp(&dial_target, &tracked.metadata).await?;
+        copy_bidirectional_refs(
+            stream,
+            upstream,
+            idle,
+            &tracked.upload_bytes,
+            &tracked.download_bytes,
+            Some(self.shared.tracker.stats_ref()),
+            tracked.wait_cancelled(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn handle_tcp(&self, stream: ProxyStream, mut meta: SessionMetadata) -> Result<()> {
+        let state = self.shared.state.load_full();
+        if state.config.kernel.max_connections > 0
+            && self.shared.tracker.stats_ref().active_connections()
                 >= state.config.kernel.max_connections as u64
         {
             return Err(NebulaError::Protocol("max_connections reached".into()));
@@ -637,8 +778,8 @@ impl SessionHandler for KernelSessionHandler {
             "routing TCP session"
         );
 
-        let tracked = self.kernel.tracker.track(meta);
-        self.kernel.log_bus.publish_lazy("INFO", "router", || {
+        let tracked = self.shared.tracker.track(meta);
+        self.shared.log_bus.publish_lazy("INFO", "router", || {
             format!(
                 "TCP {} -> {} via {}",
                 dial_target,
@@ -656,7 +797,7 @@ impl SessionHandler for KernelSessionHandler {
                 idle,
                 &tracked.upload_bytes,
                 &tracked.download_bytes,
-                Some(self.kernel.tracker.stats_ref()),
+                Some(self.shared.tracker.stats_ref()),
                 tracked.wait_cancelled(),
             )
             .await
@@ -668,7 +809,7 @@ impl SessionHandler for KernelSessionHandler {
                 idle,
                 &tracked.upload_bytes,
                 &tracked.download_bytes,
-                Some(self.kernel.tracker.stats_ref()),
+                Some(self.shared.tracker.stats_ref()),
                 tracked.wait_cancelled(),
             )
             .await
@@ -683,9 +824,9 @@ impl SessionHandler for KernelSessionHandler {
         client: Box<dyn PacketConn>,
         mut meta: SessionMetadata,
     ) -> Result<()> {
-        let state = self.kernel.state();
+        let state = self.shared.state.load_full();
         if state.config.kernel.max_connections > 0
-            && self.kernel.tracker.stats_ref().active_connections()
+            && self.shared.tracker.stats_ref().active_connections()
                 >= state.config.kernel.max_connections as u64
         {
             return Err(NebulaError::Protocol("max_connections reached".into()));
@@ -728,7 +869,7 @@ impl SessionHandler for KernelSessionHandler {
             resolve_outbound_chain(outbound.tag(), &state.groups)
         };
 
-        let tracked = self.kernel.tracker.track(meta);
+        let tracked = self.shared.tracker.track(meta);
         let mut fwd_pkt = first_pkt;
         fwd_pkt.dst = tracked.metadata.effective_target();
         let remote = outbound.dial_udp(&fwd_pkt.dst, &tracked.metadata).await?;
@@ -739,7 +880,7 @@ impl SessionHandler for KernelSessionHandler {
             .fetch_add(first_len, std::sync::atomic::Ordering::Relaxed);
 
         let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
-        let stats = self.kernel.tracker.stats_ref();
+        let stats = self.shared.tracker.stats_ref();
         stats.add_upload(first_len);
         let cancel_fut = tracked.wait_cancelled();
         tokio::pin!(cancel_fut);
@@ -794,11 +935,11 @@ impl SessionHandler for KernelSessionHandler {
 impl ControlPlane for NebulaKernel {
     fn info(&self) -> KernelInfo {
         let state = self.state();
-        let snap = self.tracker.stats().snapshot();
+        let snap = self.shared.tracker.stats().snapshot();
         KernelInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             mode: state.router.mode(),
-            uptime_secs: self.started_at.elapsed().as_secs(),
+            uptime_secs: self.shared.started_at.elapsed().as_secs(),
             active_connections: snap.active_connections,
             upload_total: snap.upload_total,
             download_total: snap.download_total,
@@ -860,7 +1001,7 @@ impl ControlPlane for NebulaKernel {
             let map = collect_selections(&state.groups);
             let _ = save_selections(sel_path, &map);
         }
-        self.log_bus.publish(
+        self.shared.log_bus.publish(
             "INFO",
             "group",
             format!("group '{name}' selected '{member}'"),
@@ -887,15 +1028,15 @@ impl ControlPlane for NebulaKernel {
     }
 
     fn list_connections(&self) -> Vec<ConnectionSnapshot> {
-        self.tracker.snapshot_all()
+        self.shared.tracker.snapshot_all()
     }
 
     fn close_connection(&self, id: ConnId) -> bool {
-        self.tracker.close(id)
+        self.shared.tracker.close(id)
     }
 
     fn close_all_connections(&self) -> usize {
-        self.tracker.close_all()
+        self.shared.tracker.close_all()
     }
 
     fn list_rules(&self) -> Vec<RuleSummary> {
@@ -932,17 +1073,20 @@ impl ControlPlane for NebulaKernel {
 
     fn dns_flush(&self) {
         self.state().dns.flush_cache();
-        self.log_bus.publish("INFO", "dns", "cache flushed");
+        self.shared.log_bus.publish("INFO", "dns", "cache flushed");
     }
 
     fn dns_flush_fakeip(&self) {
         self.state().dns.flush_fake_ip();
-        self.log_bus.publish("INFO", "dns", "fake-ip pool flushed");
+        self.shared
+            .log_bus
+            .publish("INFO", "dns", "fake-ip pool flushed");
     }
 
     fn set_mode(&self, mode: KernelMode) {
         self.state().router.set_mode(mode);
-        self.log_bus
+        self.shared
+            .log_bus
             .publish("INFO", "router", format!("mode switched to {mode:?}"));
     }
 
@@ -967,7 +1111,7 @@ impl ControlPlane for NebulaKernel {
 
     fn list_providers(&self) -> Vec<ProviderInfo> {
         let cfg = &self.state().config;
-        let stats = self.provider_stats.read();
+        let stats = self.shared.provider_stats.read();
         let mut out = Vec::new();
         for p in &cfg.providers.proxies {
             let (count, ts) = stats.get(&p.tag).copied().unwrap_or((0, 0));
@@ -994,7 +1138,7 @@ impl ControlPlane for NebulaKernel {
 
     fn memory_info(&self) -> MemoryInfo {
         let rss_bytes = read_linux_rss_bytes();
-        let active = self.tracker.stats_ref().active_connections() as usize;
+        let active = self.shared.tracker.stats_ref().active_connections() as usize;
         MemoryInfo {
             rss_bytes,
             active_connections: active,
@@ -1002,7 +1146,7 @@ impl ControlPlane for NebulaKernel {
     }
 
     async fn refresh_providers(&self) -> Result<serde_json::Value> {
-        let start_epoch = self.reload_epoch.load(Ordering::Acquire);
+        let start_gen = self.shared.generation.load(Ordering::Acquire);
         let prev = self.state();
         let cur_cfg = prev.config.clone();
         let prev_mode = prev.router.mode();
@@ -1018,14 +1162,15 @@ impl ControlPlane for NebulaKernel {
                     let tags: Vec<String> = list.iter().map(|o| o.tag.clone()).collect();
                     let cnt = tags.len();
                     proxy_loaded += cnt;
-                    self.provider_stats
+                    self.shared
+                        .provider_stats
                         .write()
                         .insert(prov.tag.clone(), (cnt, now_unix));
                     provider_members.insert(prov.tag.clone(), tags);
                     extra_outbounds.extend(list);
                 }
                 Err(e) => {
-                    self.log_bus.publish(
+                    self.shared.log_bus.publish(
                         "WARN",
                         "provider",
                         format!("proxy provider '{}' failed: {e}", prov.tag),
@@ -1055,13 +1200,14 @@ impl ControlPlane for NebulaKernel {
             match load_rule_provider(prov).await {
                 Ok(compiled) => {
                     rule_sets.insert(prov.tag.clone(), Arc::new(compiled));
-                    self.provider_stats
+                    self.shared
+                        .provider_stats
                         .write()
                         .insert(prov.tag.clone(), (1, now_unix));
                     rules_loaded += 1;
                 }
                 Err(e) => {
-                    self.log_bus.publish(
+                    self.shared.log_bus.publish(
                         "WARN",
                         "provider",
                         format!("rule provider '{}' failed: {e}", prov.tag),
@@ -1070,8 +1216,10 @@ impl ControlPlane for NebulaKernel {
             }
         }
 
-        let _guard = self.state_lock.lock();
-        if self.reload_epoch.load(Ordering::Acquire) != start_epoch {
+        let _guard = self.shared.update_lock.lock();
+        if self.shared.generation.load(Ordering::Acquire) != start_gen
+            || !Arc::ptr_eq(&prev, &self.state())
+        {
             return Ok(serde_json::json!({
                 "refreshed": false,
                 "reason": "superseded_by_reload",
@@ -1122,9 +1270,10 @@ impl ControlPlane for NebulaKernel {
             outbounds,
             groups,
         };
-        self.state.store(Arc::new(next));
-        self.dns_slot.store(next_dns);
-        self.log_bus.publish(
+        self.shared.state.store(Arc::new(next));
+        self.shared.dns_slot.store(next_dns);
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.shared.log_bus.publish(
             "INFO",
             "provider",
             format!("providers refreshed (proxies={proxy_loaded}, rules={rules_loaded})"),
@@ -1138,8 +1287,9 @@ impl ControlPlane for NebulaKernel {
     }
 
     async fn update_geodata(&self) -> Result<serde_json::Value> {
+        let start_gen = self.shared.generation.load(Ordering::Acquire);
         let prev = self.state();
-        let mut cfg = prev.config.clone();
+        let cfg = prev.config.clone();
         let geo_dir = cfg
             .kernel
             .geodata_dir
@@ -1147,44 +1297,24 @@ impl ControlPlane for NebulaKernel {
             .unwrap_or_else(|| std::path::PathBuf::from("geodata"));
         let summary = nebula_provider::update_geodata(&geo_dir, &cfg.kernel.geodata).await?;
         if summary.geoip_updated || summary.geosite_updated {
-            let _guard = self.state_lock.lock();
-            let prev = self.state();
-            let prev_mode = prev.router.mode();
-            let saved_sel = collect_selections(&prev.groups);
-            cfg.kernel.geodata_dir = Some(geo_dir);
-            let prev_pool = prev.dns.fake_ip_pool();
-            let reuse_pool = if prev_pool.is_compatible(&cfg.dns.fake_ip) {
-                Some(prev_pool)
-            } else {
-                let _ = prev.dns.save_fake_ip();
-                None
-            };
-            let next_state = RuntimeState::build_with_fake_ip(cfg, reuse_pool)?;
-            next_state.router.set_mode(prev_mode);
-            apply_saved_selections(&next_state.groups, &saved_sel);
-            let _ = next_state.dns.save_fake_ip();
-            let next_dns = Arc::clone(&next_state.dns);
-            self.state.store(Arc::new(next_state));
-            self.dns_slot.store(next_dns);
-            self.reload_epoch.fetch_add(1, Ordering::AcqRel);
-            self.log_bus.publish(
-                "INFO",
-                "geodata",
-                format!(
-                    "geodata updated (geoip={}, geosite={})",
-                    summary.geoip_updated, summary.geosite_updated
-                ),
-            );
+            let applied = self.apply_geodata_if_current(start_gen, &prev, geo_dir, &summary)?;
+            if !applied {
+                return Ok(serde_json::json!({
+                    "applied": false,
+                    "reason": "superseded_by_reload",
+                    "summary": summary,
+                }));
+            }
         }
         Ok(serde_json::to_value(summary).unwrap_or(serde_json::Value::Null))
     }
 
     fn tracker(&self) -> Arc<ConnTracker> {
-        Arc::clone(&self.tracker)
+        Arc::clone(&self.shared.tracker)
     }
 
     fn subscribe_logs(&self) -> broadcast::Receiver<LogEntry> {
-        self.log_bus.subscribe()
+        self.shared.log_bus.subscribe()
     }
 }
 
@@ -1257,7 +1387,7 @@ mod tests {
             .push(nebula_config::parse_shorthand_rule("match_all -> reject").unwrap());
         let kernel = NebulaKernel::start(cfg).await.unwrap();
         let handler = KernelSessionHandler {
-            kernel: kernel.clone(),
+            shared: Arc::clone(&kernel.shared),
         };
         let src = "127.0.0.1:17000".parse().unwrap();
         let dst: TargetAddr = "127.0.0.1:17001".parse().unwrap();
@@ -1277,7 +1407,7 @@ mod tests {
                 matches!(result, Err(NebulaError::Rejected(_))),
                 "{result:?}"
             );
-            assert_eq!(kernel.tracker.active_count(), 0);
+            assert_eq!(kernel.shared.tracker.active_count(), 0);
         }
         kernel.shutdown();
     }
@@ -1490,11 +1620,56 @@ members = ["direct"]
             outbounds: Arc::clone(&before.outbounds),
             groups: before.groups.clone(),
         };
-        kernel.state.store(Arc::new(bad_state));
+        kernel.shared.state.store(Arc::new(bad_state));
         let cur = kernel.state();
         assert!(kernel.refresh_providers().await.is_err());
         assert!(Arc::ptr_eq(&cur, &kernel.state()));
         assert!(Arc::ptr_eq(&before_dns, &kernel.state().dns));
+        kernel.shutdown();
+    }
+
+    #[tokio::test]
+    async fn shared_runtime_prevents_api_reload_and_geodata_overwrite() {
+        let mut cfg = NebulaConfig::default();
+        cfg.api.enabled = false;
+        cfg.dns.enabled = false;
+        cfg.kernel.idle_timeout_secs = 300;
+        let kernel = NebulaKernel::start(cfg.clone()).await.unwrap();
+        // Separate handle simulating the Control API clone sharing the exact same SharedRuntime.
+        let api_handle = NebulaKernel {
+            shared: Arc::clone(&kernel.shared),
+            bound: BoundAddresses::default(),
+        };
+
+        let start_gen = kernel.shared.generation.load(Ordering::Acquire);
+        let prev_snap = kernel.state();
+
+        let mut new_cfg = cfg.clone();
+        new_cfg.kernel.idle_timeout_secs = 777;
+        api_handle.reload(new_cfg).unwrap();
+        assert_eq!(kernel.state().config.kernel.idle_timeout_secs, 777);
+
+        let dummy_summary = nebula_provider::GeoUpdateSummary {
+            dir: String::new(),
+            geoip_updated: true,
+            geoip_bytes: 1,
+            geosite_updated: false,
+            geosite_bytes: 0,
+        };
+        let applied = kernel
+            .apply_geodata_if_current(
+                start_gen,
+                &prev_snap,
+                std::path::PathBuf::from("geodata"),
+                &dummy_summary,
+            )
+            .unwrap();
+        assert!(
+            !applied,
+            "stale geodata snapshot must not overwrite newer API reload"
+        );
+        assert_eq!(kernel.state().config.kernel.idle_timeout_secs, 777);
+
         kernel.shutdown();
     }
 }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::budget::ScopedByteBudget;
+use super::budget::{BudgetDirection, ScopedByteBudget};
 
 /// RAII handle representing `bytes` currently reserved from a [`ScopedByteBudget`].
 ///
@@ -10,13 +10,20 @@ use super::budget::ScopedByteBudget;
 /// (including on task cancellation, I/O error, or abrupt disconnect).
 pub struct ByteLease {
     budget: Arc<ScopedByteBudget>,
+    dir: BudgetDirection,
     bytes: usize,
 }
 
 impl ByteLease {
     #[inline]
-    pub(crate) fn new(budget: Arc<ScopedByteBudget>, bytes: usize) -> Self {
-        Self { budget, bytes }
+    pub(crate) fn new(budget: Arc<ScopedByteBudget>, dir: BudgetDirection, bytes: usize) -> Self {
+        Self { budget, dir, bytes }
+    }
+
+    /// Returns the direction credited when this lease releases quota.
+    #[inline]
+    pub fn direction(&self) -> BudgetDirection {
+        self.dir
     }
 
     /// Returns the number of bytes currently held by this lease.
@@ -31,13 +38,13 @@ impl ByteLease {
         self.bytes == 0
     }
 
-    /// Immediately releases up to `n` bytes back to the owning budgets and wakes waiters.
+    /// Immediately releases up to `n` bytes back to the owning budgets and wakes fair waiters.
     #[inline]
     pub fn release(&mut self, n: usize) {
         let drop_n = n.min(self.bytes);
         if drop_n > 0 {
             self.bytes -= drop_n;
-            self.budget.release(drop_n);
+            self.budget.release(self.dir, drop_n);
         }
     }
 
@@ -48,16 +55,18 @@ impl ByteLease {
         self.bytes -= take;
         Self {
             budget: Arc::clone(&self.budget),
+            dir: self.dir,
             bytes: take,
         }
     }
 
     /// Transfers `other`'s reserved bytes into `self` with zero atomic traffic.
     ///
-    /// Panics if `other` belongs to a different [`ScopedByteBudget`].
+    /// Panics if `other` belongs to a different [`ScopedByteBudget`] or direction.
     #[inline]
     pub fn merge(&mut self, mut other: Self) {
         debug_assert!(Arc::ptr_eq(&self.budget, &other.budget));
+        debug_assert_eq!(self.dir, other.dir);
         self.bytes += other.bytes;
         other.bytes = 0;
     }
@@ -68,7 +77,7 @@ impl Drop for ByteLease {
         let rem = self.bytes;
         if rem > 0 {
             self.bytes = 0;
-            self.budget.release(rem);
+            self.budget.release(self.dir, rem);
         }
     }
 }

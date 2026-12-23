@@ -1,21 +1,41 @@
-//! Strict hierarchical global + per-connection byte budgets with race-free mirroring.
+//! Directional strict byte budgets with guaranteed RX/TX floors and fair FIFO wakeups.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use tokio::sync::Notify;
-use tokio::sync::futures::Notified;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use super::lease::ByteLease;
 use super::metrics::update_peak;
+
+/// Traffic direction tracked separately inside a [`ByteBudget`] / [`ScopedByteBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetDirection {
+    /// Client -> handler receive direction.
+    Rx,
+    /// Handler -> client transmit direction.
+    Tx,
+}
+
+impl BudgetDirection {
+    #[inline]
+    pub(crate) const fn opposite(self) -> Self {
+        match self {
+            Self::Rx => Self::Tx,
+            Self::Tx => Self::Rx,
+        }
+    }
+}
 
 /// Outcome of attempting to reserve bytes from a [`ScopedByteBudget`].
 pub enum ReserveOutcome {
     /// Reserved `1..=want` bytes strictly within both per-connection and global limits.
     Reserved(ByteLease),
-    /// Per-connection byte budget is currently full.
+    /// Per-connection directional or total byte budget is currently full.
     ConnFull,
-    /// Global byte budget is currently full.
+    /// Global directional or total byte budget is currently full.
     GlobalFull,
 }
 
@@ -25,40 +45,229 @@ pub enum ReserveOutcome {
 pub trait ByteBudgetObserver: Send + Sync {
     /// Called immediately after `bytes` are committed against both connection and global limits.
     fn on_reserve(&self, bytes: usize);
-    /// Called immediately before `bytes` are returned to internal counters, followed by wakeup.
+    /// Called immediately before `bytes` are returned to internal counters.
     fn on_release(&self, bytes: usize);
-    /// Called after bytes are returned and internal counters are updated to wake paused consumers.
-    fn on_released_wake(&self) {}
+    /// Called after bytes are returned and internal counters are updated to wake paused RX flows.
+    fn on_released_wake(&self, _dir: BudgetDirection) {}
 }
 
-/// Process- or subsystem-wide strict byte budget shared across multiple connections.
+struct WaitEntry {
+    id: u64,
+    wanted: usize,
+    waker: Waker,
+}
+
+#[derive(Default)]
+struct FairWaitQueue {
+    count: AtomicUsize,
+    next_id: AtomicU64,
+    entries: Mutex<VecDeque<WaitEntry>>,
+}
+
+impl FairWaitQueue {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    #[inline]
+    fn has_waiters(&self) -> bool {
+        self.count.load(Ordering::SeqCst) > 0
+    }
+
+    fn register_or_poll(
+        &self,
+        existing_id: &mut Option<u64>,
+        wanted: usize,
+        waker: &Waker,
+    ) -> bool {
+        let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = *existing_id {
+            if let Some(entry) = q.iter_mut().find(|e| e.id == id) {
+                if !entry.waker.will_wake(waker) {
+                    entry.waker.clone_from(waker);
+                }
+                return false;
+            }
+            // Already popped & woken by releaser.
+            *existing_id = None;
+            return true;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        q.push_back(WaitEntry {
+            id,
+            wanted,
+            waker: waker.clone(),
+        });
+        self.count.fetch_add(1, Ordering::SeqCst);
+        *existing_id = Some(id);
+        false
+    }
+
+    fn cancel(&self, existing_id: &mut Option<u64>) {
+        let Some(id) = existing_id.take() else {
+            return;
+        };
+        let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = q.iter().position(|e| e.id == id) {
+            q.remove(pos);
+            self.count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Wakes only enough FIFO waiters to consume `avail` bytes (always at least one if `avail > 0`).
+    fn wake_up_to(&self, avail: usize) {
+        if avail == 0 || !self.has_waiters() {
+            return;
+        }
+        let mut to_wake = Vec::new();
+        {
+            let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rem = avail;
+            while let Some(front) = q.front() {
+                if to_wake.is_empty() || front.wanted <= rem {
+                    let entry = q.pop_front().unwrap();
+                    self.count.fetch_sub(1, Ordering::SeqCst);
+                    rem = rem.saturating_sub(entry.wanted);
+                    to_wake.push(entry.waker);
+                    if rem == 0 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        for w in to_wake {
+            w.wake();
+        }
+    }
+}
+
+#[inline]
+fn pack_used(rx: u32, tx: u32) -> u64 {
+    (u64::from(rx) << 32) | u64::from(tx)
+}
+
+#[inline]
+fn unpack_used(packed: u64) -> (usize, usize) {
+    ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize)
+}
+
+#[inline]
+fn compute_floor(limit: usize) -> usize {
+    if limit <= 1 { 0 } else { (limit / 4).max(1) }
+}
+
+#[inline]
+fn available_in_packed(limit: usize, floor: usize, packed: u64, dir: BudgetDirection) -> usize {
+    let (rx, tx) = unpack_used(packed);
+    let total_avail = limit.saturating_sub(rx.saturating_add(tx));
+    let dir_cap = limit.saturating_sub(floor);
+    let dir_used = match dir {
+        BudgetDirection::Rx => rx,
+        BudgetDirection::Tx => tx,
+    };
+    total_avail.min(dir_cap.saturating_sub(dir_used))
+}
+
+#[inline]
+fn add_packed(packed: u64, dir: BudgetDirection, delta: usize) -> u64 {
+    let (rx, tx) = unpack_used(packed);
+    match dir {
+        BudgetDirection::Rx => pack_used((rx + delta) as u32, tx as u32),
+        BudgetDirection::Tx => pack_used(rx as u32, (tx + delta) as u32),
+    }
+}
+
+#[inline]
+fn sub_packed(packed: u64, dir: BudgetDirection, delta: usize) -> u64 {
+    let (rx, tx) = unpack_used(packed);
+    match dir {
+        BudgetDirection::Rx => pack_used(rx.saturating_sub(delta) as u32, tx as u32),
+        BudgetDirection::Tx => pack_used(rx as u32, tx.saturating_sub(delta) as u32),
+    }
+}
+
+#[inline]
+fn cas_reserve_packed(
+    word: &AtomicU64,
+    limit: usize,
+    floor: usize,
+    dir: BudgetDirection,
+    want: usize,
+) -> usize {
+    if want == 0 {
+        return 0;
+    }
+    let mut cur = word.load(Ordering::Acquire);
+    loop {
+        let avail = available_in_packed(limit, floor, cur, dir);
+        if avail == 0 {
+            return 0;
+        }
+        let take = want.min(avail);
+        let next = add_packed(cur, dir, take);
+        match word.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(_) => return take,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn atomic_sub_packed(word: &AtomicU64, dir: BudgetDirection, delta: usize) -> u64 {
+    let mut cur = word.load(Ordering::Acquire);
+    loop {
+        let next = sub_packed(cur, dir, delta);
+        match word.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Process- or subsystem-wide strict byte budget with guaranteed RX/TX floors
+/// (25% RX floor, 25% TX floor, 50% shared elastic pool) and fair FIFO wakeups.
 pub struct ByteBudget {
     limit: usize,
-    used: AtomicUsize,
+    floor: usize,
+    /// Packed `(rx_used: u32, tx_used: u32)`.
+    used: AtomicU64,
     peak: AtomicUsize,
-    notify: Notify,
+    rx_waiters: FairWaitQueue,
+    tx_waiters: FairWaitQueue,
     observer: Option<Arc<dyn ByteBudgetObserver>>,
 }
 
 impl ByteBudget {
     /// Creates a new global byte budget enforcing `limit` bytes.
     pub fn new(limit: usize) -> Arc<Self> {
+        let clamped = limit.min(u32::MAX as usize);
         Arc::new(Self {
-            limit,
-            used: AtomicUsize::new(0),
+            limit: clamped,
+            floor: compute_floor(clamped),
+            used: AtomicU64::new(0),
             peak: AtomicUsize::new(0),
-            notify: Notify::new(),
+            rx_waiters: FairWaitQueue::new(),
+            tx_waiters: FairWaitQueue::new(),
             observer: None,
         })
     }
 
     /// Creates a global byte budget with a [`ByteBudgetObserver`] enforcing race-free mirroring.
     pub fn with_observer(limit: usize, observer: Arc<dyn ByteBudgetObserver>) -> Arc<Self> {
+        let clamped = limit.min(u32::MAX as usize);
         Arc::new(Self {
-            limit,
-            used: AtomicUsize::new(0),
+            limit: clamped,
+            floor: compute_floor(clamped),
+            used: AtomicU64::new(0),
             peak: AtomicUsize::new(0),
-            notify: Notify::new(),
+            rx_waiters: FairWaitQueue::new(),
+            tx_waiters: FairWaitQueue::new(),
             observer: Some(observer),
         })
     }
@@ -69,72 +278,77 @@ impl ByteBudget {
         self.limit
     }
 
-    /// Returns currently reserved bytes.
+    /// Returns total currently reserved bytes (RX + TX).
     #[inline]
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
+        let (rx, tx) = unpack_used(self.used.load(Ordering::Acquire));
+        rx + tx
     }
 
-    /// Returns peak simultaneously reserved bytes.
+    /// Returns peak simultaneously reserved bytes (RX + TX).
     #[inline]
     pub fn peak(&self) -> usize {
         self.peak.load(Ordering::Relaxed)
     }
 
-    /// Returns currently available bytes.
+    /// Returns currently available bytes for `dir` respecting the opposite direction's floor.
+    #[inline]
+    pub fn available_for(&self, dir: BudgetDirection) -> usize {
+        available_in_packed(
+            self.limit,
+            self.floor,
+            self.used.load(Ordering::SeqCst),
+            dir,
+        )
+    }
+
+    /// Returns currently available bytes for RX.
     #[inline]
     pub fn available(&self) -> usize {
-        self.limit.saturating_sub(self.used.load(Ordering::Acquire))
+        self.available_for(BudgetDirection::Rx)
+    }
+
+    #[inline]
+    fn waiters(&self, dir: BudgetDirection) -> &FairWaitQueue {
+        match dir {
+            BudgetDirection::Rx => &self.rx_waiters,
+            BudgetDirection::Tx => &self.tx_waiters,
+        }
     }
 
     /// Creates a per-connection [`ScopedByteBudget`] bounded by both `conn_limit` and `self.limit`.
     pub fn scope(self: &Arc<Self>, conn_limit: usize) -> Arc<ScopedByteBudget> {
+        let clamped = conn_limit.min(u32::MAX as usize);
         Arc::new(ScopedByteBudget {
             global: Arc::clone(self),
-            conn_limit,
-            conn_used: AtomicUsize::new(0),
-            conn_notify: Notify::new(),
+            conn_limit: clamped,
+            conn_floor: compute_floor(clamped),
+            conn_used: AtomicU64::new(0),
+            rx_waiters: FairWaitQueue::new(),
+            tx_waiters: FairWaitQueue::new(),
         })
     }
 
     #[inline]
-    fn try_reserve_up_to(&self, want: usize) -> usize {
-        if want == 0 {
-            return 0;
+    fn try_reserve_up_to(&self, dir: BudgetDirection, want: usize) -> usize {
+        let take = cas_reserve_packed(&self.used, self.limit, self.floor, dir, want);
+        if take > 0 {
+            let (rx, tx) = unpack_used(self.used.load(Ordering::Relaxed));
+            update_peak(&self.peak, rx + tx);
         }
-        let mut cur = self.used.load(Ordering::Acquire);
-        loop {
-            let avail = self.limit.saturating_sub(cur);
-            if avail == 0 {
-                return 0;
-            }
-            let take = want.min(avail);
-            let next = cur + take;
-            match self
-                .used
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    update_peak(&self.peak, next);
-                    return take;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    #[inline]
-    pub fn wait_global(&self) -> Notified<'_> {
-        self.notify.notified()
+        take
     }
 }
 
-/// Per-connection byte budget coupled to a parent global [`ByteBudget`].
+/// Per-connection directional byte budget coupled to a parent global [`ByteBudget`].
 pub struct ScopedByteBudget {
     global: Arc<ByteBudget>,
     conn_limit: usize,
-    conn_used: AtomicUsize,
-    conn_notify: Notify,
+    conn_floor: usize,
+    /// Packed `(rx_used: u32, tx_used: u32)`.
+    conn_used: AtomicU64,
+    rx_waiters: FairWaitQueue,
+    tx_waiters: FairWaitQueue,
 }
 
 impl ScopedByteBudget {
@@ -144,59 +358,68 @@ impl ScopedByteBudget {
         self.conn_limit
     }
 
-    /// Returns bytes currently reserved by this connection.
+    /// Returns total bytes currently reserved by this connection (RX + TX).
     #[inline]
     pub fn conn_used(&self) -> usize {
-        self.conn_used.load(Ordering::Acquire)
+        let (rx, tx) = unpack_used(self.conn_used.load(Ordering::Acquire));
+        rx + tx
     }
 
-    /// Returns currently available bytes under the tighter of connection and global limits.
+    /// Returns currently available bytes for `dir` under both connection and global limits.
+    #[inline]
+    pub fn available_for(&self, dir: BudgetDirection) -> usize {
+        let conn_avail = available_in_packed(
+            self.conn_limit,
+            self.conn_floor,
+            self.conn_used.load(Ordering::SeqCst),
+            dir,
+        );
+        conn_avail.min(self.global.available_for(dir))
+    }
+
+    /// Returns currently available bytes for RX under both connection and global limits.
     #[inline]
     pub fn available(&self) -> usize {
-        let conn_avail = self
-            .conn_limit
-            .saturating_sub(self.conn_used.load(Ordering::Acquire));
-        conn_avail.min(self.global.available())
+        self.available_for(BudgetDirection::Rx)
     }
 
-    /// Returns currently available bytes in the parent global budget.
+    /// Returns currently available bytes in the parent global budget for `dir`.
     #[inline]
-    pub fn global_available(&self) -> usize {
-        self.global.available()
+    pub fn global_available_for(&self, dir: BudgetDirection) -> usize {
+        self.global.available_for(dir)
+    }
+
+    #[inline]
+    fn waiters(&self, dir: BudgetDirection) -> &FairWaitQueue {
+        match dir {
+            BudgetDirection::Rx => &self.rx_waiters,
+            BudgetDirection::Tx => &self.tx_waiters,
+        }
     }
 
     /// Atomically reserves between `1` and `want` bytes strictly bounded by both
-    /// the per-connection and global limits.
-    pub fn try_reserve_up_to(self: &Arc<Self>, want: usize) -> ReserveOutcome {
+    /// the per-connection and global directional limits.
+    pub fn try_reserve_up_to_dir(
+        self: &Arc<Self>,
+        dir: BudgetDirection,
+        want: usize,
+    ) -> ReserveOutcome {
         if want == 0 {
-            return ReserveOutcome::Reserved(ByteLease::new(Arc::clone(self), 0));
+            return ReserveOutcome::Reserved(ByteLease::new(Arc::clone(self), dir, 0));
         }
-        let mut conn_cur = self.conn_used.load(Ordering::Acquire);
-        let conn_take = loop {
-            let conn_avail = self.conn_limit.saturating_sub(conn_cur);
-            if conn_avail == 0 {
-                return ReserveOutcome::ConnFull;
-            }
-            let take = want.min(conn_avail);
-            match self.conn_used.compare_exchange_weak(
-                conn_cur,
-                conn_cur + take,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break take,
-                Err(actual) => conn_cur = actual,
-            }
-        };
+        let conn_take =
+            cas_reserve_packed(&self.conn_used, self.conn_limit, self.conn_floor, dir, want);
+        if conn_take == 0 {
+            return ReserveOutcome::ConnFull;
+        }
 
-        let global_take = self.global.try_reserve_up_to(conn_take);
+        let global_take = self.global.try_reserve_up_to(dir, conn_take);
         if global_take == 0 {
-            self.conn_used.fetch_sub(conn_take, Ordering::AcqRel);
+            atomic_sub_packed(&self.conn_used, dir, conn_take);
             return ReserveOutcome::GlobalFull;
         }
         if global_take < conn_take {
-            self.conn_used
-                .fetch_sub(conn_take - global_take, Ordering::AcqRel);
+            atomic_sub_packed(&self.conn_used, dir, conn_take - global_take);
         }
 
         // Observer is notified AFTER both internal reservations succeed so observers
@@ -204,36 +427,142 @@ impl ScopedByteBudget {
         if let Some(obs) = &self.global.observer {
             obs.on_reserve(global_take);
         }
-        ReserveOutcome::Reserved(ByteLease::new(Arc::clone(self), global_take))
+        ReserveOutcome::Reserved(ByteLease::new(Arc::clone(self), dir, global_take))
     }
 
-    /// Returns a future notified when bytes are released on this connection.
+    /// Legacy RX reservation helper preserving compatibility.
     #[inline]
-    pub fn wait_conn(&self) -> Notified<'_> {
-        self.conn_notify.notified()
+    pub fn try_reserve_up_to(self: &Arc<Self>, want: usize) -> ReserveOutcome {
+        self.try_reserve_up_to_dir(BudgetDirection::Rx, want)
     }
 
-    /// Returns a future notified when bytes are released from the parent global budget.
-    #[inline]
-    pub fn wait_global(&self) -> Notified<'_> {
-        self.global.wait_global()
+    /// Returns a cancellation-safe fair FIFO wait future for this connection's budget.
+    pub fn wait_conn(self: &Arc<Self>, dir: BudgetDirection, wanted: usize) -> BudgetWaitFuture {
+        BudgetWaitFuture {
+            budget: Arc::clone(self),
+            dir,
+            is_global: false,
+            wanted,
+            entry_id: None,
+        }
+    }
+
+    /// Returns a cancellation-safe fair FIFO wait future for the parent global budget.
+    pub fn wait_global(self: &Arc<Self>, dir: BudgetDirection, wanted: usize) -> BudgetWaitFuture {
+        BudgetWaitFuture {
+            budget: Arc::clone(self),
+            dir,
+            is_global: true,
+            wanted,
+            entry_id: None,
+        }
     }
 
     #[inline]
-    pub(crate) fn release(&self, bytes: usize) {
+    pub(crate) fn release(&self, dir: BudgetDirection, bytes: usize) {
         if bytes == 0 {
             return;
         }
-        // Observer decremented FIRST, then internal global and conn counters, then notify.
+        // Observer decremented FIRST, then internal global and conn counters, then fair wake.
         if let Some(obs) = &self.global.observer {
             obs.on_release(bytes);
         }
-        self.global.used.fetch_sub(bytes, Ordering::AcqRel);
-        self.conn_used.fetch_sub(bytes, Ordering::AcqRel);
-        self.conn_notify.notify_waiters();
-        self.global.notify.notify_waiters();
-        if let Some(obs) = &self.global.observer {
-            obs.on_released_wake();
+        let global_after = atomic_sub_packed(&self.global.used, dir, bytes);
+        let conn_after = atomic_sub_packed(&self.conn_used, dir, bytes);
+
+        let opp = dir.opposite();
+        if self.waiters(dir).has_waiters() {
+            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, dir).min(
+                available_in_packed(self.global.limit, self.global.floor, global_after, dir),
+            );
+            self.waiters(dir).wake_up_to(avail);
         }
+        if self.waiters(opp).has_waiters() {
+            let avail = available_in_packed(self.conn_limit, self.conn_floor, conn_after, opp).min(
+                available_in_packed(self.global.limit, self.global.floor, global_after, opp),
+            );
+            self.waiters(opp).wake_up_to(avail);
+        }
+        if self.global.waiters(dir).has_waiters() {
+            let avail =
+                available_in_packed(self.global.limit, self.global.floor, global_after, dir);
+            self.global.waiters(dir).wake_up_to(avail);
+        }
+        if self.global.waiters(opp).has_waiters() {
+            let avail =
+                available_in_packed(self.global.limit, self.global.floor, global_after, opp);
+            self.global.waiters(opp).wake_up_to(avail);
+        }
+        if let Some(obs) = &self.global.observer {
+            obs.on_released_wake(dir);
+        }
+    }
+}
+
+/// Cancellation-safe fair FIFO wait future backed by [`ScopedByteBudget`].
+pub struct BudgetWaitFuture {
+    budget: Arc<ScopedByteBudget>,
+    dir: BudgetDirection,
+    is_global: bool,
+    wanted: usize,
+    entry_id: Option<u64>,
+}
+
+impl BudgetWaitFuture {
+    #[inline]
+    fn available(&self) -> usize {
+        if self.is_global {
+            self.budget.global.available_for(self.dir)
+        } else {
+            self.budget.available_for(self.dir)
+        }
+    }
+}
+
+#[inline]
+fn wait_queue_for(
+    budget: &ScopedByteBudget,
+    dir: BudgetDirection,
+    is_global: bool,
+) -> &FairWaitQueue {
+    if is_global {
+        budget.global.waiters(dir)
+    } else {
+        budget.waiters(dir)
+    }
+}
+
+impl Future for BudgetWaitFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let queue = wait_queue_for(&this.budget, this.dir, this.is_global);
+        let avail = if this.is_global {
+            this.budget.global.available_for(this.dir)
+        } else {
+            this.budget.available_for(this.dir)
+        };
+        if avail > 0 {
+            queue.cancel(&mut this.entry_id);
+            return Poll::Ready(());
+        }
+        if queue.register_or_poll(&mut this.entry_id, this.wanted, cx.waker()) {
+            return Poll::Ready(());
+        }
+        // Double-check after registration under SeqCst to eliminate lost wakeups.
+        if this.available() > 0 {
+            let queue = wait_queue_for(&this.budget, this.dir, this.is_global);
+            queue.cancel(&mut this.entry_id);
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for BudgetWaitFuture {
+    fn drop(&mut self) {
+        let queue = wait_queue_for(&self.budget, self.dir, self.is_global);
+        queue.cancel(&mut self.entry_id);
     }
 }

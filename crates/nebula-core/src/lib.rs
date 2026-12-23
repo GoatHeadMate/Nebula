@@ -13,9 +13,9 @@ pub mod udp_pool;
 
 pub use address::{Host, Network, TargetAddr, normalize_domain, normalize_domain_cow};
 pub use buffer::{
-    BufferPoolMetrics, BufferPoolSnapshot, ByteBudget, ByteBudgetObserver, ByteLease, PooledUdpBuf,
-    ReserveOutcome, ScopedByteBudget, ScratchGuard, TieredBufGuard, TieredBufPool,
-    UDP_MAX_PACKET_SIZE, UdpBufPool, UdpMetrics, checkout_scratch,
+    BudgetDirection, BudgetWaitFuture, BufferPoolMetrics, BufferPoolSnapshot, ByteBudget,
+    ByteBudgetObserver, ByteLease, PooledUdpBuf, ReserveOutcome, ScopedByteBudget, ScratchGuard,
+    TieredBufGuard, TieredBufPool, UDP_MAX_PACKET_SIZE, UdpBufPool, UdpMetrics, checkout_scratch,
 };
 pub use error::{NebulaError, Result};
 pub use metadata::{
@@ -23,7 +23,7 @@ pub use metadata::{
 };
 pub use stream::{
     AsyncStream, CountingStream, Packet, PacketConn, ProxyStream, copy_bidirectional_counted,
-    copy_bidirectional_refs,
+    copy_bidirectional_refs, copy_bidirectional_tcp,
 };
 pub use tracker::{
     ConnEvent, ConnTracker, ConnectionSnapshot, TrackedConnection, TrafficSnapshot, TrafficStats,
@@ -472,5 +472,80 @@ mod tests {
         let (pkts, drops, min_u, max_u, jitter_u) = metrics.snapshot();
         assert_eq!((pkts, drops, min_u, max_u), (2, 1, 100, 140));
         assert!(jitter_u > 0);
+    }
+
+    #[tokio::test]
+    async fn directional_budget_floor_and_fair_wait_queue() {
+        let global = ByteBudget::new(100);
+        let scoped = global.scope(100);
+
+        // Saturate RX completely: with 25% TX floor (25 bytes), RX can take at most 75 bytes.
+        let mut rx_lease = match scoped.try_reserve_up_to_dir(BudgetDirection::Rx, 200) {
+            ReserveOutcome::Reserved(l) => l,
+            _ => panic!("expected RX lease"),
+        };
+        assert_eq!(rx_lease.len(), 75);
+        assert!(matches!(
+            scoped.try_reserve_up_to_dir(BudgetDirection::Rx, 1),
+            ReserveOutcome::ConnFull
+        ));
+
+        // TX MUST still be able to reserve its full 25-byte guaranteed floor!
+        let mut tx_lease = match scoped.try_reserve_up_to_dir(BudgetDirection::Tx, 50) {
+            ReserveOutcome::Reserved(l) => l,
+            _ => panic!("expected TX floor lease even when RX saturated"),
+        };
+        assert_eq!(tx_lease.len(), 25);
+        assert_eq!(global.used(), 100);
+        assert!(global.peak() <= 100);
+
+        // Fair FIFO wake: queue 3 TX waiters wanting 10 bytes each, plus cancel waiter 1.
+        let w1_done = Arc::new(AtomicU64::new(0));
+        let w2_done = Arc::new(AtomicU64::new(0));
+        let w3_done = Arc::new(AtomicU64::new(0));
+
+        let s1 = Arc::clone(&scoped);
+        let f1 = tokio::spawn(async move {
+            s1.wait_conn(BudgetDirection::Tx, 10).await;
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let s2 = Arc::clone(&scoped);
+        let d2 = Arc::clone(&w2_done);
+        let f2 = tokio::spawn(async move {
+            s2.wait_conn(BudgetDirection::Tx, 10).await;
+            d2.store(1, Ordering::Release);
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let s3 = Arc::clone(&scoped);
+        let d3 = Arc::clone(&w3_done);
+        let f3 = tokio::spawn(async move {
+            s3.wait_conn(BudgetDirection::Tx, 10).await;
+            d3.store(1, Ordering::Release);
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Cancel head waiter; releasing 10 bytes must wake ONLY w2 (not w3!).
+        f1.abort();
+        let _ = f1.await;
+        tx_lease.release(10);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(w2_done.load(Ordering::Acquire), 1);
+        assert_eq!(
+            w3_done.load(Ordering::Acquire),
+            0,
+            "fair wake must not thundering-herd wake w3 when only 10 bytes freed"
+        );
+        let _ = w1_done;
+
+        // Release remaining bytes: w3 wakes cleanly and used returns to 0.
+        tx_lease.release(15);
+        tokio::time::timeout(Duration::from_secs(1), f3)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = f2.await;
+        rx_lease.release(75);
+        assert_eq!(global.used(), 0);
+        assert!(global.peak() <= 100);
     }
 }

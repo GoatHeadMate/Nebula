@@ -1028,4 +1028,60 @@ mod tests {
         assert_eq!(&*hit1, &[ip]);
         assert!(ttl1 >= 1 && ttl2 >= 1);
     }
+
+    #[tokio::test]
+    async fn tcp_dns_long_connection_picks_up_reloaded_resolver() {
+        use arc_swap::ArcSwap;
+
+        let make_resolver = |ip: Ipv4Addr| {
+            let mut cfg = DnsConfig {
+                enabled: true,
+                ..DnsConfig::default()
+            };
+            cfg.hosts
+                .insert("reload-tcp.test".into(), vec![IpAddr::V4(ip)]);
+            NebulaDnsResolver::with_upstreams(&cfg, Default::default()).unwrap()
+        };
+
+        let slot = Arc::new(ArcSwap::from(make_resolver(Ipv4Addr::new(198, 51, 100, 1))));
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let tcp = TcpListener::bind(udp.local_addr().unwrap()).await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let srv = DnsServer::from_shared(Arc::clone(&slot), addr, true);
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            let _ = srv.serve_sockets(udp, Some(tcp), c2).await;
+        });
+
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let query = make_query("reload-tcp.test", RecordType::A);
+
+        let send_and_read = async |c: &mut tokio::net::TcpStream| -> Ipv4Addr {
+            c.write_all(&(query.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            c.write_all(&query).await.unwrap();
+            let mut len_b = [0u8; 2];
+            c.read_exact(&mut len_b).await.unwrap();
+            let mut resp_b = vec![0u8; u16::from_be_bytes(len_b) as usize];
+            c.read_exact(&mut resp_b).await.unwrap();
+            let msg = Message::from_vec(&resp_b).unwrap();
+            match msg.answers()[0].data() {
+                Some(RData::A(a)) => a.0,
+                other => panic!("unexpected DNS answer: {other:?}"),
+            }
+        };
+
+        let ip1 = send_and_read(&mut conn).await;
+        assert_eq!(ip1, Ipv4Addr::new(198, 51, 100, 1));
+
+        // Reload resolver behind the SAME persistent TCP connection.
+        slot.store(make_resolver(Ipv4Addr::new(198, 51, 100, 2)));
+
+        let ip2 = send_and_read(&mut conn).await;
+        assert_eq!(ip2, Ipv4Addr::new(198, 51, 100, 2));
+
+        cancel.cancel();
+    }
 }
