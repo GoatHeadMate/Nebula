@@ -10,8 +10,8 @@ use nebula_config::{
     FindProcessMode, KernelMode, NebulaConfig, PortSpec, RuleAction, RuleConfig, RuleMatcher,
 };
 use nebula_core::{
-    DnsResolver, NebulaError, Network, ResolveStrategy, Result, SessionMetadata, SniffProtocol,
-    TargetAddr, normalize_domain,
+    DnsResolver, NebulaError, Network, ResolveStrategy, Result, SessionMetadata, SharedStr,
+    SniffProtocol, TargetAddr, normalize_domain,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -46,13 +46,13 @@ pub struct RouteDecision {
     /// Index of the matched rule within its chain, if any.
     pub matched_rule_index: Option<usize>,
     /// Human-readable description of the matched rule.
-    pub matched_rule_desc: String,
+    pub matched_rule_desc: SharedStr,
     /// Clash/Mihomo rule type (e.g. `DOMAIN-SUFFIX`, `IP-CIDR`, `MATCH`).
     #[serde(default)]
-    pub rule_type: String,
+    pub rule_type: SharedStr,
     /// Clash/Mihomo rule payload (e.g. `google.com`).
     #[serde(default)]
-    pub rule_payload: String,
+    pub rule_payload: SharedStr,
     /// Sequence of sub-rule names traversed before terminating.
     pub sub_rule_chain: Vec<String>,
     /// Any IPs resolved lazily during rule evaluation.
@@ -358,11 +358,12 @@ impl DomainRun {
 struct CompiledRule {
     domain_run: Option<Box<DomainRun>>,
     matcher: CompiledMatcher,
-    desc: String,
-    rule_type: &'static str,
-    rule_payload: String,
+    desc: SharedStr,
+    rule_type: SharedStr,
+    rule_payload: SharedStr,
     action: RuleAction,
     no_resolve: bool,
+    needs_ip: bool,
 }
 
 /// Compiled routing table supporting lazy DNS, GeoIP/GeoSite, rule-sets, sub-rules, and tracing.
@@ -573,10 +574,24 @@ impl CompiledRouter {
                 let rule = &current_rules[idx];
                 cursor += 1;
 
-                // Evaluate matcher with true lazy DNS inside composite And/Or/Not rules.
+                // Evaluate matcher synchronously when no DNS lookup can happen (avoids Box::pin).
                 let mut note = None;
-                let matched = self
-                    .eval_matcher_lazy(
+                let matched = if !rule.needs_ip
+                    || inline_ip.is_some()
+                    || !resolved_ips.is_empty()
+                    || rule.no_resolve
+                {
+                    if record_trace && rule.needs_ip && rule.no_resolve && inline_ip.is_none() {
+                        note = Some("skipped DNS (no_resolve)".into());
+                    }
+                    let known_ips: &[IpAddr] = if !resolved_ips.is_empty() {
+                        &resolved_ips
+                    } else {
+                        inline_ip.as_slice()
+                    };
+                    self.eval_matcher(&rule.matcher, query, domain.as_deref(), known_ips)
+                } else {
+                    self.eval_matcher_lazy(
                         &rule.matcher,
                         query,
                         domain.as_deref(),
@@ -587,13 +602,14 @@ impl CompiledRouter {
                         resolver,
                         record_trace.then_some(&mut note),
                     )
-                    .await;
+                    .await
+                };
 
                 if record_trace {
                     trace.push(ExplainStep {
                         chain: current_chain_name.to_owned(),
                         index: idx,
-                        rule: rule.desc.clone(),
+                        rule: rule.desc.to_string(),
                         matched,
                         action: matched.then(|| rule.action.to_string()),
                         note,
@@ -627,7 +643,7 @@ impl CompiledRouter {
                                 action: rule.action.clone(),
                                 matched_rule_index: Some(idx),
                                 matched_rule_desc: rule.desc.clone(),
-                                rule_type: rule.rule_type.to_string(),
+                                rule_type: rule.rule_type.clone(),
                                 rule_payload: rule.rule_payload.clone(),
                                 sub_rule_chain,
                                 resolved_ips,
@@ -653,7 +669,7 @@ impl CompiledRouter {
             matched_rule_index: None,
             matched_rule_desc: "default_fallback".into(),
             rule_type: "MATCH".into(),
-            rule_payload: String::new(),
+            rule_payload: "".into(),
             sub_rule_chain,
             resolved_ips,
             trace,
@@ -800,9 +816,7 @@ impl CompiledRouter {
                     return known_ips.iter().any(|ip| is_lan_ip(*ip));
                 }
                 if let Some(db) = &self.geoip {
-                    known_ips
-                        .iter()
-                        .any(|ip| db.lookup_country(*ip).as_deref() == Some(code.as_str()))
+                    known_ips.iter().any(|ip| db.matches_country(*ip, code))
                 } else {
                     false
                 }
@@ -816,9 +830,7 @@ impl CompiledRouter {
                 }
                 self.geoip
                     .as_ref()
-                    .and_then(|db| db.lookup_country(src))
-                    .as_deref()
-                    == Some(code.as_str())
+                    .is_some_and(|db| db.matches_country(src, code))
             }
             CompiledMatcher::GeoSite(category) => match (domain, &self.geosite) {
                 (Some(dom), Some(db)) => db.matches(category, dom),
@@ -842,13 +854,13 @@ impl CompiledRouter {
             CompiledMatcher::InUser(u) => query.inbound_user == Some(u.as_str()),
             CompiledMatcher::ProcessName(expected) => query
                 .process_name
-                .is_some_and(|p| p.to_ascii_lowercase() == *expected),
+                .is_some_and(|p| p.eq_ignore_ascii_case(expected)),
             CompiledMatcher::ProcessNameRegex(re) => {
                 query.process_name.is_some_and(|p| re.is_match(p))
             }
             CompiledMatcher::ProcessPath(expected) => query
                 .process_path
-                .is_some_and(|p| p.to_ascii_lowercase().contains(expected)),
+                .is_some_and(|p| contains_ignore_ascii_case(p, expected)),
             CompiledMatcher::ProcessPathRegex(re) => {
                 query.process_path.is_some_and(|p| re.is_match(p))
             }
@@ -867,21 +879,36 @@ impl CompiledRouter {
     }
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 fn compile_rule_list(
     rules: &[RuleConfig],
-    _rule_sets: &HashMap<String, Arc<CompiledRuleSet>>,
+    rule_sets: &HashMap<String, Arc<CompiledRuleSet>>,
 ) -> Result<Vec<CompiledRule>> {
     let mut compiled = Vec::with_capacity(rules.len());
     for r in rules {
         let matcher = CompiledMatcher::compile(&r.matcher)?;
+        let needs_ip = matcher.needs_ip(rule_sets);
         let (rule_type, rule_payload) = r.matcher.clash_type_and_payload();
         compiled.push(CompiledRule {
             matcher,
-            desc: r.matcher.to_string(),
-            rule_type,
-            rule_payload,
+            desc: SharedStr::from(r.matcher.to_string()),
+            rule_type: SharedStr::from(rule_type),
+            rule_payload: SharedStr::from(rule_payload),
             action: r.action.clone(),
             no_resolve: r.no_resolve,
+            needs_ip,
             domain_run: None,
         });
     }

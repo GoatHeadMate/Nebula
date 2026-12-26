@@ -110,20 +110,23 @@ impl Outbound for TrojanOutbound {
             ));
         }
         let stream = self.open_request(0x03, dst, meta).await?;
+        let (rd, wr) = tokio::io::split(stream);
         Ok(Box::new(TrojanUdpPacketConn {
-            stream: Mutex::new(stream),
+            reader: Mutex::new(rd),
+            writer: Mutex::new(wr),
         }))
     }
 }
 
 struct TrojanUdpPacketConn {
-    stream: Mutex<ProxyStream>,
+    reader: Mutex<tokio::io::ReadHalf<ProxyStream>>,
+    writer: Mutex<tokio::io::WriteHalf<ProxyStream>>,
 }
 
 #[async_trait]
 impl PacketConn for TrojanUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut s = self.stream.lock().await;
+        let mut s = self.reader.lock().await;
         let src = TargetAddr::decode_socks5(&mut *s).await?;
         let len = s.read_u16().await? as usize;
         let mut crlf = [0u8; 2];
@@ -151,7 +154,7 @@ impl PacketConn for TrojanUdpPacketConn {
         frame.put_slice(b"\r\n");
         frame.put_slice(&packet.payload);
 
-        let mut s = self.stream.lock().await;
+        let mut s = self.writer.lock().await;
         s.write_all(&frame).await?;
         s.flush().await?;
         Ok(())
@@ -162,7 +165,7 @@ impl PacketConn for TrojanUdpPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
-        let mut s = self.stream.lock().await;
+        let mut s = self.writer.lock().await;
         let _ = s.shutdown().await;
         Ok(())
     }

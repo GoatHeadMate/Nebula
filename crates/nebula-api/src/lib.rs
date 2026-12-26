@@ -12,13 +12,20 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
+
+const DEFAULT_API_BODY_LIMIT: usize = 64 * 1024;
+const CONFIG_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_UI_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONCURRENT_STREAMS: usize = 64;
 
 pub use state::{
     ApiState, ControlPlane, GroupInfo, KernelInfo, LogEntry, MemoryInfo, OutboundInfo,
@@ -52,10 +59,31 @@ pub fn build_router_with_options(
     clash_compat: bool,
     external_ui: Option<PathBuf>,
 ) -> Router {
+    build_router_with_shutdown(
+        control,
+        secret,
+        enable_ws,
+        clash_compat,
+        external_ui,
+        CancellationToken::new(),
+    )
+}
+
+/// Builds the Axum router wired to an explicit shutdown [`CancellationToken`] for live streams.
+pub fn build_router_with_shutdown(
+    control: Arc<dyn ControlPlane>,
+    secret: Option<String>,
+    enable_ws: bool,
+    clash_compat: bool,
+    external_ui: Option<PathBuf>,
+    shutdown: CancellationToken,
+) -> Router {
     let state = ApiState {
         control,
         secret,
         external_ui: external_ui.clone(),
+        shutdown,
+        stream_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS)),
     };
 
     let mut authed = Router::new()
@@ -63,8 +91,14 @@ pub fn build_router_with_options(
         .route("/v1/mode", put(routes::set_mode))
         .route("/v1/memory", get(routes::get_memory))
         .route("/v1/config", get(routes::get_config))
-        .route("/v1/config/validate", post(routes::validate_config))
-        .route("/v1/config/reload", post(routes::reload_config))
+        .route(
+            "/v1/config/validate",
+            post(routes::validate_config).layer(DefaultBodyLimit::max(CONFIG_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/config/reload",
+            post(routes::reload_config).layer(DefaultBodyLimit::max(CONFIG_BODY_LIMIT)),
+        )
         .route("/v1/outbounds", get(routes::list_outbounds))
         .route("/v1/outbounds/{tag}/test", post(routes::test_outbound))
         .route("/v1/groups", get(routes::list_groups))
@@ -93,7 +127,10 @@ pub fn build_router_with_options(
         authed = authed
             .route("/version", get(clash::version))
             .route("/configs", get(clash::get_configs))
-            .route("/configs", put(clash::put_configs))
+            .route(
+                "/configs",
+                put(clash::put_configs).layer(DefaultBodyLimit::max(CONFIG_BODY_LIMIT)),
+            )
             .route("/configs", patch(clash::patch_configs))
             .route("/configs/geo", post(clash::update_geo))
             .route("/restart", post(clash::restart))
@@ -154,7 +191,10 @@ pub fn build_router_with_options(
             .route("/ui/{*path}", get(serve_ui_asset));
     }
 
-    router.layer(cors).with_state(state)
+    router
+        .layer(DefaultBodyLimit::max(DEFAULT_API_BODY_LIMIT))
+        .layer(cors)
+        .with_state(state)
 }
 
 async fn serve_ui_index(State(state): State<ApiState>) -> Response {
@@ -179,11 +219,35 @@ async fn serve_ui_file(base: Option<&Path>, rel: &str) -> Response {
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let full = base.join(clean);
-    match tokio::fs::read(&full).await {
-        Ok(bytes) => {
-            let mime = guess_mime(&full);
-            (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
+    let Ok(canon_base) = tokio::fs::canonicalize(base).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let full = canon_base.join(clean);
+    let Ok(canon_full) = tokio::fs::canonicalize(&full).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canon_full.starts_with(&canon_base) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(meta) = tokio::fs::metadata(&canon_full).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !meta.is_file() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if meta.len() > MAX_UI_ASSET_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    match tokio::fs::File::open(&canon_full).await {
+        Ok(file) => {
+            let mime = guess_mime(&canon_full);
+            let stream = ReaderStream::new(file);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::CONTENT_LENGTH, meta.len())
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }

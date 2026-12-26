@@ -563,7 +563,18 @@ fn strip_outer_parens(s: &str) -> &str {
     s
 }
 
+const MAX_MATCHER_DEPTH: usize = 32;
+
 fn parse_clash_matcher_expr(expr: &str) -> Result<RuleMatcher> {
+    parse_clash_matcher_expr_depth(expr, 0)
+}
+
+fn parse_clash_matcher_expr_depth(expr: &str, depth: usize) -> Result<RuleMatcher> {
+    if depth > MAX_MATCHER_DEPTH {
+        return Err(NebulaError::Config(format!(
+            "rule matcher nesting exceeds max depth {MAX_MATCHER_DEPTH}"
+        )));
+    }
     let s = strip_outer_parens(expr);
     let (rtype, payload) = s
         .split_once(',')
@@ -587,10 +598,24 @@ fn parse_clash_matcher_expr(expr: &str) -> Result<RuleMatcher> {
     } else {
         payload
     };
-    parse_clash_matcher(&rtype, payload, is_src)
+    parse_clash_matcher_depth(&rtype, payload, is_src, depth)
 }
 
 fn parse_clash_matcher(rtype: &str, payload: &str, is_src: bool) -> Result<RuleMatcher> {
+    parse_clash_matcher_depth(rtype, payload, is_src, 0)
+}
+
+fn parse_clash_matcher_depth(
+    rtype: &str,
+    payload: &str,
+    is_src: bool,
+    depth: usize,
+) -> Result<RuleMatcher> {
+    if depth > MAX_MATCHER_DEPTH {
+        return Err(NebulaError::Config(format!(
+            "rule matcher nesting exceeds max depth {MAX_MATCHER_DEPTH}"
+        )));
+    }
     match rtype {
         "DOMAIN" => Ok(RuleMatcher::Domain(payload.to_string())),
         "DOMAIN-SUFFIX" => Ok(RuleMatcher::DomainSuffix(payload.to_string())),
@@ -659,7 +684,7 @@ fn parse_clash_matcher(rtype: &str, payload: &str, is_src: bool) -> Result<RuleM
             let parts = split_top_level_commas(inner)?;
             let mut items = Vec::with_capacity(parts.len());
             for p in parts {
-                items.push(parse_clash_matcher_expr(p)?);
+                items.push(parse_clash_matcher_expr_depth(p, depth + 1)?);
             }
             Ok(RuleMatcher::And(items))
         }
@@ -668,13 +693,16 @@ fn parse_clash_matcher(rtype: &str, payload: &str, is_src: bool) -> Result<RuleM
             let parts = split_top_level_commas(inner)?;
             let mut items = Vec::with_capacity(parts.len());
             for p in parts {
-                items.push(parse_clash_matcher_expr(p)?);
+                items.push(parse_clash_matcher_expr_depth(p, depth + 1)?);
             }
             Ok(RuleMatcher::Or(items))
         }
         "NOT" => {
             let inner = strip_outer_parens(payload);
-            Ok(RuleMatcher::Not(Box::new(parse_clash_matcher_expr(inner)?)))
+            Ok(RuleMatcher::Not(Box::new(parse_clash_matcher_expr_depth(
+                inner,
+                depth + 1,
+            )?)))
         }
         "MATCH" => Ok(RuleMatcher::MatchAll),
         other => Ok(RuleMatcher::Unsupported(format!("{other},{payload}"))),
@@ -682,6 +710,15 @@ fn parse_clash_matcher(rtype: &str, payload: &str, is_src: bool) -> Result<RuleM
 }
 
 fn parse_matcher_expr(input: &str) -> Result<RuleMatcher> {
+    parse_matcher_expr_depth(input, 0)
+}
+
+fn parse_matcher_expr_depth(input: &str, depth: usize) -> Result<RuleMatcher> {
+    if depth > MAX_MATCHER_DEPTH {
+        return Err(NebulaError::Config(format!(
+            "rule matcher nesting exceeds max depth {MAX_MATCHER_DEPTH}"
+        )));
+    }
     let s = input.trim();
     if s.eq_ignore_ascii_case("match_all") || s.eq_ignore_ascii_case("match") || s == "*" {
         return Ok(RuleMatcher::MatchAll);
@@ -699,14 +736,14 @@ fn parse_matcher_expr(input: &str) -> Result<RuleMatcher> {
                 "and" => {
                     let mut items = Vec::with_capacity(parts.len());
                     for part in parts {
-                        items.push(parse_matcher_expr(part)?);
+                        items.push(parse_matcher_expr_depth(part, depth + 1)?);
                     }
                     Ok(RuleMatcher::And(items))
                 }
                 "or" => {
                     let mut items = Vec::with_capacity(parts.len());
                     for part in parts {
-                        items.push(parse_matcher_expr(part)?);
+                        items.push(parse_matcher_expr_depth(part, depth + 1)?);
                     }
                     Ok(RuleMatcher::Or(items))
                 }
@@ -716,7 +753,10 @@ fn parse_matcher_expr(input: &str) -> Result<RuleMatcher> {
                             "not() expects exactly 1 argument: {s}"
                         )));
                     }
-                    Ok(RuleMatcher::Not(Box::new(parse_matcher_expr(parts[0])?)))
+                    Ok(RuleMatcher::Not(Box::new(parse_matcher_expr_depth(
+                        parts[0],
+                        depth + 1,
+                    )?)))
                 }
                 _ => unreachable!(),
             };

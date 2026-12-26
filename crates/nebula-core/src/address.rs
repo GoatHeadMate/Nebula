@@ -179,9 +179,9 @@ impl TargetAddr {
                         "empty domain in SOCKS5 address".into(),
                     ));
                 }
-                let mut domain_bytes = vec![0u8; len];
-                reader.read_exact(&mut domain_bytes).await?;
-                let domain = String::from_utf8(domain_bytes)
+                let mut domain_bytes = [0u8; 255];
+                reader.read_exact(&mut domain_bytes[..len]).await?;
+                let domain = std::str::from_utf8(&domain_bytes[..len])
                     .map_err(|e| NebulaError::Protocol(format!("invalid UTF-8 domain: {e}")))?;
                 Host::domain(domain)
             }

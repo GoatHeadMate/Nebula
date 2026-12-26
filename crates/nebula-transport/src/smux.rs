@@ -107,6 +107,14 @@ pub struct SmuxSession {
     streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
     alive: Arc<AtomicBool>,
     next_sid: AtomicU32,
+    shutdown: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for SmuxSession {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.shutdown.notify_waiters();
+    }
 }
 
 impl SmuxSession {
@@ -134,76 +142,118 @@ impl SmuxSession {
         let (write_tx, mut write_rx) = mpsc::channel::<SmuxFrame>(512);
         let streams: Arc<Mutex<HashMap<u32, StreamEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(tokio::sync::Notify::new());
 
         let (mut rd, mut wr) = tokio::io::split(stream);
         let write_alive = Arc::clone(&alive);
         let write_streams = Arc::clone(&streams);
+        let write_shutdown = Arc::clone(&shutdown);
         tokio::spawn(async move {
-            while let Some(frame) = write_rx.recv().await {
-                let encoded = frame.encode();
-                if wr.write_all(&encoded).await.is_err() {
-                    break;
-                }
-                if write_rx.is_empty() && wr.flush().await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    _ = write_shutdown.notified() => break,
+                    maybe_frame = write_rx.recv() => {
+                        let Some(frame) = maybe_frame else { break };
+                        let encoded = frame.encode();
+                        if wr.write_all(&encoded).await.is_err() {
+                            break;
+                        }
+                        if write_rx.is_empty() && wr.flush().await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
+            let _ = wr.shutdown().await;
             write_alive.store(false, Ordering::Relaxed);
             write_streams.lock().clear();
         });
 
-        // Optional keepalive NOP sender
+        // Optional keepalive NOP sender (uses WeakSender so dropping SmuxSession terminates it)
         if !cfg.keepalive_interval.is_zero() {
-            let ka_tx = write_tx.clone();
+            let ka_tx = write_tx.downgrade();
             let ka_alive = Arc::clone(&alive);
+            let ka_shutdown = Arc::clone(&shutdown);
             let ka_interval = cfg.keepalive_interval;
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(ka_interval);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await;
                 loop {
-                    tick.tick().await;
-                    if !ka_alive.load(Ordering::Relaxed) || ka_tx.is_closed() {
-                        break;
+                    tokio::select! {
+                        _ = ka_shutdown.notified() => break,
+                        _ = tick.tick() => {
+                            if !ka_alive.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let Some(tx) = ka_tx.upgrade() else { break };
+                            let _ = tx.try_send(SmuxFrame {
+                                ver,
+                                cmd: CMD_NOP,
+                                sid: 0,
+                                payload: Bytes::new(),
+                            });
+                        }
                     }
-                    let _ = ka_tx.try_send(SmuxFrame {
-                        ver,
-                        cmd: CMD_NOP,
-                        sid: 0,
-                        payload: Bytes::new(),
-                    });
                 }
             });
         }
 
-        // Background frame reader
+        // Background frame reader (uses WeakSender so channel closes cleanly on session drop)
         let read_streams = Arc::clone(&streams);
         let read_alive = Arc::clone(&alive);
-        let read_tx = write_tx.clone();
+        let read_tx_weak = write_tx.downgrade();
+        let read_shutdown = Arc::clone(&shutdown);
+        const MAX_SERVER_SMUX_STREAMS: usize = 1024;
         tokio::spawn(async move {
-            while let Ok(frame) = SmuxFrame::read_from(&mut rd).await {
+            loop {
+                let frame = tokio::select! {
+                    _ = read_shutdown.notified() => break,
+                    res = SmuxFrame::read_from(&mut rd) => {
+                        match res {
+                            Ok(f) => f,
+                            Err(_) => break,
+                        }
+                    }
+                };
                 match frame.cmd {
                     CMD_SYN => {
                         if let Some(ref acc) = accept_tx {
-                            let (stx, srx) = mpsc::channel(256);
-                            read_streams.lock().insert(
-                                frame.sid,
-                                StreamEntry {
-                                    tx: stx,
-                                    consumed: 0,
-                                },
-                            );
+                            let Some(read_tx) = read_tx_weak.upgrade() else { break };
+                            let (stx, srx) = mpsc::channel(64);
+                            {
+                                let mut guard = read_streams.lock();
+                                if guard.len() >= MAX_SERVER_SMUX_STREAMS
+                                    || guard.contains_key(&frame.sid)
+                                {
+                                    continue;
+                                }
+                                guard.insert(
+                                    frame.sid,
+                                    StreamEntry {
+                                        tx: stx,
+                                        consumed: 0,
+                                    },
+                                );
+                            }
                             let smux_stream = SmuxStream {
                                 ver,
                                 sid: frame.sid,
                                 max_frame_size,
-                                write_tx: read_tx.clone(),
+                                write_tx: read_tx,
                                 streams: Arc::clone(&read_streams),
                                 rx: srx,
                                 read_buf: BytesMut::new(),
                                 closed: false,
                                 reserve_fut: std::sync::Mutex::new(None),
                             };
-                            if acc.send(smux_stream).await.is_err() {
+                            if tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                acc.send(smux_stream),
+                            )
+                            .await
+                            .is_err()
+                            {
                                 read_streams.lock().remove(&frame.sid);
                             }
                         }
@@ -212,7 +262,22 @@ impl SmuxSession {
                         let maybe_tx = read_streams.lock().get(&frame.sid).map(|e| e.tx.clone());
                         if let Some(tx) = maybe_tx {
                             let n = frame.payload.len() as u32;
-                            if tx.send(frame.payload).await.is_ok() && ver == 2 {
+                            // Avoid indefinite HOL deadlock when one logical stream stalls.
+                            let delivered = match tx.try_send(frame.payload) {
+                                Ok(()) => true,
+                                Err(mpsc::error::TrySendError::Full(p)) => tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    tx.send(p),
+                                )
+                                .await
+                                .is_ok_and(|r| r.is_ok()),
+                                Err(mpsc::error::TrySendError::Closed(_)) => false,
+                            };
+                            if !delivered {
+                                read_streams.lock().remove(&frame.sid);
+                                continue;
+                            }
+                            if ver == 2 {
                                 let mut send_upd = None;
                                 if let Some(entry) = read_streams.lock().get_mut(&frame.sid) {
                                     entry.consumed = entry.consumed.wrapping_add(n);
@@ -224,7 +289,9 @@ impl SmuxSession {
                                         send_upd = Some(p);
                                     }
                                 }
-                                if let Some(p) = send_upd {
+                                if let Some(p) = send_upd
+                                    && let Some(read_tx) = read_tx_weak.upgrade()
+                                {
                                     let _ = read_tx.try_send(SmuxFrame {
                                         ver,
                                         cmd: CMD_UPD,
@@ -238,12 +305,7 @@ impl SmuxSession {
                     CMD_FIN => {
                         read_streams.lock().remove(&frame.sid);
                     }
-                    CMD_NOP => {
-                        // Echo NOP ack only if peer initiated keepalive on server/client side.
-                    }
-                    CMD_UPD => {
-                        // Window update acknowledged (backpressure enforced via bounded channel permits).
-                    }
+                    CMD_NOP | CMD_UPD => {}
                     _ => {}
                 }
             }
@@ -258,6 +320,7 @@ impl SmuxSession {
             streams,
             alive,
             next_sid: AtomicU32::new(initial_sid),
+            shutdown,
         });
         (sess, ())
     }
@@ -268,7 +331,7 @@ impl SmuxSession {
             return Err(NebulaError::Closed("smux session closed".into()));
         }
         let sid = self.next_sid.fetch_add(2, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(64);
         self.streams
             .lock()
             .insert(sid, StreamEntry { tx, consumed: 0 });
@@ -402,14 +465,16 @@ impl AsyncWrite for SmuxStream {
             )));
         }
         let len = buf.len().min(this.max_frame_size);
-        let frame = SmuxFrame {
-            ver: this.ver,
-            cmd: CMD_PSH,
-            sid: this.sid,
-            payload: Bytes::copy_from_slice(&buf[..len]),
-        };
-        if let Ok(permit) = this.write_tx.clone().try_reserve_owned() {
-            permit.send(frame);
+        if len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        if let Ok(permit) = this.write_tx.try_reserve() {
+            permit.send(SmuxFrame {
+                ver: this.ver,
+                cmd: CMD_PSH,
+                sid: this.sid,
+                payload: Bytes::copy_from_slice(&buf[..len]),
+            });
             return Poll::Ready(Ok(len));
         }
         let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
@@ -418,7 +483,12 @@ impl AsyncWrite for SmuxStream {
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(permit)) => {
                 *guard = None;
-                permit.send(frame);
+                permit.send(SmuxFrame {
+                    ver: this.ver,
+                    cmd: CMD_PSH,
+                    sid: this.sid,
+                    payload: Bytes::copy_from_slice(&buf[..len]),
+                });
                 Poll::Ready(Ok(len))
             }
             Poll::Ready(Err(_)) => {

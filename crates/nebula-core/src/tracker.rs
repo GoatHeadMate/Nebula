@@ -317,10 +317,20 @@ impl ConnTracker {
 
     /// Returns a snapshot of every currently active connection.
     pub fn snapshot_all(&self) -> Vec<ConnectionSnapshot> {
-        self.connections
-            .iter()
-            .map(|entry| entry.value().snapshot())
-            .collect()
+        let mut out = Vec::with_capacity(self.stats.active_connections() as usize);
+        for entry in self.connections.iter() {
+            out.push(entry.value().snapshot());
+        }
+        out
+    }
+
+    /// Returns cloned handles to active connections without deep-cloning metadata under shard locks.
+    pub fn snapshot_handles(&self) -> Vec<Arc<TrackedConnection>> {
+        let mut out = Vec::with_capacity(self.stats.active_connections() as usize);
+        for entry in self.connections.iter() {
+            out.push(Arc::clone(entry.value()));
+        }
+        out
     }
 
     /// Signals cancellation for a single connection. Returns `true` if found.

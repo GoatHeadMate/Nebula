@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce};
 use base64::Engine;
 use bytes::{Buf, BytesMut};
@@ -133,11 +133,17 @@ impl<S> RealityStream<S> {
         while self.raw_in.len() >= 5 {
             let rec_type = self.raw_in[0];
             let rec_len = u16::from_be_bytes([self.raw_in[3], self.raw_in[4]]) as usize;
-            if self.raw_in.len() < 5 + rec_len {
-                break;
-            }
-            // Skip TLS 1.3 ChangeCipherSpec compatibility records (0x14).
+            // Bound TLS record lengths to prevent oversized record buffering.
             if rec_type == 0x14 {
+                if rec_len > 256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "oversized REALITY CCS record",
+                    ));
+                }
+                if self.raw_in.len() < 5 + rec_len {
+                    break;
+                }
                 self.raw_in.advance(5 + rec_len);
                 continue;
             }
@@ -147,6 +153,15 @@ impl<S> RealityStream<S> {
                     format!("unexpected REALITY record type {rec_type:#x}"),
                 ));
             }
+            if !(GCM_TAG_LEN..=MAX_RECORD_PAYLOAD + 256).contains(&rec_len) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid REALITY record length {rec_len}"),
+                ));
+            }
+            if self.raw_in.len() < 5 + rec_len {
+                break;
+            }
             let header = [
                 self.raw_in[0],
                 self.raw_in[1],
@@ -154,23 +169,23 @@ impl<S> RealityStream<S> {
                 self.raw_in[3],
                 self.raw_in[4],
             ];
-            self.raw_in.advance(5);
-            let ct = self.raw_in.split_to(rec_len);
+            let pt_len = rec_len - GCM_TAG_LEN;
             let nonce = make_nonce(&self.read_iv, self.read_seq);
             self.read_seq = self.read_seq.wrapping_add(1);
-            let plain = self
-                .read_cipher
-                .decrypt(
+            let mut tag = aes_gcm::Tag::default();
+            tag.copy_from_slice(&self.raw_in[5 + pt_len..5 + rec_len]);
+            self.read_cipher
+                .decrypt_in_place_detached(
                     Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: &ct,
-                        aad: &header,
-                    },
+                    &header,
+                    &mut self.raw_in[5..5 + pt_len],
+                    &tag,
                 )
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "REALITY GCM decrypt failed")
                 })?;
-            self.plain_in.extend_from_slice(&plain);
+            self.plain_in.extend_from_slice(&self.raw_in[5..5 + pt_len]);
+            self.raw_in.advance(5 + rec_len);
         }
         Ok(())
     }
@@ -181,18 +196,19 @@ impl<S> RealityStream<S> {
         let header = [0x17, 0x03, 0x03, len_bytes[0], len_bytes[1]];
         let nonce = make_nonce(&self.write_iv, self.write_seq);
         self.write_seq = self.write_seq.wrapping_add(1);
-        let ct = self
+        let start = self.write_buf.len();
+        self.write_buf.reserve(5 + rec_len);
+        self.write_buf.extend_from_slice(&header);
+        self.write_buf.extend_from_slice(data);
+        let tag = self
             .write_cipher
-            .encrypt(
+            .encrypt_in_place_detached(
                 Nonce::from_slice(&nonce),
-                Payload {
-                    msg: data,
-                    aad: &header,
-                },
+                &header,
+                &mut self.write_buf[start + 5..start + 5 + data.len()],
             )
             .map_err(|_| io::Error::other("REALITY GCM encrypt failed"))?;
-        self.write_buf.extend_from_slice(&header);
-        self.write_buf.extend_from_slice(&ct);
+        self.write_buf.extend_from_slice(&tag);
         Ok(())
     }
 }
@@ -208,7 +224,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for RealityStream<S> {
                 let n = buf.remaining().min(self.plain_in.len());
                 buf.put_slice(&self.plain_in[..n]);
                 self.plain_in.advance(n);
+                if self.plain_in.is_empty() && self.plain_in.capacity() > 64 * 1024 {
+                    self.plain_in = BytesMut::new();
+                }
                 return Poll::Ready(Ok(()));
+            }
+            if self.raw_in.is_empty() && self.raw_in.capacity() > 64 * 1024 {
+                self.raw_in = BytesMut::new();
             }
             if let Err(e) = self.decrypt_available() {
                 return Poll::Ready(Err(e));
@@ -240,6 +262,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         // Flush any previously queued ciphertext first.
         {
             let this = &mut *self;
@@ -252,6 +277,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityStream<S> {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
                 }
+            }
+            if this.write_buf.capacity() > 64 * 1024 {
+                this.write_buf = BytesMut::new();
             }
         }
 
@@ -667,30 +695,62 @@ fn wrap_handshake_record(hs_type: u8, body: &[u8]) -> Vec<u8> {
     rec
 }
 
+fn tls_read_u8(hs: &[u8], pos: &mut usize) -> Result<u8> {
+    let b = *hs
+        .get(*pos)
+        .ok_or_else(|| NebulaError::Auth("truncated TLS Hello".into()))?;
+    *pos += 1;
+    Ok(b)
+}
+
+fn tls_read_u16(hs: &[u8], pos: &mut usize) -> Result<u16> {
+    let end = pos
+        .checked_add(2)
+        .ok_or_else(|| NebulaError::Auth("TLS Hello offset overflow".into()))?;
+    let s = hs
+        .get(*pos..end)
+        .ok_or_else(|| NebulaError::Auth("truncated TLS Hello".into()))?;
+    *pos = end;
+    Ok(u16::from_be_bytes([s[0], s[1]]))
+}
+
+fn tls_skip(hs: &[u8], pos: &mut usize, n: usize) -> Result<()> {
+    let end = pos
+        .checked_add(n)
+        .filter(|&e| e <= hs.len())
+        .ok_or_else(|| NebulaError::Auth("truncated TLS Hello field".into()))?;
+    *pos = end;
+    Ok(())
+}
+
 fn parse_client_hello_x25519(hs: &[u8]) -> Result<[u8; 32]> {
     if hs.len() < 40 || hs[0] != 0x01 {
         return Err(NebulaError::Auth("invalid ClientHello".into()));
     }
     let mut pos = 38;
-    let sid_len = hs[pos] as usize;
-    pos += 1 + sid_len;
-    let cs_len = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
-    pos += 2 + cs_len;
-    let cm_len = hs[pos] as usize;
-    pos += 1 + cm_len;
-    let ext_len = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
-    pos += 2;
-    let end = (pos + ext_len).min(hs.len());
-    while pos + 4 <= end {
-        let et = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
-        let el = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
-        pos += 4;
+    let sid_len = tls_read_u8(hs, &mut pos)? as usize;
+    tls_skip(hs, &mut pos, sid_len)?;
+    let cs_len = tls_read_u16(hs, &mut pos)? as usize;
+    tls_skip(hs, &mut pos, cs_len)?;
+    let cm_len = tls_read_u8(hs, &mut pos)? as usize;
+    tls_skip(hs, &mut pos, cm_len)?;
+    let ext_len = tls_read_u16(hs, &mut pos)? as usize;
+    let end = pos.checked_add(ext_len).unwrap_or(hs.len()).min(hs.len());
+    while pos.checked_add(4).is_some_and(|e| e <= end) {
+        let et = tls_read_u16(hs, &mut pos)?;
+        let el = tls_read_u16(hs, &mut pos)? as usize;
+        let ext_end = pos
+            .checked_add(el)
+            .filter(|&e| e <= end)
+            .ok_or_else(|| NebulaError::Auth("truncated TLS extension".into()))?;
         if et == 0x0033 && el >= 38 {
-            return hs[pos + 6..pos + 38]
+            return hs
+                .get(pos + 6..pos + 38)
+                .ok_or_else(|| NebulaError::Auth("truncated X25519 key_share".into()))?
                 .try_into()
                 .map_err(|_| NebulaError::Auth("truncated X25519 key_share".into()));
         }
-        pos += el;
+        pos = ext_end;
     }
     Err(NebulaError::Auth(
         "missing X25519 key_share in ClientHello".into(),
@@ -702,23 +762,46 @@ fn parse_server_hello_x25519(hs: &[u8]) -> Result<[u8; 32]> {
         return Err(NebulaError::Auth("invalid ServerHello".into()));
     }
     let mut pos = 38;
-    let sid_len = hs[pos] as usize;
-    pos += 1 + sid_len + 3; // cipher suite (2) + compression (1)
-    let ext_len = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
-    pos += 2;
-    let end = (pos + ext_len).min(hs.len());
-    while pos + 4 <= end {
-        let et = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
-        let el = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
-        pos += 4;
+    let sid_len = tls_read_u8(hs, &mut pos)? as usize;
+    tls_skip(hs, &mut pos, sid_len + 3)?; // sid + cipher suite (2) + compression (1)
+    let ext_len = tls_read_u16(hs, &mut pos)? as usize;
+    let end = pos.checked_add(ext_len).unwrap_or(hs.len()).min(hs.len());
+    while pos.checked_add(4).is_some_and(|e| e <= end) {
+        let et = tls_read_u16(hs, &mut pos)?;
+        let el = tls_read_u16(hs, &mut pos)? as usize;
+        let ext_end = pos
+            .checked_add(el)
+            .filter(|&e| e <= end)
+            .ok_or_else(|| NebulaError::Auth("truncated TLS extension".into()))?;
         if et == 0x0033 && el >= 36 {
-            return hs[pos + 4..pos + 36]
+            return hs
+                .get(pos + 4..pos + 36)
+                .ok_or_else(|| NebulaError::Auth("truncated X25519 server key_share".into()))?
                 .try_into()
                 .map_err(|_| NebulaError::Auth("truncated X25519 server key_share".into()));
         }
-        pos += el;
+        pos = ext_end;
     }
     Err(NebulaError::Auth(
         "missing X25519 key_share in ServerHello".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_server_hello_does_not_panic() {
+        assert!(parse_server_hello_x25519(&[]).is_err());
+        let mut short = vec![0x02; 40];
+        short[38] = 32; // sid_len larger than remaining bytes
+        assert!(parse_server_hello_x25519(&short).is_err());
+
+        let mut bad_ext = vec![0x02; 44];
+        bad_ext[38] = 0; // sid_len = 0
+        bad_ext[42] = 0xFF;
+        bad_ext[43] = 0xFF; // ext_len = 65535
+        assert!(parse_server_hello_x25519(&bad_ext).is_err());
+    }
 }

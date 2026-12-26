@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
-use nebula_core::{NebulaError, Result, normalize_domain};
+use nebula_core::{NebulaError, Result, normalize_domain, normalize_domain_cow};
 use regex::RegexSet;
 
 #[derive(Debug, Default)]
@@ -30,23 +30,23 @@ impl DomainMatcher {
 
     /// Returns `true` if `domain` matches any exact, suffix, keyword, or regex pattern.
     pub fn matches(&self, domain: &str) -> bool {
-        let norm = normalize_domain(domain);
+        let norm = normalize_domain_cow(domain);
         if norm.is_empty() {
             return false;
         }
-        if self.exact.contains(&norm) {
+        if self.exact.contains(norm.as_ref()) {
             return true;
         }
-        if self.matches_suffix(&norm) {
+        if self.matches_suffix(norm.as_ref()) {
             return true;
         }
         if let Some(ac) = &self.keywords
-            && ac.is_match(&norm)
+            && ac.is_match(norm.as_ref())
         {
             return true;
         }
         if let Some(re) = &self.regexes
-            && re.is_match(&norm)
+            && re.is_match(norm.as_ref())
         {
             return true;
         }

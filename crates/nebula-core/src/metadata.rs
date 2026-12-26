@@ -27,6 +27,13 @@ impl SharedStr {
     }
 }
 
+impl Default for SharedStr {
+    #[inline]
+    fn default() -> Self {
+        Self(Arc::from(""))
+    }
+}
+
 impl Deref for SharedStr {
     type Target = str;
 
@@ -255,13 +262,13 @@ pub struct SessionMetadata {
     /// Local OS process attribution, if available.
     pub process: Option<ProcessInfo>,
     /// Human-readable description of the matched routing rule.
-    pub matched_rule: Option<String>,
+    pub matched_rule: Option<SharedStr>,
     /// Clash/Mihomo rule type (e.g. `DOMAIN-SUFFIX`, `IP-CIDR`, `MATCH`).
     #[serde(default)]
-    pub matched_rule_type: Option<String>,
+    pub matched_rule_type: Option<SharedStr>,
     /// Clash/Mihomo rule payload (e.g. `google.com`, `10.0.0.0/8`).
     #[serde(default)]
-    pub matched_rule_payload: Option<String>,
+    pub matched_rule_payload: Option<SharedStr>,
     /// Chain of proxy groups/outbounds selected for forwarding.
     pub outbound_chain: Vec<String>,
     /// Timestamp when the session was created.
@@ -342,5 +349,28 @@ impl SessionMetadata {
             };
         }
         self.dst.clone()
+    }
+
+    /// Borrows [`Self::dst`] when no sniffed or Fake-IP domain overrides it.
+    #[inline]
+    pub fn effective_target_cow(&self) -> Cow<'_, TargetAddr> {
+        if self.sniff.as_ref().and_then(|s| s.host.as_deref()).is_some() {
+            return Cow::Owned(self.effective_target());
+        }
+        if self.dst.as_domain().is_some() {
+            return Cow::Borrowed(&self.dst);
+        }
+        if self.fake_ip_domain.is_some() {
+            return Cow::Owned(self.effective_target());
+        }
+        if let Some(ip) = self.resolved_ip
+            && self.dst.as_ip() != Some(ip)
+        {
+            return Cow::Owned(TargetAddr {
+                host: Host::Ip(ip),
+                port: self.dst.port,
+            });
+        }
+        Cow::Borrowed(&self.dst)
     }
 }

@@ -6,25 +6,32 @@ use nebula_core::{NebulaError, Result};
 ///
 /// Use `$$` to emit a literal `$`. Missing variables without a default return [`NebulaError::Config`].
 pub fn interpolate_env(input: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+    if !input.contains('$') {
+        return Ok(input.to_owned());
+    }
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
+    let mut copy_from = 0;
 
-    while i < chars.len() {
-        if chars[i] == '$' {
-            if i + 1 < chars.len() && chars[i + 1] == '$' {
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                out.push_str(&input[copy_from..i]);
                 out.push('$');
                 i += 2;
+                copy_from = i;
                 continue;
             }
-            if i + 1 < chars.len() && chars[i + 1] == '{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                out.push_str(&input[copy_from..i]);
                 let start = i + 2;
                 let mut end = start;
                 let mut depth = 1usize;
-                while end < chars.len() && depth > 0 {
-                    if chars[end] == '{' {
+                while end < bytes.len() && depth > 0 {
+                    if bytes[end] == b'{' {
                         depth += 1;
-                    } else if chars[end] == '}' {
+                    } else if bytes[end] == b'}' {
                         depth -= 1;
                         if depth == 0 {
                             break;
@@ -37,7 +44,7 @@ pub fn interpolate_env(input: &str, lookup: impl Fn(&str) -> Option<String>) -> 
                         "unterminated ${...} env expression".into(),
                     ));
                 }
-                let expr: String = chars[start..end].iter().collect();
+                let expr = &input[start..end];
                 let (name, default) = match expr.split_once(":-") {
                     Some((k, v)) => (k.trim(), Some(v)),
                     None => (expr.trim(), None),
@@ -58,12 +65,13 @@ pub fn interpolate_env(input: &str, lookup: impl Fn(&str) -> Option<String>) -> 
                     },
                 }
                 i = end + 1;
+                copy_from = i;
                 continue;
             }
         }
-        out.push(chars[i]);
         i += 1;
     }
+    out.push_str(&input[copy_from..]);
 
     Ok(out)
 }

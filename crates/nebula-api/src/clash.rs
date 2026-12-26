@@ -1,10 +1,15 @@
 //! Mihomo / Clash Verge compatible REST & WebSocket adapter routes.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::Ordering;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::state::{ApiState, GroupInfo, OutboundInfo, PatchConfigRequest, ProviderInfo};
@@ -165,10 +170,11 @@ fn canonical_builtin_alias(name: &str) -> Option<&'static str> {
 pub async fn get_proxies(State(state): State<ApiState>) -> impl IntoResponse {
     let mut proxies = Map::new();
     let groups = state.control.list_groups();
+    let group_map: HashMap<&str, &GroupInfo> = groups.iter().map(|g| (g.tag.as_str(), g)).collect();
     let outbounds = state.control.list_outbounds();
 
     for o in &outbounds {
-        if let Some(g) = groups.iter().find(|g| g.tag == o.tag) {
+        if let Some(g) = group_map.get(o.tag.as_str()) {
             proxies.insert(g.tag.clone(), proxy_json_from_group(g));
             continue;
         }
@@ -356,103 +362,151 @@ pub async fn get_group_delay(
     }
 }
 
-/// Shared snapshot builder for both HTTP `GET /connections` and WebSocket `/connections`.
-pub fn build_connections_snapshot(state: &ApiState) -> Value {
-    let info = state.control.info();
+fn ser_display<T: std::fmt::Display, S: Serializer>(
+    val: &T,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_str(val)
+}
+
+fn ser_opt_ip<S: Serializer>(val: &Option<IpAddr>, s: S) -> std::result::Result<S::Ok, S::Error> {
+    match val {
+        Some(ip) => s.collect_str(ip),
+        None => s.serialize_str(""),
+    }
+}
+
+#[derive(Serialize)]
+struct ClashConnMetadata<'a> {
+    #[serde(serialize_with = "ser_display")]
+    network: &'a nebula_core::Network,
+    #[serde(rename = "type")]
+    inbound_type: &'a str,
+    #[serde(rename = "sourceIP", serialize_with = "ser_display")]
+    source_ip: IpAddr,
+    #[serde(rename = "sourcePort", serialize_with = "ser_display")]
+    source_port: u16,
+    #[serde(rename = "destinationIP", serialize_with = "ser_opt_ip")]
+    destination_ip: Option<IpAddr>,
+    #[serde(rename = "destinationPort", serialize_with = "ser_display")]
+    destination_port: u16,
+    #[serde(rename = "inboundIP")]
+    inbound_ip: &'static str,
+    #[serde(rename = "inboundPort", serialize_with = "ser_display")]
+    inbound_port: u16,
+    #[serde(rename = "inboundName")]
+    inbound_name: &'a str,
+    #[serde(rename = "inboundUser")]
+    inbound_user: &'a str,
+    host: &'a str,
+    #[serde(rename = "dnsMode")]
+    dns_mode: &'static str,
+    uid: u32,
+    process: &'a str,
+    #[serde(rename = "processPath")]
+    process_path: &'a str,
+    #[serde(rename = "specialProxy")]
+    special_proxy: &'static str,
+    #[serde(rename = "specialRules")]
+    special_rules: &'static str,
+    #[serde(rename = "remoteDestination", serialize_with = "ser_opt_ip")]
+    remote_destination: Option<IpAddr>,
+    dscp: u8,
+    #[serde(rename = "sniffHost")]
+    sniff_host: &'a str,
+}
+
+#[derive(Serialize)]
+struct ClashConnRecord<'a> {
+    #[serde(serialize_with = "ser_display")]
+    id: u64,
+    upload: u64,
+    download: u64,
+    start: chrono::DateTime<chrono::Utc>,
+    chains: &'a [String],
+    rule: Cow<'a, str>,
+    #[serde(rename = "rulePayload")]
+    rule_payload: Cow<'a, str>,
+    metadata: ClashConnMetadata<'a>,
+}
+
+#[derive(Serialize)]
+struct ClashConnectionsSnapshot<'a> {
+    #[serde(rename = "downloadTotal")]
+    download_total: u64,
+    #[serde(rename = "uploadTotal")]
+    upload_total: u64,
+    memory: u64,
+    connections: Vec<ClashConnRecord<'a>>,
+}
+
+/// Zero-DOM JSON snapshot builder for both HTTP `GET /connections` and WebSocket `/connections`.
+pub fn build_connections_snapshot_json(
+    state: &ApiState,
+) -> std::result::Result<String, serde_json::Error> {
+    let stats = state.control.tracker().stats().snapshot();
     let mem = state.control.memory_info();
-    let conns: Vec<Value> = state
-        .control
-        .list_connections()
-        .into_iter()
-        .map(|c| {
-            let dst_host = c.metadata.effective_domain().unwrap_or("").to_string();
-            let dst_ip = c
-                .metadata
-                .resolved_ip
-                .or_else(|| c.metadata.dst.as_ip())
-                .map(|ip| ip.to_string())
-                .unwrap_or_default();
-            let sniff_host = c
-                .metadata
-                .sniff
-                .as_ref()
-                .and_then(|s| s.host.clone())
-                .unwrap_or_default();
-            let (rule, rule_payload) = match (
-                c.metadata.matched_rule_type.as_deref(),
-                c.metadata.matched_rule_payload.as_deref(),
-            ) {
-                (Some(rt), Some(rp)) => (rt.to_string(), rp.to_string()),
-                _ => {
-                    let raw = c.metadata.matched_rule.as_deref().unwrap_or("");
-                    if let Some((t, p)) = raw.split_once(':') {
-                        (t.to_ascii_uppercase(), p.to_string())
-                    } else {
-                        (raw.to_string(), String::new())
-                    }
+    let handles = state.control.tracker().snapshot_handles();
+    let mut conns = Vec::with_capacity(handles.len());
+    for h in &handles {
+        let m = &h.metadata;
+        let dst_ip = m.resolved_ip.or_else(|| m.dst.as_ip());
+        let (rule, rule_payload) = match (
+            m.matched_rule_type.as_deref(),
+            m.matched_rule_payload.as_deref(),
+        ) {
+            (Some(rt), Some(rp)) => (Cow::Borrowed(rt), Cow::Borrowed(rp)),
+            _ => {
+                let raw = m.matched_rule.as_deref().unwrap_or("");
+                if let Some((t, p)) = raw.split_once(':') {
+                    (Cow::Owned(t.to_ascii_uppercase()), Cow::Borrowed(p))
+                } else {
+                    (Cow::Borrowed(raw), Cow::Borrowed(""))
                 }
-            };
-            let proc_name = c
-                .metadata
-                .process
-                .as_ref()
-                .and_then(|p| p.name.clone())
-                .unwrap_or_default();
-            let proc_path = c
-                .metadata
-                .process
-                .as_ref()
-                .and_then(|p| p.path.clone())
-                .unwrap_or_default();
-            let uid = c
-                .metadata
-                .process
-                .as_ref()
-                .and_then(|p| p.uid)
-                .unwrap_or(0);
-            let dns_mode = if c.metadata.fake_ip.is_some() {
-                "fake-ip"
-            } else {
-                "normal"
-            };
-            json!({
-                "id": c.metadata.id.0.to_string(),
-                "upload": c.upload_bytes,
-                "download": c.download_bytes,
-                "start": c.metadata.created_at.to_rfc3339(),
-                "chains": c.metadata.outbound_chain,
-                "rule": rule,
-                "rulePayload": rule_payload,
-                "metadata": {
-                    "network": c.metadata.network.to_string(),
-                    "type": c.metadata.inbound_type,
-                    "sourceIP": c.metadata.src_addr.ip().to_string(),
-                    "sourcePort": c.metadata.src_addr.port().to_string(),
-                    "destinationIP": dst_ip,
-                    "destinationPort": c.metadata.dst.port.to_string(),
-                    "inboundIP": "",
-                    "inboundPort": c.metadata.inbound_port.to_string(),
-                    "inboundName": c.metadata.inbound_tag.as_str(),
-                    "inboundUser": c.metadata.inbound_user.clone().unwrap_or_default(),
-                    "host": dst_host,
-                    "dnsMode": dns_mode,
-                    "uid": uid,
-                    "process": proc_name,
-                    "processPath": proc_path,
-                    "specialProxy": "",
-                    "specialRules": "",
-                    "remoteDestination": dst_ip,
-                    "dscp": 0,
-                    "sniffHost": sniff_host,
-                }
-            })
-        })
-        .collect();
-    json!({
-        "downloadTotal": info.download_total,
-        "uploadTotal": info.upload_total,
-        "memory": mem.rss_bytes,
-        "connections": conns,
+            }
+        };
+        let proc_ref = m.process.as_ref();
+        conns.push(ClashConnRecord {
+            id: h.id.0,
+            upload: h.upload_bytes.load(Ordering::Relaxed),
+            download: h.download_bytes.load(Ordering::Relaxed),
+            start: m.created_at,
+            chains: &m.outbound_chain,
+            rule,
+            rule_payload,
+            metadata: ClashConnMetadata {
+                network: &m.network,
+                inbound_type: &m.inbound_type,
+                source_ip: m.src_addr.ip(),
+                source_port: m.src_addr.port(),
+                destination_ip: dst_ip,
+                destination_port: m.dst.port,
+                inbound_ip: "",
+                inbound_port: m.inbound_port,
+                inbound_name: m.inbound_tag.as_str(),
+                inbound_user: m.inbound_user.as_deref().unwrap_or(""),
+                host: m.effective_domain().unwrap_or(""),
+                dns_mode: if m.fake_ip.is_some() {
+                    "fake-ip"
+                } else {
+                    "normal"
+                },
+                uid: proc_ref.and_then(|p| p.uid).unwrap_or(0),
+                process: proc_ref.and_then(|p| p.name.as_deref()).unwrap_or(""),
+                process_path: proc_ref.and_then(|p| p.path.as_deref()).unwrap_or(""),
+                special_proxy: "",
+                special_rules: "",
+                remote_destination: dst_ip,
+                dscp: 0,
+                sniff_host: m.sniff.as_ref().and_then(|s| s.host.as_deref()).unwrap_or(""),
+            },
+        });
+    }
+    serde_json::to_string(&ClashConnectionsSnapshot {
+        download_total: stats.download_total,
+        upload_total: stats.upload_total,
+        memory: mem.rss_bytes,
+        connections: conns,
     })
 }
 

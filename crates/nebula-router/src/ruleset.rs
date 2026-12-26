@@ -218,14 +218,25 @@ pub fn decode_nrs(bytes: &[u8]) -> Result<CompiledRuleSet> {
     let expected_crc = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
     let body = &bytes[HEADER_LEN..];
 
+    const MAX_NRS_UNCOMPRESSED: usize = 64 * 1024 * 1024;
     let payload = if (flags & FLAG_COMPRESSED) != 0 {
-        let mut decoder = DeflateDecoder::new(body);
+        let mut decoder = DeflateDecoder::new(body).take((MAX_NRS_UNCOMPRESSED + 1) as u64);
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
             .map_err(|e| NebulaError::Route(format!(".nrs inflate failed: {e}")))?;
+        if out.len() > MAX_NRS_UNCOMPRESSED {
+            return Err(NebulaError::Route(
+                ".nrs decompressed payload exceeds 64 MiB limit".into(),
+            ));
+        }
         out
     } else {
+        if body.len() > MAX_NRS_UNCOMPRESSED {
+            return Err(NebulaError::Route(
+                ".nrs payload exceeds 64 MiB limit".into(),
+            ));
+        }
         body.to_vec()
     };
 
@@ -245,9 +256,15 @@ pub fn decode_nrs(bytes: &[u8]) -> Result<CompiledRuleSet> {
     let regexes = decode_string_vec(&payload, &mut cursor)?;
 
     let v4_count = read_u32(&payload, &mut cursor)? as usize;
+    let rem_v4 = payload.len().saturating_sub(cursor);
+    if v4_count > rem_v4 / 5 {
+        return Err(NebulaError::Route(
+            "truncated IPv4 CIDR section in .nrs".into(),
+        ));
+    }
     let mut ipv4_cidrs = Vec::with_capacity(v4_count);
     for _ in 0..v4_count {
-        if cursor + 5 > payload.len() {
+        if cursor.checked_add(5).is_none_or(|e| e > payload.len()) {
             return Err(NebulaError::Route(
                 "truncated IPv4 CIDR entry in .nrs".into(),
             ));
@@ -259,9 +276,15 @@ pub fn decode_nrs(bytes: &[u8]) -> Result<CompiledRuleSet> {
     }
 
     let v6_count = read_u32(&payload, &mut cursor)? as usize;
+    let rem_v6 = payload.len().saturating_sub(cursor);
+    if v6_count > rem_v6 / 17 {
+        return Err(NebulaError::Route(
+            "truncated IPv6 CIDR section in .nrs".into(),
+        ));
+    }
     let mut ipv6_cidrs = Vec::with_capacity(v6_count);
     for _ in 0..v6_count {
-        if cursor + 17 > payload.len() {
+        if cursor.checked_add(17).is_none_or(|e| e > payload.len()) {
             return Err(NebulaError::Route(
                 "truncated IPv6 CIDR entry in .nrs".into(),
             ));
@@ -377,11 +400,12 @@ fn write_u32(val: usize, out: &mut Vec<u8>) -> Result<()> {
 }
 
 fn read_u32(buf: &[u8], cursor: &mut usize) -> Result<u32> {
-    if *cursor + 4 > buf.len() {
-        return Err(NebulaError::Route("unexpected EOF in .nrs payload".into()));
-    }
-    let val = u32::from_le_bytes(buf[*cursor..*cursor + 4].try_into().unwrap());
-    *cursor += 4;
+    let end = cursor
+        .checked_add(4)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| NebulaError::Route("unexpected EOF in .nrs payload".into()))?;
+    let val = u32::from_le_bytes(buf[*cursor..end].try_into().unwrap());
+    *cursor = end;
     Ok(val)
 }
 
@@ -397,19 +421,80 @@ fn encode_string_vec(items: &[String], out: &mut Vec<u8>) -> Result<()> {
 
 fn decode_string_vec(buf: &[u8], cursor: &mut usize) -> Result<Vec<String>> {
     let count = read_u32(buf, cursor)? as usize;
+    let rem = buf.len().saturating_sub(*cursor);
+    if count > rem / 4 {
+        return Err(NebulaError::Route(
+            "truncated string list in .nrs payload".into(),
+        ));
+    }
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
         let len = read_u32(buf, cursor)? as usize;
-        if *cursor + len > buf.len() {
-            return Err(NebulaError::Route(
-                "truncated string in .nrs payload".into(),
-            ));
-        }
-        let s = std::str::from_utf8(&buf[*cursor..*cursor + len])
+        let end = cursor
+            .checked_add(len)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| NebulaError::Route("truncated string in .nrs payload".into()))?;
+        let s = std::str::from_utf8(&buf[*cursor..end])
             .map_err(|e| NebulaError::Route(format!("invalid UTF-8 in .nrs payload: {e}")))?
             .to_string();
         *cursor += len;
         items.push(s);
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_nrs(flags: u16, kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut h = Hasher::new();
+        h.update(payload);
+        let crc = h.finalize();
+        let body = if (flags & FLAG_COMPRESSED) != 0 {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap()
+        } else {
+            payload.to_vec()
+        };
+        let mut out = Vec::with_capacity(HEADER_LEN + body.len());
+        out.extend_from_slice(NRS_MAGIC);
+        out.extend_from_slice(&NRS_VERSION.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.push(kind);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn nrs_rejects_huge_v6_count_and_zip_bomb() {
+        // 5 zero counts + v6_count = u32::MAX
+        let mut payload = vec![0u8; 20];
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        let raw = build_nrs(0, RuleSetKind::IpCidr as u8, &payload);
+        assert!(decode_nrs(&raw).is_err(), "v6_count = u32::MAX must fail");
+
+        // 65 MiB zero payload compresses tiny (< 100 KiB) but exceeds 64 MiB inflate cap.
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        let chunk = vec![0u8; 64 * 1024];
+        let mut h = Hasher::new();
+        for _ in 0..(65 * 16) {
+            enc.write_all(&chunk).unwrap();
+            h.update(&chunk);
+        }
+        let deflated = enc.finish().unwrap();
+        let mut bomb = Vec::with_capacity(HEADER_LEN + deflated.len());
+        bomb.extend_from_slice(NRS_MAGIC);
+        bomb.extend_from_slice(&NRS_VERSION.to_le_bytes());
+        bomb.extend_from_slice(&FLAG_COMPRESSED.to_le_bytes());
+        bomb.push(RuleSetKind::Domain as u8);
+        bomb.extend_from_slice(&h.finalize().to_le_bytes());
+        bomb.extend_from_slice(&deflated);
+        assert!(
+            decode_nrs(&bomb).is_err(),
+            ".nrs payload inflating past 64 MiB must be rejected"
+        );
+    }
 }

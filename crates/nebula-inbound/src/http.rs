@@ -115,19 +115,23 @@ pub async fn handle_http_tcp_with_buf(
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
     let mut scan_from = 0;
-    let header_end = loop {
-        if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            break scan_from + pos + 4;
+    let header_end = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok::<usize, NebulaError>(scan_from + pos + 4);
+            }
+            if buf.len() > 16 * 1024 {
+                return Err(NebulaError::Protocol("HTTP proxy header too large".into()));
+            }
+            scan_from = buf.len().saturating_sub(3);
+            let n = (&mut stream).take(1024).read_buf(&mut buf).await?;
+            if n == 0 {
+                return Err(NebulaError::Closed("EOF reading HTTP proxy header".into()));
+            }
         }
-        if buf.len() > 16 * 1024 {
-            return Err(NebulaError::Protocol("HTTP proxy header too large".into()));
-        }
-        scan_from = buf.len().saturating_sub(3);
-        let n = (&mut stream).take(1024).read_buf(&mut buf).await?;
-        if n == 0 {
-            return Err(NebulaError::Closed("EOF reading HTTP proxy header".into()));
-        }
-    };
+    })
+    .await
+    .map_err(|_| NebulaError::Timeout("HTTP proxy header read timeout".into()))??;
 
     let (header, leftover) = buf.split_at(header_end);
 
@@ -227,6 +231,7 @@ pub async fn handle_http_tcp_with_buf(
     }
     rewritten.extend_from_slice(b"\r\n");
     rewritten.extend_from_slice(leftover);
+    drop(buf);
 
     let wrapped: ProxyStream = Box::new(PrefixedStream::new(Box::new(stream), rewritten));
     let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
@@ -287,20 +292,24 @@ pub async fn handle_http_stream_with_buf<S: AsyncStream>(
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
     let mut scan_from = 0;
-    let header_end = loop {
-        if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            break scan_from + pos + 4;
+    let header_end = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok::<usize, NebulaError>(scan_from + pos + 4);
+            }
+            if buf.len() > 16 * 1024 {
+                return Err(NebulaError::Protocol("HTTP proxy header too large".into()));
+            }
+            // Only the last three bytes can start a delimiter crossing a read.
+            scan_from = buf.len().saturating_sub(3);
+            let n = (&mut stream).take(1024).read_buf(&mut buf).await?;
+            if n == 0 {
+                return Err(NebulaError::Closed("EOF reading HTTP proxy header".into()));
+            }
         }
-        if buf.len() > 16 * 1024 {
-            return Err(NebulaError::Protocol("HTTP proxy header too large".into()));
-        }
-        // Only the last three bytes can start a delimiter crossing a read.
-        scan_from = buf.len().saturating_sub(3);
-        let n = (&mut stream).take(1024).read_buf(&mut buf).await?;
-        if n == 0 {
-            return Err(NebulaError::Closed("EOF reading HTTP proxy header".into()));
-        }
-    };
+    })
+    .await
+    .map_err(|_| NebulaError::Timeout("HTTP proxy header read timeout".into()))??;
 
     let (header, leftover) = buf.split_at(header_end);
 
@@ -319,6 +328,7 @@ pub async fn handle_http_stream_with_buf<S: AsyncStream>(
                 .await?;
             stream.flush().await?;
             let wrapped: ProxyStream = if leftover.is_empty() {
+                drop(buf);
                 Box::new(stream)
             } else {
                 Box::new(PrefixedStream::new(
@@ -373,6 +383,7 @@ pub async fn handle_http_stream_with_buf<S: AsyncStream>(
             .await?;
         stream.flush().await?;
         let wrapped: ProxyStream = if leftover.is_empty() {
+            drop(buf);
             Box::new(stream)
         } else {
             Box::new(PrefixedStream::new(
@@ -403,6 +414,7 @@ pub async fn handle_http_stream_with_buf<S: AsyncStream>(
     }
     rewritten.extend_from_slice(b"\r\n");
     rewritten.extend_from_slice(leftover);
+    drop(buf);
 
     let wrapped: ProxyStream = Box::new(PrefixedStream::new(Box::new(stream), rewritten));
     let meta = SessionMetadata::new(tag, "http", Network::Tcp, peer, dst);
@@ -493,7 +505,10 @@ impl HttpInbound {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 res = listener.accept() => {
-                    let Ok((stream, peer)) = res else { continue };
+                    let Ok((stream, peer)) = res else {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let tag = Arc::clone(&self.tag);
                     let users = Arc::clone(&self.users);

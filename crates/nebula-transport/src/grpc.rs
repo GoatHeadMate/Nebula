@@ -4,10 +4,13 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::Request;
 use nebula_core::{NebulaError, ProxyStream, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+const MAX_GRPC_MSG_LEN: usize = 1024 * 1024; // 1 MiB
+const MAX_GRPC_DECODED_BUF: usize = 256 * 1024;
 
 /// Adapts a bidirectional HTTP/2 gRPC stream using standard 5-byte gRPC + protobuf field-1 framing.
 pub struct GrpcProxyStream {
@@ -15,27 +18,36 @@ pub struct GrpcProxyStream {
     recv: h2::RecvStream,
     raw_in: BytesMut,
     decoded_in: BytesMut,
+    unreleased_cap: usize,
+}
+
+fn parse_grpc_header(raw: &[u8]) -> io::Result<Option<usize>> {
+    if raw.len() < 5 {
+        return Ok(None);
+    }
+    let compressed = raw[0];
+    if compressed != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "compressed gRPC frames unsupported",
+        ));
+    }
+    let msg_len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+    if msg_len > MAX_GRPC_MSG_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gRPC frame exceeds 1 MiB limit",
+        ));
+    }
+    if raw.len() < 5 + msg_len {
+        return Ok(None);
+    }
+    Ok(Some(msg_len))
 }
 
 impl GrpcProxyStream {
     fn drain_grpc_frames(&mut self) -> io::Result<()> {
-        while self.raw_in.len() >= 5 {
-            let compressed = self.raw_in[0];
-            if compressed != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "compressed gRPC frames unsupported",
-                ));
-            }
-            let msg_len = u32::from_be_bytes([
-                self.raw_in[1],
-                self.raw_in[2],
-                self.raw_in[3],
-                self.raw_in[4],
-            ]) as usize;
-            if self.raw_in.len() < 5 + msg_len {
-                break;
-            }
+        while let Some(msg_len) = parse_grpc_header(&self.raw_in)? {
             self.raw_in.advance(5);
             let msg = self.raw_in.split_to(msg_len);
             if msg.is_empty() {
@@ -44,25 +56,66 @@ impl GrpcProxyStream {
             // Decode protobuf field 1 (wire type 2 = length-delimited, tag byte 0x0A).
             let mut pos = 0usize;
             while pos < msg.len() {
-                let tag = msg[pos];
-                pos += 1;
-                let (len, consumed) = decode_varint(&msg[pos..])
+                let (tag, tc) = decode_varint(&msg[pos..])
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                pos += consumed;
-                let len = len as usize;
-                if pos + len > msg.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated protobuf bytes field",
-                    ));
+                pos += tc;
+                let wire_type = tag & 0x07;
+                match wire_type {
+                    0 => {
+                        let (_, vc) = decode_varint(&msg[pos..])
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        pos += vc;
+                    }
+                    1 => {
+                        pos = pos.checked_add(8).filter(|&e| e <= msg.len()).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "truncated protobuf fixed64")
+                        })?;
+                    }
+                    2 => {
+                        let (len, consumed) = decode_varint(&msg[pos..])
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        pos += consumed;
+                        let field_len = usize::try_from(len).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "protobuf length overflow")
+                        })?;
+                        let end = pos
+                            .checked_add(field_len)
+                            .filter(|&e| e <= msg.len())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "truncated protobuf bytes field",
+                                )
+                            })?;
+                        if tag == 0x0A {
+                            self.decoded_in.extend_from_slice(&msg[pos..end]);
+                        }
+                        pos = end;
+                    }
+                    5 => {
+                        pos = pos.checked_add(4).filter(|&e| e <= msg.len()).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "truncated protobuf fixed32")
+                        })?;
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unsupported protobuf wire type",
+                        ));
+                    }
                 }
-                if tag == 0x0A {
-                    self.decoded_in.extend_from_slice(&msg[pos..pos + len]);
-                }
-                pos += len;
             }
         }
         Ok(())
+    }
+
+    fn release_flow_cap_if_ready(&mut self) {
+        if self.unreleased_cap > 0
+            && self.raw_in.len() + self.decoded_in.len() <= MAX_GRPC_DECODED_BUF
+        {
+            let _ = self.recv.flow_control().release_capacity(self.unreleased_cap);
+            self.unreleased_cap = 0;
+        }
     }
 }
 
@@ -77,18 +130,26 @@ impl AsyncRead for GrpcProxyStream {
                 let n = buf.remaining().min(self.decoded_in.len());
                 buf.put_slice(&self.decoded_in[..n]);
                 self.decoded_in.advance(n);
+                if self.decoded_in.is_empty() && self.decoded_in.capacity() > 64 * 1024 {
+                    self.decoded_in = BytesMut::new();
+                }
+                self.release_flow_cap_if_ready();
                 return Poll::Ready(Ok(()));
             }
+            if self.raw_in.is_empty() && self.raw_in.capacity() > 64 * 1024 {
+                self.raw_in = BytesMut::new();
+            }
+            self.release_flow_cap_if_ready();
 
             if let Poll::Ready(item) = self.recv.poll_data(cx) {
                 match item {
                     Some(Ok(chunk)) => {
-                        let len = chunk.len();
-                        let _ = self.recv.flow_control().release_capacity(len);
+                        self.unreleased_cap += chunk.len();
                         self.raw_in.extend_from_slice(&chunk);
                         if let Err(e) = self.drain_grpc_frames() {
                             return Poll::Ready(Err(e));
                         }
+                        self.release_flow_cap_if_ready();
                         continue;
                     }
                     Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
@@ -118,6 +179,9 @@ impl AsyncWrite for GrpcProxyStream {
             Poll::Ready(Some(Ok(cap))) => {
                 let take = cap.saturating_sub(10).min(max_chunk);
                 if take == 0 {
+                    // Request strictly larger capacity so H2 registers a waker instead of stalling.
+                    self.send.reserve_capacity(cap + need);
+                    cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
                 let frame = encode_grpc_bytes_frame(&buf[..take]);
@@ -186,29 +250,33 @@ pub async fn connect_grpc(
         recv,
         raw_in: BytesMut::new(),
         decoded_in: BytesMut::new(),
+        unreleased_cap: 0,
     }))
 }
 
 /// Encodes a byte slice as a gRPC 5-byte framed protobuf `message Hunk { bytes data = 1; }`.
 pub fn encode_grpc_bytes_frame(payload: &[u8]) -> Bytes {
-    let mut proto = Vec::with_capacity(1 + 5 + payload.len());
-    proto.push(0x0A);
-    encode_varint(payload.len() as u64, &mut proto);
-    proto.extend_from_slice(payload);
-
-    let mut frame = Vec::with_capacity(5 + proto.len());
-    frame.push(0x00);
-    frame.extend_from_slice(&(proto.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&proto);
-    Bytes::from(frame)
+    let mut vlen_buf = [0u8; 10];
+    let vlen_n = encode_varint_arr(payload.len() as u64, &mut vlen_buf);
+    let proto_len = 1 + vlen_n + payload.len();
+    let mut frame = BytesMut::with_capacity(5 + proto_len);
+    frame.put_u8(0x00);
+    frame.put_u32(proto_len as u32);
+    frame.put_u8(0x0A);
+    frame.put_slice(&vlen_buf[..vlen_n]);
+    frame.put_slice(payload);
+    frame.freeze()
 }
 
-fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+fn encode_varint_arr(mut v: u64, out: &mut [u8; 10]) -> usize {
+    let mut i = 0;
     while v >= 0x80 {
-        out.push(((v as u8) & 0x7F) | 0x80);
+        out[i] = ((v as u8) & 0x7F) | 0x80;
         v >>= 7;
+        i += 1;
     }
-    out.push(v as u8);
+    out[i] = v as u8;
+    i + 1
 }
 
 fn decode_varint(buf: &[u8]) -> std::result::Result<(u64, usize), &'static str> {
@@ -225,4 +293,20 @@ fn decode_varint(buf: &[u8]) -> std::result::Result<(u64, usize), &'static str> 
         }
     }
     Err("truncated protobuf varint")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grpc_oversized_frame_rejected() {
+        let mut frame = [0u8; 5];
+        frame[1..5].copy_from_slice(&((MAX_GRPC_MSG_LEN as u32) + 1).to_be_bytes());
+        assert!(parse_grpc_header(&frame).is_err());
+
+        let mut ok_hdr = [0u8; 5];
+        ok_hdr[1..5].copy_from_slice(&16u32.to_be_bytes());
+        assert_eq!(parse_grpc_header(&ok_hdr).unwrap(), None);
+    }
 }

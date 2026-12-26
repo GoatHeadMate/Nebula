@@ -579,7 +579,7 @@ pub async fn run_tun_stack_with_config(
     let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(RX_BATCH_SIZE);
     let mut active_ids: Vec<usize> = Vec::with_capacity(RX_BATCH_SIZE);
     let mut pending_tx_ids: Vec<usize> = Vec::new();
-    let mut rx_budget_waiters: VecDeque<usize> = VecDeque::new();
+    let mut rx_budget_waiters: VecDeque<(usize, u64)> = VecDeque::new();
     let mut half_open_queue: VecDeque<(Instant, usize)> = VecDeque::new();
     let mut timer_ids: Vec<(usize, u64)> = Vec::new();
     let mut next_bridge_gen: u64 = 1;
@@ -629,6 +629,14 @@ pub async fn run_tun_stack_with_config(
                     && let Some(raw) = build_udp_ip_packet(src_ip, client_addr, &reply_pkt.payload)
                 {
                     let _ = transport.send_packet_owned(raw).await;
+                }
+                for _ in 0..63 {
+                    let Ok((c2, r2)) = udp_out_rx.try_recv() else { break };
+                    if let Some(src_ip) = r2.src.and_then(|s| s.as_ip().map(|ip| SocketAddr::new(ip, s.port)))
+                        && let Some(raw) = build_udp_ip_packet(src_ip, c2, &r2.payload)
+                    {
+                        let _ = transport.send_packet_owned(raw).await;
+                    }
                 }
             }
         }
@@ -692,6 +700,11 @@ pub async fn run_tun_stack_with_config(
                         }
                     }
                 } else {
+                    const MAX_TUN_UDP_SESSIONS: usize = 4096;
+                    if udp_sessions.len() >= MAX_TUN_UDP_SESSIONS {
+                        metrics.udp_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let (in_tx, in_rx) = mpsc::channel(64);
                     let pc = Box::new(TunUdpPacketConn {
                         client_addr: src,
@@ -728,11 +741,13 @@ pub async fn run_tun_stack_with_config(
                         metrics
                             .rejected_syn_half_open
                             .fetch_add(1, Ordering::Relaxed);
+                        recycle_rx(device.rx_spares.as_mut(), pkt);
                         continue;
                     }
                     let allocated = metrics.allocated_tcp_buffer_bytes.load(Ordering::Relaxed);
                     let Some(per_dir_buf) = choose_socket_buf(&stack_cfg, allocated) else {
                         metrics.rejected_syn_budget.fetch_add(1, Ordering::Relaxed);
+                        recycle_rx(device.rx_spares.as_mut(), pkt);
                         continue;
                     };
                     let rx_buf = smol_tcp::SocketBuffer::new(vec![0u8; per_dir_buf]);
@@ -740,6 +755,8 @@ pub async fn run_tun_stack_with_config(
                     let mut tcp = smol_tcp::Socket::new(rx_buf, tx_buf);
                     tcp.set_nagle_enabled(false);
                     tcp.set_ack_delay(None);
+                    tcp.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+                    tcp.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
                     if tcp.listen((IpAddress::from(dst.ip()), dst.port())).is_ok() {
                         let sock_buf_bytes = per_dir_buf.saturating_mul(2);
                         metrics
@@ -788,8 +805,14 @@ pub async fn run_tun_stack_with_config(
                         active_tcp_flows.insert(flow_key, id);
                         active_ids.push(id);
                         device.rx_queue.push_back(pkt);
+                    } else {
+                        recycle_rx(device.rx_spares.as_mut(), pkt);
                     }
+                } else {
+                    recycle_rx(device.rx_spares.as_mut(), pkt);
                 }
+            } else {
+                recycle_rx(device.rx_spares.as_mut(), pkt);
             }
         }
 
@@ -819,16 +842,18 @@ pub async fn run_tun_stack_with_config(
         if rx_budget_woken.swap(false, Ordering::AcqRel) {
             let n = rx_budget_waiters.len();
             for _ in 0..n {
-                let Some(id) = rx_budget_waiters.pop_front() else {
+                let Some((id, bgen)) = rx_budget_waiters.pop_front() else {
                     break;
                 };
-                if let Some(b) = tcp_bridges.get_mut(id).and_then(Option::as_mut) {
+                if let Some(b) = tcp_bridges.get_mut(id).and_then(Option::as_mut)
+                    && b.bridge_gen == bgen
+                {
                     if b.budget.available_for(BudgetDirection::Rx) > 0 {
                         b.in_rx_wait_queue = false;
                         b.rx_backpressure.store(false, Ordering::Release);
                         mark_active(id, &mut tcp_bridges, &mut active_ids, visit_gen);
                     } else {
-                        rx_budget_waiters.push_back(id);
+                        rx_budget_waiters.push_back((id, bgen));
                     }
                 }
             }
@@ -931,6 +956,13 @@ pub async fn run_tun_stack_with_config(
             let s = sockets.get_mut::<smol_tcp::Socket>(b.handle);
             let st = s.state();
             transition_phase(b, st, &metrics);
+            // A valid SYN transitions Listen -> SynReceived on the first iface.poll().
+            // Immediately reap zombie Listen sockets so they can never hijack a later SYN.
+            if b.phase == FlowPhase::HalfOpen && st == smol_tcp::State::Listen {
+                s.abort();
+                to_remove.push(id);
+                continue;
+            }
             if b.phase == FlowPhase::HalfOpen
                 && now_gc.duration_since(b.created_at) >= stack_cfg.half_open_timeout
             {
@@ -1005,11 +1037,16 @@ pub async fn run_tun_stack_with_config(
                         {
                             ReserveOutcome::Reserved(lease) => {
                                 let n = lease.len();
-                                if rx_slab.capacity() < n {
-                                    rx_slab.reserve(n.max(64 * 1024));
-                                }
-                                rx_slab.extend_from_slice(&buf[..n]);
-                                (n, Some((rx_slab.split().freeze(), lease)))
+                                let chunk = if n <= 4096 {
+                                    Bytes::copy_from_slice(&buf[..n])
+                                } else {
+                                    if rx_slab.capacity() < n {
+                                        rx_slab.reserve(n.max(64 * 1024));
+                                    }
+                                    rx_slab.extend_from_slice(&buf[..n]);
+                                    rx_slab.split().freeze()
+                                };
+                                (n, Some((chunk, lease)))
                             }
                             ReserveOutcome::ConnFull => {
                                 paused_reason = Some(false);
@@ -1026,7 +1063,7 @@ pub async fn run_tun_stack_with_config(
                         b.rx_backpressure.store(true, Ordering::Release);
                         if !b.in_rx_wait_queue {
                             b.in_rx_wait_queue = true;
-                            rx_budget_waiters.push_back(id);
+                            rx_budget_waiters.push_back((id, b.bridge_gen));
                             has_rx_waiters.store(true, Ordering::SeqCst);
                         }
                         // Cover a release between the failed reservation and
@@ -1418,7 +1455,7 @@ fn parse_tcp_tuple(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, bool)> {
             let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
             let src = SocketAddr::new(IpAddr::V4(ip.src_addr()), tcp.src_port());
             let dst = SocketAddr::new(IpAddr::V4(ip.dst_addr()), tcp.dst_port());
-            Some((src, dst, tcp.syn() && !tcp.ack()))
+            Some((src, dst, tcp.syn() && !tcp.ack() && !tcp.rst() && !tcp.fin()))
         }
         6 => {
             let ip = Ipv6Packet::new_checked(pkt).ok()?;
@@ -1428,7 +1465,7 @@ fn parse_tcp_tuple(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, bool)> {
             let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
             let src = SocketAddr::new(IpAddr::V6(ip.src_addr()), tcp.src_port());
             let dst = SocketAddr::new(IpAddr::V6(ip.dst_addr()), tcp.dst_port());
-            Some((src, dst, tcp.syn() && !tcp.ack()))
+            Some((src, dst, tcp.syn() && !tcp.ack() && !tcp.rst() && !tcp.fin()))
         }
         _ => None,
     }

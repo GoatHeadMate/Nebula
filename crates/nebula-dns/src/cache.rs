@@ -186,6 +186,9 @@ impl DnsCache {
             } else if let Some((_, existing)) = rec.other.iter_mut().find(|(t, _)| *t == qtype) {
                 *existing = record;
             } else {
+                if rec.other.len() >= 8 {
+                    rec.other.remove(0);
+                }
                 rec.other.push((qtype, record));
             }
             return;

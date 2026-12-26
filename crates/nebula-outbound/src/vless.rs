@@ -158,8 +158,10 @@ impl Outbound for VlessOutbound {
             ));
         }
         let raw = self.open_vless(0x02, dst, meta).await?;
+        let (rd, wr) = tokio::io::split(VlessClientStream::new(raw));
         Ok(Box::new(VlessUdpPacketConn {
-            stream: Mutex::new(VlessClientStream::new(raw)),
+            reader: Mutex::new(rd),
+            writer: Mutex::new(wr),
             dst: dst.clone(),
         }))
     }
@@ -257,14 +259,15 @@ impl AsyncWrite for VlessClientStream {
 }
 
 struct VlessUdpPacketConn {
-    stream: Mutex<VlessClientStream>,
+    reader: Mutex<tokio::io::ReadHalf<VlessClientStream>>,
+    writer: Mutex<tokio::io::WriteHalf<VlessClientStream>>,
     dst: TargetAddr,
 }
 
 #[async_trait]
 impl PacketConn for VlessUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut s = self.stream.lock().await;
+        let mut s = self.reader.lock().await;
         let len = s.read_u16().await? as usize;
         let mut payload = vec![0u8; len];
         s.read_exact(&mut payload).await?;
@@ -278,7 +281,7 @@ impl PacketConn for VlessUdpPacketConn {
     async fn send_packet(&self, packet: Packet) -> Result<()> {
         let len = u16::try_from(packet.payload.len())
             .map_err(|_| NebulaError::Protocol("VLESS UDP payload exceeds 65535 bytes".into()))?;
-        let mut s = self.stream.lock().await;
+        let mut s = self.writer.lock().await;
         s.write_all(&len.to_be_bytes()).await?;
         s.write_all(&packet.payload).await?;
         s.flush().await?;
@@ -290,7 +293,7 @@ impl PacketConn for VlessUdpPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
-        let mut s = self.stream.lock().await;
+        let mut s = self.writer.lock().await;
         let _ = s.shutdown().await;
         Ok(())
     }

@@ -512,12 +512,21 @@ fn parse_anytls_uri(rest: &str, idx: usize) -> Result<OutboundConfig> {
 }
 
 fn parse_clash_yaml(raw: &str) -> Result<Vec<OutboundConfig>> {
-    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw)
+    const MAX_YAML_BYTES: usize = 16 * 1024 * 1024;
+    if raw.len() > MAX_YAML_BYTES {
+        return Err(NebulaError::Config(
+            "Clash YAML provider exceeds 16 MiB limit".into(),
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    struct ClashProxiesOnly {
+        #[serde(default)]
+        proxies: Vec<serde_yaml_ng::Value>,
+    }
+    let doc: ClashProxiesOnly = serde_yaml_ng::from_str(raw)
         .map_err(|e| NebulaError::Config(format!("invalid Clash YAML provider: {e}")))?;
-    let Some(proxies) = doc.get("proxies").and_then(|v| v.as_sequence()) else {
-        return Ok(Vec::new());
-    };
-    Ok(proxies
+    Ok(doc
+        .proxies
         .iter()
         .filter_map(nebula_config::parse_clash_proxy_value)
         .collect())

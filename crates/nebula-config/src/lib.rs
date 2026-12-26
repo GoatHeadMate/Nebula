@@ -302,4 +302,23 @@ rules:
             report.warnings
         );
     }
+
+    #[test]
+    fn deeply_nested_not_rule_rejected() {
+        let mut matcher = RuleMatcher::MatchAll;
+        for _ in 0..40 {
+            matcher = RuleMatcher::Not(Box::new(matcher));
+        }
+        let mut cfg = NebulaConfig::default();
+        cfg.rules.push(RuleConfig {
+            matcher,
+            action: RuleAction::Direct,
+            no_resolve: true,
+            comment: None,
+        });
+        assert!(
+            cfg.validate().is_err(),
+            "nesting depth > MAX_MATCHER_DEPTH must be rejected"
+        );
+    }
 }

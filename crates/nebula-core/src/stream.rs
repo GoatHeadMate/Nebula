@@ -349,6 +349,7 @@ struct DirectionState<'a> {
     pending_global: u64,
     done: bool,
     shutting_down: bool,
+    need_flush: bool,
     write_blocked_since: Option<TokioInstant>,
     counter: &'a AtomicU64,
     global_stats: Option<&'a TrafficStats>,
@@ -371,6 +372,7 @@ impl<'a> DirectionState<'a> {
             pending_global: 0,
             done: false,
             shutting_down: false,
+            need_flush: false,
             write_blocked_since: None,
             counter,
             global_stats,
@@ -397,6 +399,7 @@ impl<'a> DirectionState<'a> {
     #[inline]
     fn account_write(&mut self, written: usize) {
         self.write_blocked_since = None;
+        self.need_flush = true;
         let delta = written as u64;
         self.total += delta;
         self.counter.fetch_add(delta, Ordering::Relaxed);
@@ -521,6 +524,26 @@ impl<'a> DirectionState<'a> {
             }
 
             if self.shutting_down {
+                if self.need_flush {
+                    match Pin::new(&mut *writer).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => {
+                            self.need_flush = false;
+                            self.write_blocked_since = None;
+                            *made_progress = true;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            self.flush_global();
+                            return Poll::Ready(Err(NebulaError::Io(e)));
+                        }
+                        Poll::Pending => {
+                            self.flush_global();
+                            if let Some(err) = self.poll_write_block_timeout(write_timer, idle, cx) {
+                                return Poll::Ready(Err(err));
+                            }
+                            return Poll::Pending;
+                        }
+                    }
+                }
                 return match Pin::new(&mut *writer).poll_shutdown(cx) {
                     Poll::Ready(Ok(())) | Poll::Ready(Err(_)) => {
                         self.write_blocked_since = None;
@@ -543,6 +566,28 @@ impl<'a> DirectionState<'a> {
             let mut read_buf = ReadBuf::new(buf);
             match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
                 Poll::Pending => {
+                    if self.need_flush {
+                        match Pin::new(&mut *writer).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => {
+                                self.need_flush = false;
+                                self.write_blocked_since = None;
+                                *made_progress = true;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                self.flush_global();
+                                return Poll::Ready(Err(NebulaError::Io(e)));
+                            }
+                            Poll::Pending => {
+                                self.flush_global();
+                                if let Some(err) =
+                                    self.poll_write_block_timeout(write_timer, idle, cx)
+                                {
+                                    return Poll::Ready(Err(err));
+                                }
+                                return Poll::Pending;
+                            }
+                        }
+                    }
                     self.flush_global();
                     return Poll::Pending;
                 }
@@ -644,5 +689,101 @@ mod tests {
             assert!(state.pending.is_none());
             assert_eq!(counter.load(Ordering::Relaxed), data.len() as u64);
         }
+    }
+
+    struct BufferingWriter<W> {
+        inner: W,
+        buf: Vec<u8>,
+        flushed: bool,
+    }
+
+    impl<W: AsyncRead + Unpin> AsyncRead for BufferingWriter<W> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, out)
+        }
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for BufferingWriter<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.buf.extend_from_slice(data);
+            self.flushed = false;
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            while !this.buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.buf) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "zero write on flush",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        this.buf.drain(..n);
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            this.flushed = true;
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.as_mut().poll_flush(cx) {
+                Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+                other => other,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffering_writer_flushed_by_bidirectional_relay() {
+        let (mut cli_peer, cli_relay) = duplex(1024);
+        let (up_inner, mut up_peer) = duplex(1024);
+        let up_relay = BufferingWriter {
+            inner: up_inner,
+            buf: Vec::new(),
+            flushed: true,
+        };
+        let up_bytes = AtomicU64::new(0);
+        let down_bytes = AtomicU64::new(0);
+        let relay = tokio::spawn(async move {
+            copy_bidirectional_refs(
+                cli_relay,
+                up_relay,
+                Duration::from_secs(5),
+                &up_bytes,
+                &down_bytes,
+                None,
+                std::future::pending::<()>(),
+            )
+            .await
+        });
+
+        cli_peer.write_all(b"ping-needs-flush").await.unwrap();
+        let mut got = [0u8; 16];
+        tokio::time::timeout(Duration::from_secs(2), up_peer.read_exact(&mut got))
+            .await
+            .expect("relay must flush buffered writer before idling")
+            .unwrap();
+        assert_eq!(&got, b"ping-needs-flush");
+
+        drop(cli_peer);
+        drop(up_peer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

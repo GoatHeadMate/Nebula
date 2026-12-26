@@ -46,25 +46,26 @@ impl MuxOutbound {
     }
 
     async fn acquire_session(&self, meta: &SessionMetadata) -> Result<Arc<SmuxSession>> {
-        let mut guard = self.pool.lock().await;
-        guard.retain(|s| !s.is_closed());
-
         let max_streams = self.cfg.max_streams;
-        if let Some(best) = guard
-            .iter()
-            .filter(|s| max_streams == 0 || s.active_streams() < max_streams)
-            .min_by_key(|s| s.active_streams())
-        {
-            return Ok(Arc::clone(best));
-        }
-
         let max_conns = self.cfg.max_connections.max(1);
-        if guard.len() >= max_conns
-            && let Some(first) = guard.first()
         {
-            return Ok(Arc::clone(first));
+            let mut guard = self.pool.lock().await;
+            guard.retain(|s| !s.is_closed());
+            if let Some(best) = guard
+                .iter()
+                .filter(|s| max_streams == 0 || s.active_streams() < max_streams)
+                .min_by_key(|s| s.active_streams())
+            {
+                return Ok(Arc::clone(best));
+            }
+            if guard.len() >= max_conns
+                && let Some(best) = guard.iter().min_by_key(|s| s.active_streams())
+            {
+                return Ok(Arc::clone(best));
+            }
         }
 
+        // Release pool lock while dialing new carrier stream so other sessions aren't serialized.
         let magic = TargetAddr::from_domain(SING_MUX_MAGIC_HOST, 0);
         let mut carrier = self.inner.dial_tcp(&magic, meta).await?;
         let pad_byte = u8::from(self.cfg.padding);
@@ -73,6 +74,13 @@ impl MuxOutbound {
         carrier.flush().await?;
 
         let sess = SmuxSession::client(carrier, SmuxConfig::default());
+        let mut guard = self.pool.lock().await;
+        guard.retain(|s| !s.is_closed());
+        if guard.len() >= max_conns
+            && let Some(best) = guard.iter().min_by_key(|s| s.active_streams())
+        {
+            return Ok(Arc::clone(best));
+        }
         guard.push(Arc::clone(&sess));
         Ok(sess)
     }

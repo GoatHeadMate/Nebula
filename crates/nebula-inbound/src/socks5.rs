@@ -85,8 +85,8 @@ async fn decode_target_prefixed<S: AsyncStream>(
         }
         0x03 => {
             let len = read_u8_prefixed(initial, stream).await? as usize;
-            let mut buf = vec![0u8; len + 2];
-            read_exact_prefixed(initial, stream, &mut buf).await?;
+            let mut buf = [0u8; 257];
+            read_exact_prefixed(initial, stream, &mut buf[..len + 2]).await?;
             let domain = std::str::from_utf8(&buf[..len])
                 .map_err(|_| NebulaError::Protocol("invalid UTF-8 domain in SOCKS5".into()))?;
             let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
@@ -122,71 +122,76 @@ pub async fn handle_socks5_tcp_with_buf(
     udp_enabled: bool,
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
-    let mut header = [0u8; 2];
-    read_exact_prefixed(&mut initial, &mut stream, &mut header).await?;
-    if header[0] != 0x05 {
-        return Err(NebulaError::Protocol(format!(
-            "expected SOCKS5 version 5, got {}",
-            header[0]
-        )));
-    }
-    let nmethods = header[1] as usize;
-    let mut methods = vec![0u8; nmethods];
-    read_exact_prefixed(&mut initial, &mut stream, &mut methods).await?;
-    if !users.is_empty() {
-        if !methods.contains(&0x02) {
-            stream.write_all(&[0x05, 0xFF]).await?;
-            return Err(NebulaError::Auth(
-                "SOCKS5 client lacks username/password auth".into(),
+    let (cmd, dst) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut header = [0u8; 2];
+        read_exact_prefixed(&mut initial, &mut stream, &mut header).await?;
+        if header[0] != 0x05 {
+            return Err(NebulaError::Protocol(format!(
+                "expected SOCKS5 version 5, got {}",
+                header[0]
+            )));
+        }
+        let nmethods = header[1] as usize;
+        let mut methods = [0u8; 255];
+        read_exact_prefixed(&mut initial, &mut stream, &mut methods[..nmethods]).await?;
+        let methods = &methods[..nmethods];
+        if !users.is_empty() {
+            if !methods.contains(&0x02) {
+                stream.write_all(&[0x05, 0xFF]).await?;
+                return Err(NebulaError::Auth(
+                    "SOCKS5 client lacks username/password auth".into(),
+                ));
+            }
+            stream.write_all(&[0x05, 0x02]).await?;
+            stream.flush().await?;
+
+            let auth_ver = read_u8_prefixed(&mut initial, &mut stream).await?;
+            if auth_ver != 0x01 {
+                return Err(NebulaError::Auth(
+                    "invalid SOCKS5 auth subnegotiation version".into(),
+                ));
+            }
+            let ulen = read_u8_prefixed(&mut initial, &mut stream).await? as usize;
+            let mut user_bytes = [0u8; 255];
+            read_exact_prefixed(&mut initial, &mut stream, &mut user_bytes[..ulen]).await?;
+            let plen = read_u8_prefixed(&mut initial, &mut stream).await? as usize;
+            let mut pass_bytes = [0u8; 255];
+            read_exact_prefixed(&mut initial, &mut stream, &mut pass_bytes[..plen]).await?;
+
+            let username = std::str::from_utf8(&user_bytes[..ulen]).unwrap_or("");
+            let password = std::str::from_utf8(&pass_bytes[..plen]).unwrap_or("");
+            let ok = users
+                .iter()
+                .any(|u| u.username == username && u.password == password);
+            if !ok {
+                stream.write_all(&[0x01, 0x01]).await?;
+                stream.flush().await?;
+                return Err(NebulaError::Auth("SOCKS5 authentication failed".into()));
+            }
+            stream.write_all(&[0x01, 0x00]).await?;
+            stream.flush().await?;
+        } else {
+            if !methods.contains(&0x00) {
+                stream.write_all(&[0x05, 0xFF]).await?;
+                stream.flush().await?;
+                return Err(NebulaError::Auth("no acceptable SOCKS5 auth method".into()));
+            }
+            stream.write_all(&[0x05, 0x00]).await?;
+            stream.flush().await?;
+        }
+
+        let mut req_head = [0u8; 3];
+        read_exact_prefixed(&mut initial, &mut stream, &mut req_head).await?;
+        if req_head[0] != 0x05 {
+            return Err(NebulaError::Protocol(
+                "invalid SOCKS5 request version".into(),
             ));
         }
-        stream.write_all(&[0x05, 0x02]).await?;
-        stream.flush().await?;
-
-        let auth_ver = read_u8_prefixed(&mut initial, &mut stream).await?;
-        if auth_ver != 0x01 {
-            return Err(NebulaError::Auth(
-                "invalid SOCKS5 auth subnegotiation version".into(),
-            ));
-        }
-        let ulen = read_u8_prefixed(&mut initial, &mut stream).await? as usize;
-        let mut user_bytes = vec![0u8; ulen];
-        read_exact_prefixed(&mut initial, &mut stream, &mut user_bytes).await?;
-        let plen = read_u8_prefixed(&mut initial, &mut stream).await? as usize;
-        let mut pass_bytes = vec![0u8; plen];
-        read_exact_prefixed(&mut initial, &mut stream, &mut pass_bytes).await?;
-
-        let username = std::str::from_utf8(&user_bytes).unwrap_or("");
-        let password = std::str::from_utf8(&pass_bytes).unwrap_or("");
-        let ok = users
-            .iter()
-            .any(|u| u.username == username && u.password == password);
-        if !ok {
-            stream.write_all(&[0x01, 0x01]).await?;
-            stream.flush().await?;
-            return Err(NebulaError::Auth("SOCKS5 authentication failed".into()));
-        }
-        stream.write_all(&[0x01, 0x00]).await?;
-        stream.flush().await?;
-    } else {
-        if !methods.contains(&0x00) {
-            stream.write_all(&[0x05, 0xFF]).await?;
-            stream.flush().await?;
-            return Err(NebulaError::Auth("no acceptable SOCKS5 auth method".into()));
-        }
-        stream.write_all(&[0x05, 0x00]).await?;
-        stream.flush().await?;
-    }
-
-    let mut req_head = [0u8; 3];
-    read_exact_prefixed(&mut initial, &mut stream, &mut req_head).await?;
-    if req_head[0] != 0x05 {
-        return Err(NebulaError::Protocol(
-            "invalid SOCKS5 request version".into(),
-        ));
-    }
-    let cmd = req_head[1];
-    let dst = decode_target_prefixed(&mut initial, &mut stream).await?;
+        let dst = decode_target_prefixed(&mut initial, &mut stream).await?;
+        Ok((req_head[1], dst))
+    })
+    .await
+    .map_err(|_| NebulaError::Timeout("SOCKS5 handshake timeout".into()))??;
     if cmd == 0x01 {
         let mut reply = BytesMut::with_capacity(32);
         reply.put_slice(&[0x05, 0x00, 0x00]);
@@ -198,7 +203,6 @@ pub async fn handle_socks5_tcp_with_buf(
         if initial.is_empty() {
             drop(initial);
             drop(reply);
-            drop(methods);
             return handler.handle_tcp_native(stream, meta).await;
         }
         let wrapped: ProxyStream = Box::new(PrefixedStream::new(Box::new(stream), initial));
@@ -219,23 +223,29 @@ pub async fn handle_socks5_tcp_with_buf(
             .as_ip()
             .filter(|ip| !ip.is_unspecified())
             .map(|ip| SocketAddr::new(ip, dst.port));
+        let udp_cancel = tokio_util::sync::CancellationToken::new();
         let pc: Box<dyn PacketConn> = Box::new(Socks5InboundPacketConn {
             socket: udp_sock,
             client_addr: Mutex::new(client_hint),
+            cancel: udp_cancel.clone(),
         });
         let meta = SessionMetadata::new(tag, "socks5", Network::Udp, peer, dst);
+        let mut handle_fut = std::pin::pin!(handler.handle_udp(pc, meta));
         let mut ctrl_buf = [0u8; 16];
         let udp_res = tokio::select! {
-            r = handler.handle_udp(pc, meta) => r,
+            r = &mut handle_fut => r,
             _ = async {
                 loop {
-                    match tokio::time::timeout(std::time::Duration::from_secs(300), stream.read(&mut ctrl_buf)).await {
-                        Ok(Ok(0)) | Ok(Err(_)) => break,
-                        Ok(Ok(_)) => continue,
-                        Err(_) => continue,
+                    match stream.read(&mut ctrl_buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
                     }
                 }
-            } => Ok(()),
+            } => {
+                udp_cancel.cancel();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle_fut).await;
+                Ok(())
+            }
         };
         return udp_res;
     }
@@ -370,25 +380,33 @@ pub async fn handle_socks5_stream_with_buf<S: AsyncStream>(
                 .as_ip()
                 .filter(|ip| !ip.is_unspecified())
                 .map(|ip| SocketAddr::new(ip, dst.port));
+            let udp_cancel = tokio_util::sync::CancellationToken::new();
             let client_pc = Box::new(Socks5InboundPacketConn {
                 socket: udp_sock,
                 client_addr: Mutex::new(client_hint),
+                cancel: udp_cancel.clone(),
             });
             let meta = SessionMetadata::new(tag, "socks5", Network::Udp, peer, dst);
-            let relay_task = tokio::spawn(async move {
+            let mut relay_task = tokio::spawn(async move {
                 let _ = handler.handle_udp(client_pc, meta).await;
             });
 
-            // Keep UDP association alive until TCP control channel closes.
+            // Keep UDP association alive until either TCP control closes or relay finishes.
             let mut drain = [0u8; 64];
-            loop {
-                match tokio::time::timeout(Duration::from_secs(300), stream.read(&mut drain)).await
-                {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                    Ok(Ok(_)) => {}
+            tokio::select! {
+                _ = &mut relay_task => {}
+                _ = async {
+                    loop {
+                        match stream.read(&mut drain).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                } => {
+                    udp_cancel.cancel();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), relay_task).await;
                 }
             }
-            relay_task.abort();
             Ok(())
         }
         other => {
@@ -405,37 +423,50 @@ pub async fn handle_socks5_stream_with_buf<S: AsyncStream>(
 struct Socks5InboundPacketConn {
     socket: Arc<UdpSocket>,
     client_addr: Mutex<Option<SocketAddr>>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 #[async_trait]
 impl PacketConn for Socks5InboundPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut buf = nebula_core::UdpBufPool::global().checkout();
-        let (n, src_sock) = self.socket.recv_from(&mut buf).await?;
-        if n < 4 {
-            return Err(NebulaError::Protocol(
-                "truncated SOCKS5 UDP datagram".into(),
-            ));
-        }
-        if buf[2] != 0x00 {
-            return Err(NebulaError::Unsupported(
-                "fragmented SOCKS5 UDP datagram".into(),
-            ));
-        }
-        {
-            let mut hint = self.client_addr.lock().await;
-            if hint.is_none() || hint.is_some_and(|a| a.port() == 0) {
-                *hint = Some(src_sock);
+        loop {
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    return Err(NebulaError::Closed("SOCKS5 UDP association closed".into()));
+                }
+                res = self.socket.readable() => {
+                    res?;
+                }
             }
+            // Checkout 64 KiB pooled buffer only when data is actually ready (0 bytes held while idle).
+            let mut buf = nebula_core::UdpBufPool::global().checkout();
+            let (n, src_sock) = match self.socket.try_recv_from(&mut buf) {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if n < 4 || buf[2] != 0x00 {
+                continue;
+            }
+            {
+                let mut hint = self.client_addr.lock().await;
+                if hint.is_none() || hint.is_some_and(|a| a.port() == 0) {
+                    *hint = Some(src_sock);
+                } else if hint.is_some_and(|a| a != src_sock) {
+                    continue;
+                }
+            }
+            let mut cursor = Cursor::new(&buf[3..n]);
+            let Ok(dst) = TargetAddr::decode_socks5(&mut cursor).await else {
+                continue;
+            };
+            let pos = 3 + cursor.position() as usize;
+            return Ok(Packet {
+                src: Some(TargetAddr::from_socket_addr(src_sock)),
+                dst,
+                payload: Bytes::copy_from_slice(&buf[pos..n]),
+            });
         }
-        let mut cursor = Cursor::new(&buf[3..n]);
-        let dst = TargetAddr::decode_socks5(&mut cursor).await?;
-        let pos = 3 + cursor.position() as usize;
-        Ok(Packet {
-            src: Some(TargetAddr::from_socket_addr(src_sock)),
-            dst,
-            payload: Bytes::copy_from_slice(&buf[pos..n]),
-        })
     }
 
     async fn send_packet(&self, packet: Packet) -> Result<()> {
@@ -458,6 +489,7 @@ impl PacketConn for Socks5InboundPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
+        self.cancel.cancel();
         Ok(())
     }
 }
@@ -496,7 +528,10 @@ impl Socks5Inbound {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 res = listener.accept() => {
-                    let Ok((stream, peer)) = res else { continue };
+                    let Ok((stream, peer)) = res else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let tag = Arc::clone(&self.tag);
                     let users = Arc::clone(&self.users);

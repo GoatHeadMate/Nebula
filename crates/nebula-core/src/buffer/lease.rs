@@ -65,8 +65,14 @@ impl ByteLease {
     /// Panics if `other` belongs to a different [`ScopedByteBudget`] or direction.
     #[inline]
     pub fn merge(&mut self, mut other: Self) {
-        debug_assert!(Arc::ptr_eq(&self.budget, &other.budget));
-        debug_assert_eq!(self.dir, other.dir);
+        assert!(
+            Arc::ptr_eq(&self.budget, &other.budget),
+            "cannot merge ByteLease from different ScopedByteBudget"
+        );
+        assert_eq!(
+            self.dir, other.dir,
+            "cannot merge ByteLease with different BudgetDirection"
+        );
         self.bytes += other.bytes;
         other.bytes = 0;
     }

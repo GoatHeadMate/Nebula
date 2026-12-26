@@ -1,5 +1,6 @@
 //! Broadcast log bus and ring buffer powering `/v1/ws/logs`.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,7 +27,7 @@ impl LogBus {
 
     /// Creates a new log bus optionally disabling ring-buffer recording when no API is exposed.
     pub fn new_with_enabled(capacity: usize, record_ring: bool) -> Self {
-        let cap = capacity.max(16);
+        let cap = capacity.clamp(16, 16_384);
         let (tx, _) = broadcast::channel(cap);
         Self {
             capacity: cap,
@@ -39,6 +40,12 @@ impl LogBus {
             tx,
             sub_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Returns `true` when either ring-buffer recording is enabled or at least one live subscriber is attached.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.record_ring || self.has_subscribers()
     }
 
     #[inline]
@@ -59,11 +66,11 @@ impl LogBus {
     /// Publishes a structured log entry.
     pub fn publish(
         &self,
-        level: impl Into<String>,
-        target: impl Into<String>,
+        level: impl Into<Cow<'static, str>>,
+        target: impl Into<Cow<'static, str>>,
         message: impl Into<String>,
     ) {
-        if !self.record_ring && !self.has_subscribers() {
+        if !self.is_active() {
             return;
         }
         self.publish_inner(level.into(), target.into(), message.into());
@@ -77,13 +84,18 @@ impl LogBus {
         target: &'static str,
         message: impl FnOnce() -> String,
     ) {
-        if !self.record_ring && !self.has_subscribers() {
+        if !self.is_active() {
             return;
         }
-        self.publish_inner(level.to_owned(), target.to_owned(), message());
+        self.publish_inner(Cow::Borrowed(level), Cow::Borrowed(target), message());
     }
 
-    fn publish_inner(&self, level: String, target: String, message: String) {
+    fn publish_inner(
+        &self,
+        level: Cow<'static, str>,
+        target: Cow<'static, str>,
+        message: String,
+    ) {
         let entry = LogEntry {
             timestamp: Utc::now(),
             level,

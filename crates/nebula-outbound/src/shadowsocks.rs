@@ -535,7 +535,8 @@ impl AsyncRead for SsTcpStream {
                 let n = buf.remaining().min(self.plain_in.len());
                 buf.put_slice(&self.plain_in[..n]);
                 self.plain_in.advance(n);
-                if self.plain_in.is_empty() && self.plain_in.capacity() > 64 * 1024 {
+                if self.plain_in.is_empty() && self.plain_in.capacity() > 0 {
+                    // Drop refcount sharing with raw_in so raw_in can reclaim front space in place.
                     self.plain_in = BytesMut::new();
                 }
                 return Poll::Ready(Ok(()));
@@ -576,6 +577,9 @@ impl AsyncWrite for SsTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let this = &mut *self;
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {

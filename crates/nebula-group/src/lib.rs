@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
 use nebula_config::{GroupConfig, GroupKind, LoadBalanceStrategy};
 use nebula_core::{
     NebulaError, Outbound, PacketConn, ProxyStream, Result, SessionMetadata, TargetAddr,
@@ -68,6 +68,10 @@ pub trait ProxyGroup: Outbound + Send + Sync {
     /// Returns the currently active member tag and outbound (used to build full `outbound_chain`).
     fn active_member_outbound(&self) -> Option<(String, Arc<dyn Outbound>)> {
         None
+    }
+    /// Returns the currently active member tag without cloning its `Arc<dyn Outbound>`.
+    fn active_member_tag(&self) -> Option<String> {
+        self.active_member_outbound().map(|(tag, _)| tag)
     }
 }
 
@@ -211,6 +215,15 @@ impl ProxyGroup for SelectorGroup {
             .find(|m| m.tag == active)
             .or_else(|| self.members.first())
             .map(|m| (m.tag.clone(), Arc::clone(&m.outbound)))
+    }
+
+    fn active_member_tag(&self) -> Option<String> {
+        let active = self.selected.read().clone();
+        if self.members.iter().any(|m| m.tag == active) {
+            Some(active)
+        } else {
+            self.members.first().map(|m| m.tag.clone())
+        }
     }
 }
 
@@ -414,6 +427,15 @@ impl ProxyGroup for UrlTestGroup {
             .or_else(|| self.members.first())
             .map(|m| (m.tag.clone(), Arc::clone(&m.outbound)))
     }
+
+    fn active_member_tag(&self) -> Option<String> {
+        let active = self.selected.read().clone();
+        if self.members.iter().any(|m| m.tag == active) {
+            Some(active)
+        } else {
+            self.members.first().map(|m| m.tag.clone())
+        }
+    }
 }
 
 /// Picks the first healthy member in configured order.
@@ -593,6 +615,15 @@ impl ProxyGroup for FallbackGroup {
             .or_else(|| self.members.first())
             .map(|m| (m.tag.clone(), Arc::clone(&m.outbound)))
     }
+
+    fn active_member_tag(&self) -> Option<String> {
+        let active = self.selected.read().clone();
+        if self.members.iter().any(|m| m.tag == active) {
+            Some(active)
+        } else {
+            self.members.first().map(|m| m.tag.clone())
+        }
+    }
 }
 
 /// Distributes connections across healthy members via Round-Robin or Consistent Hashing.
@@ -757,7 +788,7 @@ pub fn resolve_outbound_chain(start_tag: &str, groups: &[Arc<dyn ProxyGroup>]) -
         let Some(group) = groups.iter().find(|g| g.tag() == current) else {
             break;
         };
-        let Some((next_tag, _)) = group.active_member_outbound() else {
+        let Some(next_tag) = group.active_member_tag() else {
             break;
         };
         if chain.contains(&next_tag) {
@@ -768,29 +799,58 @@ pub fn resolve_outbound_chain(start_tag: &str, groups: &[Arc<dyn ProxyGroup>]) -
     chain
 }
 
+async fn probe_member(
+    tag: String,
+    ob: Arc<dyn Outbound>,
+    url: String,
+    timeout: Duration,
+    expected_status: Option<String>,
+) -> (String, Option<u64>) {
+    let delay =
+        probe::probe_outbound_http_delay_with_status(&ob, &url, timeout, expected_status.as_deref())
+            .await;
+    (tag, delay)
+}
+
 async fn run_member_probes(
     members: &[MemberEntry],
     url: &str,
     timeout: Duration,
     expected_status: Option<&str>,
 ) -> HashMap<String, Option<u64>> {
-    let futs = members.iter().map(|m| {
-        let tag = m.tag.clone();
-        let ob = Arc::clone(&m.outbound);
-        let url_owned = url.to_string();
-        let exp_owned = expected_status.map(ToString::to_string);
-        async move {
-            let delay = probe::probe_outbound_http_delay_with_status(
-                &ob,
-                &url_owned,
+    const MAX_CONCURRENT_PROBES: usize = 16;
+
+    let mut iter = members.iter().map(|m| (m.tag.clone(), Arc::clone(&m.outbound)));
+    let mut futs = FuturesUnordered::new();
+    let mut results = HashMap::with_capacity(members.len());
+
+    for _ in 0..MAX_CONCURRENT_PROBES {
+        let Some((tag, ob)) = iter.next() else {
+            break;
+        };
+        futs.push(probe_member(
+            tag,
+            ob,
+            url.to_string(),
+            timeout,
+            expected_status.map(ToString::to_string),
+        ));
+    }
+
+    while let Some((tag, delay)) = futs.next().await {
+        results.insert(tag, delay);
+        if let Some((next_tag, next_ob)) = iter.next() {
+            futs.push(probe_member(
+                next_tag,
+                next_ob,
+                url.to_string(),
                 timeout,
-                exp_owned.as_deref(),
-            )
-            .await;
-            (tag, delay)
+                expected_status.map(ToString::to_string),
+            ));
         }
-    });
-    join_all(futs).await.into_iter().collect()
+    }
+
+    results
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {

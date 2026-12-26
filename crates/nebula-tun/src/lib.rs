@@ -175,7 +175,7 @@ impl Inbound for TunInbound {
             if self.auto_route {
                 for cmd in self.setup_commands() {
                     if let Some((bin, args)) = cmd.split_first() {
-                        let _ = std::process::Command::new(bin).args(args).status();
+                        let _ = tokio::process::Command::new(bin).args(args).status().await;
                     }
                 }
             }

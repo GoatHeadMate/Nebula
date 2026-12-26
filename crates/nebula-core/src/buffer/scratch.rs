@@ -16,6 +16,7 @@ thread_local! {
 /// across caller closures or nested `poll_read` / `poll_write` calls.
 pub struct ScratchGuard {
     buf: Option<Vec<u8>>,
+    len: usize,
 }
 
 impl Deref for ScratchGuard {
@@ -23,14 +24,15 @@ impl Deref for ScratchGuard {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.buf.as_deref().expect("scratch buffer present")
+        &self.buf.as_deref().expect("scratch buffer present")[..self.len]
     }
 }
 
 impl DerefMut for ScratchGuard {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.buf.as_deref_mut().expect("scratch buffer present")
+        let len = self.len;
+        &mut self.buf.as_deref_mut().expect("scratch buffer present")[..len]
     }
 }
 
@@ -64,17 +66,17 @@ pub fn checkout_scratch(size: usize) -> ScratchGuard {
         .ok()
         .flatten();
 
-    let mut buf = match popped {
+    let buf = match popped {
         Some(mut b) => {
-            if b.len() != size {
+            if b.len() < size {
                 b.resize(size, 0);
             }
             b
         }
         None => vec![0u8; size],
     };
-    if buf.len() != size {
-        buf.resize(size, 0);
+    ScratchGuard {
+        buf: Some(buf),
+        len: size,
     }
-    ScratchGuard { buf: Some(buf) }
 }

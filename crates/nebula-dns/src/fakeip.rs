@@ -28,7 +28,10 @@ struct PoolState<Ip: Copy + Eq + std::hash::Hash> {
 
 impl<Ip: Copy + Eq + std::hash::Hash> PoolState<Ip> {
     fn new(start: u128, end: u128, capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity.max(1)).unwrap();
+        let total = end.checked_sub(start).map_or(0, |d| d.saturating_add(1));
+        let max_by_cidr = total.min(usize::MAX as u128) as usize;
+        let effective = capacity.max(1).min(max_by_cidr.max(1));
+        let cap = NonZeroUsize::new(effective).unwrap();
         Self {
             start,
             end,

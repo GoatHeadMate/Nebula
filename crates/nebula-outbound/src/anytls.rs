@@ -84,6 +84,14 @@ struct PooledSession {
     alive: Arc<AtomicBool>,
     next_sid: AtomicU32,
     last_used: Mutex<Instant>,
+    shutdown: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for PooledSession {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.shutdown.notify_waiters();
+    }
 }
 
 impl PooledSession {
@@ -119,12 +127,15 @@ fn spawn_anytls_session(stream: ProxyStream, password_hash: [u8; 32]) -> Arc<Poo
     let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let alive = Arc::new(AtomicBool::new(true));
+    let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let (mut rd, mut wr) = tokio::io::split(stream);
     let write_alive = Arc::clone(&alive);
-    let write_tx_pong = write_tx.clone();
+    let write_shutdown = Arc::clone(&shutdown);
+    let write_tx_pong = write_tx.downgrade();
     let read_streams = Arc::clone(&streams);
     let read_alive = Arc::clone(&alive);
+    let read_shutdown = Arc::clone(&shutdown);
 
     let auth_hdr = build_auth_header(&password_hash);
     let settings = AnyTlsFrame {
@@ -141,33 +152,65 @@ fn spawn_anytls_session(stream: ProxyStream, password_hash: [u8; 32]) -> Arc<Poo
             write_alive.store(false, Ordering::Relaxed);
             return;
         }
-        while let Some(frame) = write_rx.recv().await {
-            let encoded = frame.encode();
-            if wr.write_all(&encoded).await.is_err() {
-                break;
-            }
-            if write_rx.is_empty() && wr.flush().await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                _ = write_shutdown.notified() => break,
+                maybe_frame = write_rx.recv() => {
+                    let Some(frame) = maybe_frame else { break };
+                    let encoded = frame.encode();
+                    if wr.write_all(&encoded).await.is_err() {
+                        break;
+                    }
+                    if write_rx.is_empty() && wr.flush().await.is_err() {
+                        break;
+                    }
+                }
             }
         }
+        let _ = wr.shutdown().await;
         write_alive.store(false, Ordering::Relaxed);
     });
 
     tokio::spawn(async move {
-        while let Ok(frame) = AnyTlsFrame::read_from(&mut rd).await {
+        loop {
+            let frame = tokio::select! {
+                _ = read_shutdown.notified() => break,
+                res = AnyTlsFrame::read_from(&mut rd) => {
+                    match res {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    }
+                }
+            };
             match frame.cmd {
                 CMD_WASTE | CMD_SERVER_SETTINGS | CMD_SYNACK | CMD_HEART_RESPONSE => {}
                 CMD_HEART_REQUEST => {
-                    let _ = write_tx_pong.try_send(AnyTlsFrame {
-                        cmd: CMD_HEART_RESPONSE,
-                        sid: frame.sid,
-                        payload: Bytes::new(),
-                    });
+                    if let Some(tx) = write_tx_pong.upgrade() {
+                        let _ = tx.try_send(AnyTlsFrame {
+                            cmd: CMD_HEART_RESPONSE,
+                            sid: frame.sid,
+                            payload: Bytes::new(),
+                        });
+                    } else {
+                        break;
+                    }
                 }
                 CMD_PSH => {
                     let tx = read_streams.lock().get(&frame.sid).cloned();
                     if let Some(tx) = tx {
-                        let _ = tx.send(frame.payload).await;
+                        let delivered = match tx.try_send(frame.payload) {
+                            Ok(()) => true,
+                            Err(mpsc::error::TrySendError::Full(p)) => tokio::time::timeout(
+                                Duration::from_secs(5),
+                                tx.send(p),
+                            )
+                            .await
+                            .is_ok_and(|r| r.is_ok()),
+                            Err(mpsc::error::TrySendError::Closed(_)) => false,
+                        };
+                        if !delivered {
+                            read_streams.lock().remove(&frame.sid);
+                        }
                     }
                 }
                 CMD_FIN => {
@@ -186,6 +229,7 @@ fn spawn_anytls_session(stream: ProxyStream, password_hash: [u8; 32]) -> Arc<Poo
         alive,
         next_sid: AtomicU32::new(1),
         last_used: Mutex::new(Instant::now()),
+        shutdown,
     })
 }
 
@@ -267,10 +311,20 @@ impl Outbound for AnyTlsOutbound {
         let session = self.acquire_session(meta).await?;
         let sid = session.next_sid.fetch_add(1, Ordering::Relaxed);
 
-        let (rx_tx, rx_rx) = mpsc::channel::<Bytes>(128);
+        let (rx_tx, rx_rx) = mpsc::channel::<Bytes>(64);
         session.streams.lock().insert(sid, rx_tx);
+        let stream_obj = AnyTlsStream {
+            sid,
+            write_tx: session.write_tx.clone(),
+            streams: Arc::clone(&session.streams),
+            rx: rx_rx,
+            read_buf: BytesMut::new(),
+            closed: false,
+            reserve_fut: std::sync::Mutex::new(None),
+        };
 
         // Send SYN frame, optional small WASTE padding, and SOCKS5 destination address.
+        // `stream_obj`'s Drop removes `sid` automatically if any step errors or cancels.
         let mut addr_buf = BytesMut::new();
         dst.encode_socks5(&mut addr_buf)?;
 
@@ -285,14 +339,14 @@ impl Outbound for AnyTlsOutbound {
             .map_err(|_| NebulaError::Closed("AnyTLS session write closed".into()))?;
 
         let waste_len = (rand::random::<u8>() % 24) as usize + 8;
-        let mut waste = vec![0u8; waste_len];
-        rand::thread_rng().fill_bytes(&mut waste);
+        let mut waste = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut waste[..waste_len]);
         let _ = session
             .write_tx
             .send(AnyTlsFrame {
                 cmd: CMD_WASTE,
                 sid: 0,
-                payload: Bytes::from(waste),
+                payload: Bytes::copy_from_slice(&waste[..waste_len]),
             })
             .await;
 
@@ -306,15 +360,7 @@ impl Outbound for AnyTlsOutbound {
             .await
             .map_err(|_| NebulaError::Closed("AnyTLS session write closed".into()))?;
 
-        Ok(Box::new(AnyTlsStream {
-            sid,
-            write_tx: session.write_tx.clone(),
-            streams: Arc::clone(&session.streams),
-            rx: rx_rx,
-            read_buf: BytesMut::new(),
-            closed: false,
-            reserve_fut: std::sync::Mutex::new(None),
-        }))
+        Ok(Box::new(stream_obj))
     }
 
     async fn dial_udp(
@@ -410,13 +456,15 @@ impl AsyncWrite for AnyTlsStream {
             )));
         }
         let len = buf.len().min(MAX_FRAME_PAYLOAD);
-        let frame = AnyTlsFrame {
-            cmd: CMD_PSH,
-            sid: this.sid,
-            payload: Bytes::copy_from_slice(&buf[..len]),
-        };
-        if let Ok(permit) = this.write_tx.clone().try_reserve_owned() {
-            permit.send(frame);
+        if len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        if let Ok(permit) = this.write_tx.try_reserve() {
+            permit.send(AnyTlsFrame {
+                cmd: CMD_PSH,
+                sid: this.sid,
+                payload: Bytes::copy_from_slice(&buf[..len]),
+            });
             return Poll::Ready(Ok(len));
         }
         let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
@@ -425,7 +473,11 @@ impl AsyncWrite for AnyTlsStream {
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(permit)) => {
                 *guard = None;
-                permit.send(frame);
+                permit.send(AnyTlsFrame {
+                    cmd: CMD_PSH,
+                    sid: this.sid,
+                    payload: Bytes::copy_from_slice(&buf[..len]),
+                });
                 Poll::Ready(Ok(len))
             }
             Poll::Ready(Err(_)) => {
@@ -446,7 +498,7 @@ impl AsyncWrite for AnyTlsStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.closed {
             self.closed = true;
-            self.streams.lock().remove(&self.sid);
+            // Keep `sid` in `self.streams` until Drop so TCP half-close reads still succeed.
             let _ = self.write_tx.try_send(AnyTlsFrame {
                 cmd: CMD_FIN,
                 sid: self.sid,

@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{Request, header};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use nebula_config::{DnsUpstreamConfig, DnsUpstreamKind};
 use nebula_core::{
@@ -338,7 +338,8 @@ impl DnsUpstream for UdpUpstream {
             IpAddr::V6(_) => "[::]:0".parse().unwrap(),
         };
         let sock = UdpSocket::bind(bind_addr).await?;
-        sock.send_to(&outgoing, self.address).await?;
+        sock.connect(self.address).await?;
+        sock.send(&outgoing).await?;
         let mut buf = vec![0u8; 4096];
         let deadline = tokio::time::Instant::now() + self.timeout;
         loop {
@@ -350,7 +351,7 @@ impl DnsUpstream for UdpUpstream {
                 )));
             }
             let step = (deadline - now).min(Duration::from_millis(400));
-            let (n, _) = match timeout(step, sock.recv_from(&mut buf)).await {
+            let n = match timeout(step, sock.recv(&mut buf)).await {
                 Ok(res) => res?,
                 Err(_) => {
                     if tokio::time::Instant::now() >= deadline {
@@ -359,7 +360,7 @@ impl DnsUpstream for UdpUpstream {
                             self.tag
                         )));
                     }
-                    let _ = sock.send_to(&outgoing, self.address).await;
+                    let _ = sock.send(&outgoing).await;
                     continue;
                 }
             };
@@ -449,6 +450,11 @@ impl DnsUpstream for DotUpstream {
     }
 }
 
+type DohPoolEntry = (
+    hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    tokio::task::JoinHandle<()>,
+);
+
 /// DNS-over-HTTPS (RFC 8484 POST) upstream over pure-Rust `hyper` + `tokio-rustls`.
 pub struct DohUpstream {
     tag: String,
@@ -461,6 +467,7 @@ pub struct DohUpstream {
     timeout: Duration,
     dialer_proxy: Option<String>,
     outbounds: OutboundLookupSlot,
+    pool: tokio::sync::Mutex<Option<DohPoolEntry>>,
 }
 
 impl DohUpstream {
@@ -527,6 +534,7 @@ impl DohUpstream {
             timeout,
             dialer_proxy,
             outbounds,
+            pool: tokio::sync::Mutex::new(None),
         })
     }
 }
@@ -538,29 +546,41 @@ impl DnsUpstream for DohUpstream {
     }
 
     async fn exchange(&self, query_wire: &[u8]) -> Result<Vec<u8>> {
+        const MAX_DOH_BODY_BYTES: usize = 65_535;
         let work = async {
-            let tcp = dial_tcp_host_via_opt_proxy(
-                &self.connect_host,
-                self.connect_port,
-                self.dialer_proxy.as_deref(),
-                &self.outbounds,
-            )
-            .await?;
-            let connector = TlsConnector::from(Arc::clone(&self.tls));
-            let sni = parse_server_name(&self.server_name)?;
-            let tls_stream = connector
-                .connect(sni, tcp)
-                .await
-                .map_err(|e| NebulaError::Tls(format!("DoH TLS handshake failed: {e}")))?;
+            let mut pooled = self.pool.lock().await;
+            let need_connect = match pooled.as_ref() {
+                Some((s, _)) => s.is_closed(),
+                None => true,
+            };
+            if need_connect {
+                if let Some((_, old_task)) = pooled.take() {
+                    old_task.abort();
+                }
+                let tcp = dial_tcp_host_via_opt_proxy(
+                    &self.connect_host,
+                    self.connect_port,
+                    self.dialer_proxy.as_deref(),
+                    &self.outbounds,
+                )
+                .await?;
+                let connector = TlsConnector::from(Arc::clone(&self.tls));
+                let sni = parse_server_name(&self.server_name)?;
+                let tls_stream = connector
+                    .connect(sni, tcp)
+                    .await
+                    .map_err(|e| NebulaError::Tls(format!("DoH TLS handshake failed: {e}")))?;
 
-            let io = TokioIo::new(tls_stream);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|e| NebulaError::Dns(format!("DoH HTTP handshake failed: {e}")))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-
+                let io = TokioIo::new(tls_stream);
+                let (sender, conn) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| NebulaError::Dns(format!("DoH HTTP handshake failed: {e}")))?;
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                *pooled = Some((sender, conn_task));
+            }
+            let (sender, _) = pooled.as_mut().unwrap();
             let req = Request::builder()
                 .method(http::Method::POST)
                 .uri(&self.path_and_query)
@@ -570,21 +590,64 @@ impl DnsUpstream for DohUpstream {
                 .body(Full::new(Bytes::copy_from_slice(query_wire)))
                 .map_err(|e| NebulaError::Dns(format!("DoH request build failed: {e}")))?;
 
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| NebulaError::Dns(format!("DoH request failed: {e}")))?;
+            let resp = match sender.send_request(req).await {
+                Ok(r) => r,
+                Err(_) => {
+                    // Retry once on a fresh connection if the pooled keep-alive socket closed.
+                    if let Some((_, old_task)) = pooled.take() {
+                        old_task.abort();
+                    }
+                    let tcp = dial_tcp_host_via_opt_proxy(
+                        &self.connect_host,
+                        self.connect_port,
+                        self.dialer_proxy.as_deref(),
+                        &self.outbounds,
+                    )
+                    .await?;
+                    let connector = TlsConnector::from(Arc::clone(&self.tls));
+                    let sni = parse_server_name(&self.server_name)?;
+                    let tls_stream = connector
+                        .connect(sni, tcp)
+                        .await
+                        .map_err(|e| NebulaError::Tls(format!("DoH TLS handshake failed: {e}")))?;
+                    let io = TokioIo::new(tls_stream);
+                    let (mut new_sender, conn) = hyper::client::conn::http1::handshake(io)
+                        .await
+                        .map_err(|e| NebulaError::Dns(format!("DoH HTTP handshake failed: {e}")))?;
+                    let conn_task = tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let req2 = Request::builder()
+                        .method(http::Method::POST)
+                        .uri(&self.path_and_query)
+                        .header(header::HOST, &self.authority)
+                        .header(header::CONTENT_TYPE, "application/dns-message")
+                        .header(header::ACCEPT, "application/dns-message")
+                        .body(Full::new(Bytes::copy_from_slice(query_wire)))
+                        .map_err(|e| NebulaError::Dns(format!("DoH request build failed: {e}")))?;
+                    let r = new_sender
+                        .send_request(req2)
+                        .await
+                        .map_err(|e| NebulaError::Dns(format!("DoH request failed: {e}")))?;
+                    *pooled = Some((new_sender, conn_task));
+                    r
+                }
+            };
+            drop(pooled);
             if !resp.status().is_success() {
                 return Err(NebulaError::Dns(format!(
                     "DoH server returned HTTP {}",
                     resp.status()
                 )));
             }
-            let body = resp
-                .into_body()
+            let body = Limited::new(resp.into_body(), MAX_DOH_BODY_BYTES)
                 .collect()
                 .await
-                .map_err(|e| NebulaError::Dns(format!("DoH body read failed: {e}")))?
+                .map_err(|e| {
+                    NebulaError::Dns(format!(
+                        "DoH body read failed or exceeded {MAX_DOH_BODY_BYTES} bytes: {e}"
+                    ))
+                })?
                 .to_bytes();
             Ok(body.to_vec())
         };
@@ -601,6 +664,7 @@ pub struct DoqUpstream {
     server_name: String,
     quic_client_config: quinn::ClientConfig,
     timeout: Duration,
+    conn_state: tokio::sync::Mutex<Option<(quinn::Endpoint, quinn::Connection)>>,
 }
 
 impl DoqUpstream {
@@ -621,6 +685,7 @@ impl DoqUpstream {
             server_name,
             quic_client_config: client_config,
             timeout,
+            conn_state: tokio::sync::Mutex::new(None),
         })
     }
 }
@@ -636,19 +701,38 @@ impl DnsUpstream for DoqUpstream {
             return Err(NebulaError::Dns("query too short".into()));
         }
         let work = async {
-            let bind_addr: SocketAddr = match self.address.ip() {
-                IpAddr::V4(v4) if v4.is_loopback() => "127.0.0.1:0".parse().unwrap(),
-                IpAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
-                IpAddr::V6(v6) if v6.is_loopback() => "[::1]:0".parse().unwrap(),
-                IpAddr::V6(_) => "[::]:0".parse().unwrap(),
+            let conn = {
+                let mut guard = self.conn_state.lock().await;
+                let need_new = match guard.as_ref() {
+                    Some((_, c)) => c.close_reason().is_some(),
+                    None => true,
+                };
+                if need_new {
+                    let endpoint = match guard.as_ref() {
+                        Some((ep, _)) => ep.clone(),
+                        None => {
+                            let bind_addr: SocketAddr = match self.address.ip() {
+                                IpAddr::V4(v4) if v4.is_loopback() => "127.0.0.1:0".parse().unwrap(),
+                                IpAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+                                IpAddr::V6(v6) if v6.is_loopback() => "[::1]:0".parse().unwrap(),
+                                IpAddr::V6(_) => "[::]:0".parse().unwrap(),
+                            };
+                            let mut ep = quinn::Endpoint::client(bind_addr)?;
+                            ep.set_default_client_config(self.quic_client_config.clone());
+                            ep
+                        }
+                    };
+                    let c = endpoint
+                        .connect(self.address, &self.server_name)
+                        .map_err(|e| NebulaError::Dns(format!("DoQ connect setup failed: {e}")))?
+                        .await
+                        .map_err(|e| NebulaError::Dns(format!("DoQ connect failed: {e}")))?;
+                    *guard = Some((endpoint, c.clone()));
+                    c
+                } else {
+                    guard.as_ref().unwrap().1.clone()
+                }
             };
-            let mut endpoint = quinn::Endpoint::client(bind_addr)?;
-            endpoint.set_default_client_config(self.quic_client_config.clone());
-            let conn = endpoint
-                .connect(self.address, &self.server_name)
-                .map_err(|e| NebulaError::Dns(format!("DoQ connect setup failed: {e}")))?
-                .await
-                .map_err(|e| NebulaError::Dns(format!("DoQ connect failed: {e}")))?;
 
             let (mut send, mut recv) = conn
                 .open_bi()
@@ -685,8 +769,6 @@ impl DnsUpstream for DoqUpstream {
                 resp[0] = orig_id[0];
                 resp[1] = orig_id[1];
             }
-            conn.close(0u32.into(), b"done");
-            endpoint.wait_idle().await;
             Ok(resp)
         };
         timeout(self.timeout, work).await.map_err(|_| {

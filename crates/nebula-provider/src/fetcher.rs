@@ -1,12 +1,13 @@
 //! ETag-aware HTTP/HTTPS and local-file provider fetcher with atomic disk cache fallback.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, StatusCode, Uri, header};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
 use nebula_config::{
     OutboundConfig, ProxyProviderConfig, RuleProviderConfig, RuleSetBehavior, RuleSetFormat,
@@ -34,6 +35,27 @@ pub struct FetchedContent {
     pub not_modified: bool,
 }
 
+const MAX_PROVIDER_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GEODATA_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn cached_tls_client_config(insecure: bool) -> Result<Arc<rustls::ClientConfig>> {
+    static SECURE: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static INSECURE: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let slot = if insecure { &INSECURE } else { &SECURE };
+    if let Some(cfg) = slot.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let built = Arc::new(build_tls_client_config(
+        insecure,
+        None,
+        vec![b"http/1.1".to_vec()],
+    )?);
+    let _ = slot.set(Arc::clone(&built));
+    Ok(built)
+}
+
 /// Fetches remote HTTP/HTTPS resources with `If-None-Match` ETag support and local disk cache.
 pub async fn fetch_source(
     source: &str,
@@ -44,7 +66,13 @@ pub async fn fetch_source(
 ) -> Result<FetchedContent> {
     if !source.starts_with("http://") && !source.starts_with("https://") {
         let path = Path::new(source);
-        let bytes = std::fs::read(path)?;
+        let meta = tokio::fs::metadata(path).await?;
+        if meta.len() > MAX_PROVIDER_BODY_BYTES as u64 {
+            return Err(NebulaError::Config(format!(
+                "local provider '{source}' exceeds 16 MiB limit"
+            )));
+        }
+        let bytes = tokio::fs::read(path).await?;
         return Ok(FetchedContent {
             bytes,
             etag: None,
@@ -53,20 +81,34 @@ pub async fn fetch_source(
         });
     }
 
-    let sidecar_etag = etag.map(String::from).or_else(|| {
-        cache_path
-            .map(etag_sidecar_path)
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
+    let sidecar_etag = match etag {
+        Some(e) => Some(e.to_string()),
+        None => match cache_path.map(etag_sidecar_path) {
+            Some(p) => tokio::fs::read_to_string(p)
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            None => None,
+        },
+    };
 
-    match timeout(wait, http_get_with_meta(source, sidecar_etag.as_deref(), insecure_tls)).await {
+    match timeout(
+        wait,
+        http_get_with_meta(
+            source,
+            sidecar_etag.as_deref(),
+            insecure_tls,
+            MAX_PROVIDER_BODY_BYTES,
+        ),
+    )
+    .await
+    {
         Ok(Ok((StatusCode::NOT_MODIFIED, _, _, sub_info))) => {
             if let Some(cp) = cache_path
                 && cp.exists()
             {
-                let bytes = std::fs::read(cp)?;
+                let bytes = tokio::fs::read(cp).await?;
                 return Ok(FetchedContent {
                     bytes,
                     etag: sidecar_etag,
@@ -80,9 +122,9 @@ pub async fn fetch_source(
         }
         Ok(Ok((status, new_etag, body, sub_info))) if status.is_success() => {
             if let Some(cp) = cache_path {
-                atomic_write(cp, &body)?;
+                atomic_write(cp, &body).await?;
                 if let Some(ref tag) = new_etag {
-                    let _ = atomic_write(&etag_sidecar_path(cp), tag.as_bytes());
+                    let _ = atomic_write(&etag_sidecar_path(cp), tag.as_bytes()).await;
                 }
             }
             Ok(FetchedContent {
@@ -95,12 +137,14 @@ pub async fn fetch_source(
         Ok(Ok((status, _, _, _))) => fallback_from_cache(
             cache_path,
             NebulaError::Config(format!("provider HTTP {status} for '{source}'")),
-        ),
-        Ok(Err(e)) => fallback_from_cache(cache_path, e),
+        )
+        .await,
+        Ok(Err(e)) => fallback_from_cache(cache_path, e).await,
         Err(_) => fallback_from_cache(
             cache_path,
             NebulaError::Timeout(format!("provider fetch timeout for '{source}'")),
-        ),
+        )
+        .await,
     }
 }
 
@@ -130,11 +174,11 @@ fn parse_subscription_userinfo(raw: &str) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-fn fallback_from_cache(cache_path: Option<&Path>, err: NebulaError) -> Result<FetchedContent> {
+async fn fallback_from_cache(cache_path: Option<&Path>, err: NebulaError) -> Result<FetchedContent> {
     if let Some(cp) = cache_path
         && cp.exists()
     {
-        let bytes = std::fs::read(cp)?;
+        let bytes = tokio::fs::read(cp).await?;
         return Ok(FetchedContent {
             bytes,
             etag: None,
@@ -145,15 +189,18 @@ fn fallback_from_cache(cache_path: Option<&Path>, err: NebulaError) -> Result<Fe
     Err(err)
 }
 
-pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp_os);
+    tokio::fs::write(&tmp, data).await?;
+    tokio::fs::rename(&tmp, path).await?;
     Ok(())
 }
 
@@ -198,21 +245,39 @@ async fn http_get(
     etag: Option<&str>,
     insecure_tls: bool,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
-    let (status, etag, body, _) = http_get_with_meta(url, etag, insecure_tls).await?;
+    let (status, etag, body, _) =
+        http_get_with_meta(url, etag, insecure_tls, MAX_GEODATA_BODY_BYTES).await?;
     Ok((status, etag, body))
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
 }
 
 async fn http_get_with_meta(
     url: &str,
     etag: Option<&str>,
     insecure_tls: bool,
+    max_body_bytes: usize,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>, Option<serde_json::Value>)> {
     let mut current_url = url.to_string();
+    let mut started_https = false;
     for _ in 0..6 {
         let uri: Uri = current_url.parse().map_err(|e| {
             NebulaError::Config(format!("invalid provider URL '{current_url}': {e}"))
         })?;
         let is_https = uri.scheme_str() == Some("https");
+        if started_https && !is_https && !insecure_tls {
+            return Err(NebulaError::Config(format!(
+                "refusing HTTPS->HTTP redirect downgrade to '{current_url}'"
+            )));
+        }
+        started_https |= is_https;
         let scheme = uri.scheme_str().unwrap_or("http");
         let host = uri
             .host()
@@ -240,12 +305,8 @@ async fn http_get_with_meta(
             .body(Empty::<Bytes>::new())
             .map_err(|e| NebulaError::Config(format!("provider request build: {e}")))?;
 
-        let resp = if is_https {
-            let tls_cfg = Arc::new(build_tls_client_config(
-                insecure_tls,
-                None,
-                vec![b"http/1.1".to_vec()],
-            )?);
+        let (resp, _conn_guard) = if is_https {
+            let tls_cfg = cached_tls_client_config(insecure_tls)?;
             let sni = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
                 .map_err(|_| NebulaError::Tls(format!("invalid provider SNI '{host}'")))?;
             let tls = TlsConnector::from(tls_cfg)
@@ -255,24 +316,26 @@ async fn http_get_with_meta(
             let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
                 .await
                 .map_err(|e| NebulaError::Config(format!("provider HTTP handshake: {e}")))?;
-            tokio::spawn(async move {
+            let guard = AbortOnDrop(Some(tokio::spawn(async move {
                 let _ = conn.await;
-            });
-            sender
+            })));
+            let r = sender
                 .send_request(req)
                 .await
-                .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?
+                .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?;
+            (r, guard)
         } else {
             let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
                 .await
                 .map_err(|e| NebulaError::Config(format!("provider HTTP handshake: {e}")))?;
-            tokio::spawn(async move {
+            let guard = AbortOnDrop(Some(tokio::spawn(async move {
                 let _ = conn.await;
-            });
-            sender
+            })));
+            let r = sender
                 .send_request(req)
                 .await
-                .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?
+                .map_err(|e| NebulaError::Config(format!("provider HTTP send: {e}")))?;
+            (r, guard)
         };
 
         let status = resp.status();
@@ -308,13 +371,16 @@ async fn http_get_with_meta(
             .get("subscription-userinfo")
             .and_then(|v| v.to_str().ok())
             .map(parse_subscription_userinfo);
-        let body = resp
-            .into_body()
+        let body: Vec<u8> = Limited::new(resp.into_body(), max_body_bytes)
             .collect()
             .await
-            .map_err(|e| NebulaError::Config(format!("provider body read: {e}")))?
+            .map_err(|e| {
+                NebulaError::Config(format!(
+                    "provider body read failed or exceeded {max_body_bytes} bytes: {e}"
+                ))
+            })?
             .to_bytes()
-            .to_vec();
+            .into();
         return Ok((status, new_etag, body, sub_info));
     }
     Err(NebulaError::Config(format!(

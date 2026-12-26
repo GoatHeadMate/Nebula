@@ -135,7 +135,11 @@ impl Inbound for TproxyInbound {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     res = listener.accept() => {
-                        let Ok((stream, peer)) = res else { continue };
+                        let Ok((stream, peer)) = res else {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
                         let orig_dst = stream
                             .local_addr()
                             .map(TargetAddr::from_socket_addr)
@@ -143,7 +147,7 @@ impl Inbound for TproxyInbound {
                         let meta = SessionMetadata::new(&tag, "tproxy", Network::Tcp, peer, orig_dst);
                         let h = Arc::clone(&handler);
                         tokio::spawn(async move {
-                            let _ = h.handle_tcp(Box::new(stream), meta).await;
+                            let _ = h.handle_tcp_native(stream, meta).await;
                         });
                     }
                 }
@@ -204,7 +208,11 @@ impl Inbound for RedirectInbound {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     res = listener.accept() => {
-                        let Ok((stream, peer)) = res else { continue };
+                        let Ok((stream, peer)) = res else {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
                         let orig_dst = get_original_dst(&stream)
                             .or_else(|| stream.local_addr().ok())
                             .map(TargetAddr::from_socket_addr)
@@ -212,7 +220,7 @@ impl Inbound for RedirectInbound {
                         let meta = SessionMetadata::new(&tag, "redirect", Network::Tcp, peer, orig_dst);
                         let h = Arc::clone(&handler);
                         tokio::spawn(async move {
-                            let _ = h.handle_tcp(Box::new(stream), meta).await;
+                            let _ = h.handle_tcp_native(stream, meta).await;
                         });
                     }
                 }
@@ -261,6 +269,7 @@ pub struct TproxyUdpPacketConn {
     rx: Mutex<mpsc::Receiver<Packet>>,
     reply_fn: TproxyUdpReplyFn,
     closed: tokio::sync::Notify,
+    is_closed: std::sync::atomic::AtomicBool,
 }
 
 impl TproxyUdpPacketConn {
@@ -275,6 +284,7 @@ impl TproxyUdpPacketConn {
             rx: Mutex::new(rx),
             reply_fn,
             closed: tokio::sync::Notify::new(),
+            is_closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -282,7 +292,13 @@ impl TproxyUdpPacketConn {
 #[async_trait]
 impl PacketConn for TproxyUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
+        if self.is_closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(NebulaError::Closed("TProxy UDP session closed".into()));
+        }
         let mut guard = self.rx.lock().await;
+        if self.is_closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(NebulaError::Closed("TProxy UDP session closed".into()));
+        }
         tokio::select! {
             _ = self.closed.notified() => Err(NebulaError::Closed("TProxy UDP session closed".into())),
             pkt = guard.recv() => pkt.ok_or_else(|| NebulaError::Closed("TProxy UDP session closed".into())),
@@ -310,6 +326,7 @@ impl PacketConn for TproxyUdpPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
+        self.is_closed.store(true, std::sync::atomic::Ordering::Release);
         self.closed.notify_waiters();
         Ok(())
     }
@@ -322,42 +339,73 @@ async fn run_tproxy_udp_loop(
     handler: Arc<dyn SessionHandler>,
     cancel: CancellationToken,
 ) {
+    const MAX_TPROXY_UDP_SESSIONS: usize = 4096;
+    let local_fallback = sock
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let mut sessions: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Packet>> = HashMap::new();
-    let reply_cache: Arc<std::sync::Mutex<HashMap<SocketAddr, Arc<Socket>>>> =
-        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let reply_cache: Arc<parking_lot::Mutex<lru::LruCache<SocketAddr, Arc<Socket>>>> =
+        Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(256).unwrap(),
+        )));
     let mut buf = vec![0u8; 65535];
     let reply_fn: TproxyUdpReplyFn = Arc::new(move |orig_dst, client, payload| {
         send_transparent_udp_reply_cached(&reply_cache, orig_dst, client, &payload)
     });
+    let mut sweep = tokio::time::interval(std::time::Duration::from_secs(10));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
-            res = recv_from_with_orig_dst(&sock, &mut buf) => {
-                let Ok((n, peer, orig_dst)) = res else { continue };
-                let payload = Bytes::copy_from_slice(&buf[..n]);
+            _ = sweep.tick() => {
                 sessions.retain(|_, tx| !tx.is_closed());
-                let tx = sessions.entry((peer, orig_dst)).or_insert_with(|| {
-                    let (in_tx, in_rx) = mpsc::channel(64);
-                    let pc = Box::new(TproxyUdpPacketConn::new(peer, in_rx, Arc::clone(&reply_fn)));
-                    let meta = SessionMetadata::new(
-                        &tag,
-                        "tproxy",
-                        Network::Udp,
-                        peer,
-                        TargetAddr::from_socket_addr(orig_dst),
-                    );
-                    let h = Arc::clone(&handler);
-                    tokio::spawn(async move {
-                        let _ = h.handle_udp(pc, meta).await;
-                    });
-                    in_tx
-                });
-                let _ = tx.try_send(Packet {
+                if sessions.capacity() > 1024 && sessions.len() * 4 < sessions.capacity() {
+                    sessions.shrink_to(sessions.len().max(128));
+                }
+            }
+            res = recv_from_with_orig_dst(&sock, local_fallback, &mut buf) => {
+                let Ok((n, peer, orig_dst)) = res else {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                };
+                let payload = Bytes::copy_from_slice(&buf[..n]);
+                let pkt = Packet {
                     src: Some(TargetAddr::from_socket_addr(peer)),
                     dst: TargetAddr::from_socket_addr(orig_dst),
                     payload,
+                };
+                let key = (peer, orig_dst);
+                if let Some(tx) = sessions.get(&key) {
+                    match tx.try_send(pkt) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            sessions.remove(&key);
+                            continue;
+                        }
+                    }
+                }
+                if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
+                    sessions.retain(|_, tx| !tx.is_closed());
+                    if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
+                        continue;
+                    }
+                }
+                let (in_tx, in_rx) = mpsc::channel(64);
+                let pc = Box::new(TproxyUdpPacketConn::new(peer, in_rx, Arc::clone(&reply_fn)));
+                let meta = SessionMetadata::new(
+                    &tag,
+                    "tproxy",
+                    Network::Udp,
+                    peer,
+                    TargetAddr::from_socket_addr(orig_dst),
+                );
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let _ = h.handle_udp(pc, meta).await;
                 });
+                let _ = in_tx.try_send(pkt);
+                sessions.insert(key, in_tx);
             }
         }
     }
@@ -381,6 +429,7 @@ fn bind_transparent_udp(listen: SocketAddr) -> Result<UdpSocket> {
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     let _ = sock.set_reuse_port(true);
+    sock.set_nonblocking(true)?;
     sock.set_nonblocking(true)?;
 
     let fd = sock.as_raw_fd();
@@ -414,6 +463,7 @@ fn bind_transparent_udp(listen: SocketAddr) -> Result<UdpSocket> {
 #[allow(unsafe_code)]
 async fn recv_from_with_orig_dst(
     sock: &UdpSocket,
+    local_fallback: SocketAddr,
     buf: &mut [u8],
 ) -> std::io::Result<(usize, SocketAddr, SocketAddr)> {
     use std::os::unix::io::AsRawFd;
@@ -421,7 +471,6 @@ async fn recv_from_with_orig_dst(
     const IP_ORIGDSTADDR: libc::c_int = 20;
     const IPV6_ORIGDSTADDR: libc::c_int = 74;
 
-    let local_fallback = sock.local_addr()?;
     sock.async_io(Interest::READABLE, || {
         let fd = sock.as_raw_fd();
         let mut src_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -497,26 +546,34 @@ fn sockaddr_storage_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<S
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn send_transparent_udp_reply_cached(
-    cache: &std::sync::Mutex<HashMap<SocketAddr, Arc<Socket>>>,
+    cache: &parking_lot::Mutex<lru::LruCache<SocketAddr, Arc<Socket>>>,
     orig_dst: SocketAddr,
     client: SocketAddr,
     payload: &[u8],
 ) -> std::io::Result<()> {
     let sock = {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = guard.get(&orig_dst) {
-            Arc::clone(s)
-        } else {
-            let s = Arc::new(bind_transparent_reply_socket(orig_dst)?);
-            if guard.len() >= 256 {
-                guard.clear();
+        let mut guard = cache.lock();
+        guard.get(&orig_dst).map(Arc::clone)
+    };
+    let sock = match sock {
+        Some(s) => s,
+        None => {
+            // Bind outside the mutex to avoid blocking concurrent UDP reply paths.
+            let new_sock = Arc::new(bind_transparent_reply_socket(orig_dst)?);
+            let mut guard = cache.lock();
+            if let Some(existing) = guard.get(&orig_dst) {
+                Arc::clone(existing)
+            } else {
+                guard.put(orig_dst, Arc::clone(&new_sock));
+                new_sock
             }
-            guard.insert(orig_dst, Arc::clone(&s));
-            s
         }
     };
-    sock.send_to(payload, &client.into())?;
-    Ok(())
+    match sock.send_to(payload, &client.into()) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -535,6 +592,7 @@ fn bind_transparent_reply_socket(orig_dst: SocketAddr) -> std::io::Result<Socket
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     let _ = sock.set_reuse_port(true);
+    sock.set_nonblocking(true)?;
 
     let fd = sock.as_raw_fd();
     let val: libc::c_int = 1;

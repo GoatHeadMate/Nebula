@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use blake2::digest::{Update, VariableOutput};
 use blake2::{Blake2b512, Blake2bVar, Digest};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use nebula_core::{
@@ -439,7 +439,6 @@ impl SnellOutbound {
             tx_nonce: 0,
             rx_cipher: None,
             rx_nonce: 0,
-            read_buf: BytesMut::new(),
             skip_http_resp: http_obfs,
         })
     }
@@ -452,7 +451,6 @@ struct SnellCryptoStream {
     tx_nonce: u64,
     rx_cipher: Option<ChaCha20Poly1305>,
     rx_nonce: u64,
-    read_buf: BytesMut,
     skip_http_resp: bool,
 }
 
@@ -600,6 +598,12 @@ impl AsyncRead for SnellTcpStream {
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     debug_assert_eq!(pt_len, 2);
                     let plen = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+                    if plen > MAX_CHUNK_SIZE {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Snell chunk exceeds MAX_CHUNK_SIZE",
+                        )));
+                    }
                     this.rx_state = SnellRxState::ReadBody {
                         buf: vec![0u8; plen + AEAD_TAG_LEN],
                         pos: 0,
@@ -625,15 +629,21 @@ impl AsyncRead for SnellTcpStream {
                     }
                     let pt_len = snell_open_in_place(&this.rx_cipher, &mut this.rx_nonce, buf)
                         .map_err(|e| io::Error::other(e.to_string()))?;
-                    let n = out.remaining().min(pt_len);
-                    out.put_slice(&buf[..n]);
-                    if n < pt_len {
-                        this.read_buf.extend_from_slice(&buf[n..pt_len]);
+                    if pt_len > 0 {
+                        let n = out.remaining().min(pt_len);
+                        out.put_slice(&buf[..n]);
+                        if n < pt_len {
+                            this.read_buf.extend_from_slice(&buf[n..pt_len]);
+                        }
                     }
                     this.rx_state = SnellRxState::ReadLen {
                         buf: [0u8; 2 + AEAD_TAG_LEN],
                         pos: 0,
                     };
+                    if pt_len == 0 {
+                        // Authenticated 0-byte chunk must not signal EOF to AsyncRead callers.
+                        continue;
+                    }
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -647,6 +657,9 @@ impl AsyncWrite for SnellTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let this = self.get_mut();
         if !this.tx_pending.is_empty() {
             match this.flush_pending(cx) {
@@ -766,42 +779,64 @@ impl Outbound for SnellOutbound {
                 "Snell server rejected UDP session".into(),
             ));
         }
+        let read_buf = if resp.len() > 1 {
+            BytesMut::from(&resp[1..])
+        } else {
+            BytesMut::new()
+        };
+        let tcp_stream = SnellTcpStream::from_established(crypto, read_buf)?;
+        let (rd, wr) = tokio::io::split(tcp_stream);
         Ok(Box::new(SnellUdpPacketConn {
-            crypto: Mutex::new(crypto),
+            reader: Mutex::new((rd, BytesMut::new())),
+            writer: Mutex::new(wr),
         }))
     }
 }
 
 struct SnellUdpPacketConn {
-    crypto: Mutex<SnellCryptoStream>,
+    reader: Mutex<(tokio::io::ReadHalf<SnellTcpStream>, BytesMut)>,
+    writer: Mutex<tokio::io::WriteHalf<SnellTcpStream>>,
 }
 
 #[async_trait]
 impl PacketConn for SnellUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut g = self.crypto.lock().await;
-        while g.read_buf.len() < 2 {
-            let chunk = g.recv_chunk().await?;
-            g.read_buf.extend_from_slice(&chunk);
+        let mut g = self.reader.lock().await;
+        let (rd, rbuf) = &mut *g;
+        let mut tmp = [0u8; 4096];
+        while rbuf.len() < 2 {
+            let n = rd.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(NebulaError::Closed("Snell UDP stream closed".into()));
+            }
+            rbuf.extend_from_slice(&tmp[..n]);
         }
-        let alen = g.read_buf[1] as usize;
-        while g.read_buf.len() < 2 + alen + 4 {
-            let chunk = g.recv_chunk().await?;
-            g.read_buf.extend_from_slice(&chunk);
+        let alen = rbuf[1] as usize;
+        while rbuf.len() < 2 + alen + 4 {
+            let n = rd.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(NebulaError::Closed("Snell UDP stream closed".into()));
+            }
+            rbuf.extend_from_slice(&tmp[..n]);
         }
-        let host = std::str::from_utf8(&g.read_buf[2..2 + alen])
+        let host = std::str::from_utf8(&rbuf[2..2 + alen])
             .map_err(|_| NebulaError::Protocol("invalid Snell UDP host".into()))?
             .to_string();
-        let port = u16::from_be_bytes([g.read_buf[2 + alen], g.read_buf[2 + alen + 1]]);
-        let plen =
-            u16::from_be_bytes([g.read_buf[2 + alen + 2], g.read_buf[2 + alen + 3]]) as usize;
+        let port = u16::from_be_bytes([rbuf[2 + alen], rbuf[2 + alen + 1]]);
+        let plen = u16::from_be_bytes([rbuf[2 + alen + 2], rbuf[2 + alen + 3]]) as usize;
         let total = 2 + alen + 4 + plen;
-        while g.read_buf.len() < total {
-            let chunk = g.recv_chunk().await?;
-            g.read_buf.extend_from_slice(&chunk);
+        while rbuf.len() < total {
+            let n = rd.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(NebulaError::Closed("Snell UDP stream closed".into()));
+            }
+            rbuf.extend_from_slice(&tmp[..n]);
         }
-        let frame = g.read_buf.split_to(total);
-        let payload = Bytes::copy_from_slice(&frame[2 + alen + 4..total]);
+        let payload = Bytes::copy_from_slice(&rbuf[2 + alen + 4..total]);
+        rbuf.advance(total);
+        if rbuf.is_empty() && rbuf.capacity() > 64 * 1024 {
+            *rbuf = BytesMut::new();
+        }
         let addr = TargetAddr::from_domain(host, port);
         Ok(Packet {
             src: Some(addr.clone()),
@@ -824,8 +859,10 @@ impl PacketConn for SnellUdpPacketConn {
         frame.put_u16(packet.dst.port);
         frame.put_u16(plen);
         frame.put_slice(&packet.payload);
-        let mut g = self.crypto.lock().await;
-        g.send_chunk(&frame).await
+        let mut wr = self.writer.lock().await;
+        wr.write_all(&frame).await?;
+        wr.flush().await?;
+        Ok(())
     }
 
     fn local_addr(&self) -> Option<SocketAddr> {
@@ -833,8 +870,8 @@ impl PacketConn for SnellUdpPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
-        let mut g = self.crypto.lock().await;
-        let _ = g.inner.shutdown().await;
+        let mut wr = self.writer.lock().await;
+        let _ = wr.shutdown().await;
         Ok(())
     }
 }

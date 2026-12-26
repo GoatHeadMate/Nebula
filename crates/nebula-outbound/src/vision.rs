@@ -90,9 +90,18 @@ impl<S> VisionStream<S> {
                 if take == 0 {
                     break;
                 }
-                let chunk = self.raw_in.split_to(take);
-                self.plain_in.extend_from_slice(&chunk);
+                self.plain_in.extend_from_slice(&self.raw_in[..take]);
+                self.raw_in.advance(take);
                 self.read_remaining_content -= take;
+                if self.read_remaining_content == 0
+                    && self.read_remaining_padding == 0
+                    && let Some(cmd) = self.read_pending_cmd.take()
+                {
+                    match cmd {
+                        CMD_DIRECT | CMD_END => self.read_direct = true,
+                        _ => {}
+                    }
+                }
                 continue;
             }
 
@@ -150,6 +159,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                 return Poll::Ready(Ok(()));
             }
             if self.read_direct && self.raw_in.is_empty() {
+                if self.raw_in.capacity() > 0 {
+                    self.raw_in = BytesMut::new();
+                }
+                if self.plain_in.capacity() > 0 {
+                    self.plain_in = BytesMut::new();
+                }
                 return Pin::new(&mut self.inner).poll_read(cx, buf);
             }
             self.drain_read_frames()?;

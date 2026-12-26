@@ -13,14 +13,16 @@ use russh::client;
 use russh::keys::key::PrivateKeyWithHashAlg;
 use russh::keys::load_secret_key;
 
-/// Pure-Rust SSH2 tunnel outbound (`direct-tcpip`).
+/// Pure-Rust SSH2 tunnel outbound (`direct-tcpip`) with pooled session reuse.
 pub struct SshOutbound {
     tag: String,
     server: TargetAddr,
     user: String,
     password: Option<String>,
     private_key_path: Option<PathBuf>,
+    cached_key: Option<PrivateKeyWithHashAlg>,
     dialer: Arc<dyn Dialer>,
+    session: tokio::sync::Mutex<Option<Arc<client::Handle<AcceptAllHostKey>>>>,
 }
 
 impl SshOutbound {
@@ -33,14 +35,113 @@ impl SshOutbound {
         private_key_path: Option<PathBuf>,
         dialer: Arc<dyn Dialer>,
     ) -> Self {
+        let cached_key = private_key_path.as_ref().and_then(|kp| {
+            let key = load_secret_key(kp, password.as_deref()).ok()?;
+            PrivateKeyWithHashAlg::new(Arc::new(key), None).ok()
+        });
         Self {
             tag: tag.into(),
             server,
             user,
             password,
             private_key_path,
+            cached_key,
             dialer,
+            session: tokio::sync::Mutex::new(None),
         }
+    }
+
+    async fn acquire_handle(
+        &self,
+        meta: &SessionMetadata,
+    ) -> Result<Arc<client::Handle<AcceptAllHostKey>>> {
+        let mut guard = self.session.lock().await;
+        if let Some(h) = guard.as_ref()
+            && !h.is_closed()
+        {
+            return Ok(Arc::clone(h));
+        }
+
+        let base = self.dialer.dial_tcp(&self.server, meta).await?;
+        let cfg = client::Config {
+            inactivity_timeout: Some(std::time::Duration::from_secs(60)),
+            keepalive_interval: Some(std::time::Duration::from_secs(15)),
+            ..Default::default()
+        };
+        let mut handle = client::connect_stream(Arc::new(cfg), base, AcceptAllHostKey)
+            .await
+            .map_err(|e| NebulaError::Protocol(format!("SSH handshake failed: {e}")))?;
+
+        let authenticated = if let Some(key) = self.cached_key.clone() {
+            handle
+                .authenticate_publickey(&self.user, key)
+                .await
+                .map_err(|e| NebulaError::Auth(format!("SSH key auth failed: {e}")))?
+        } else if let Some(key_path) = &self.private_key_path {
+            let key = load_secret_key(key_path, self.password.as_deref())
+                .map_err(|e| NebulaError::Auth(format!("failed to load SSH key: {e}")))?;
+            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), None)
+                .map_err(|e| NebulaError::Auth(format!("SSH key algorithm error: {e}")))?;
+            handle
+                .authenticate_publickey(&self.user, key_with_alg)
+                .await
+                .map_err(|e| NebulaError::Auth(format!("SSH key auth failed: {e}")))?
+        } else if let Some(pw) = &self.password {
+            handle
+                .authenticate_password(&self.user, pw)
+                .await
+                .map_err(|e| NebulaError::Auth(format!("SSH password auth failed: {e}")))?
+        } else {
+            return Err(NebulaError::Auth(
+                "SSH outbound requires password or private_key_path".into(),
+            ));
+        };
+
+        if !authenticated {
+            return Err(NebulaError::Auth("SSH authentication rejected".into()));
+        }
+        let shared = Arc::new(handle);
+        *guard = Some(Arc::clone(&shared));
+        Ok(shared)
+    }
+}
+
+struct SshChannelStream {
+    inner: russh::ChannelStream<client::Msg>,
+    _handle: Arc<client::Handle<AcceptAllHostKey>>,
+}
+
+impl tokio::io::AsyncRead for SshChannelStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for SshChannelStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -73,36 +174,7 @@ impl Outbound for SshOutbound {
     }
 
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
-        let base = self.dialer.dial_tcp(&self.server, meta).await?;
-        let config = Arc::new(client::Config::default());
-        let mut handle = client::connect_stream(config, base, AcceptAllHostKey)
-            .await
-            .map_err(|e| NebulaError::Protocol(format!("SSH handshake failed: {e}")))?;
-
-        let authenticated = if let Some(key_path) = &self.private_key_path {
-            let key = load_secret_key(key_path, self.password.as_deref())
-                .map_err(|e| NebulaError::Auth(format!("failed to load SSH key: {e}")))?;
-            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), None)
-                .map_err(|e| NebulaError::Auth(format!("SSH key algorithm error: {e}")))?;
-            handle
-                .authenticate_publickey(&self.user, key_with_alg)
-                .await
-                .map_err(|e| NebulaError::Auth(format!("SSH key auth failed: {e}")))?
-        } else if let Some(pw) = &self.password {
-            handle
-                .authenticate_password(&self.user, pw)
-                .await
-                .map_err(|e| NebulaError::Auth(format!("SSH password auth failed: {e}")))?
-        } else {
-            return Err(NebulaError::Auth(
-                "SSH outbound requires password or private_key_path".into(),
-            ));
-        };
-
-        if !authenticated {
-            return Err(NebulaError::Auth("SSH authentication rejected".into()));
-        }
-
+        let handle = self.acquire_handle(meta).await?;
         let host_str = dst.host.to_string();
         let channel = handle
             .channel_open_direct_tcpip(
@@ -114,15 +186,10 @@ impl Outbound for SshOutbound {
             .await
             .map_err(|e| NebulaError::Protocol(format!("SSH direct-tcpip failed: {e}")))?;
 
-        // Keep SSH session handle alive for the lifetime of the channel stream.
-        let (client_io, mut server_io) = tokio::io::duplex(32 * 1024);
-        let mut ch_stream = channel.into_stream();
-        tokio::spawn(async move {
-            let _keep_alive = handle;
-            let _ = tokio::io::copy_bidirectional(&mut server_io, &mut ch_stream).await;
-        });
-
-        Ok(Box::new(client_io))
+        Ok(Box::new(SshChannelStream {
+            inner: channel.into_stream(),
+            _handle: handle,
+        }))
     }
 
     async fn dial_udp(

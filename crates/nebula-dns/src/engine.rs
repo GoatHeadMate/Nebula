@@ -469,6 +469,11 @@ impl NebulaDnsResolver {
             if let Some(existing) = map.get(&key) {
                 (Arc::clone(existing), false)
             } else {
+                if map.len() >= 4096 {
+                    return Err(NebulaError::Dns(
+                        "too many concurrent inflight DNS queries".into(),
+                    ));
+                }
                 let s = Arc::new(InflightSlot::new());
                 map.insert(key.clone(), Arc::clone(&s));
                 (s, true)
@@ -504,7 +509,7 @@ impl NebulaDnsResolver {
     ) -> Result<(Arc<[IpAddr]>, u32)> {
         let query_bytes = build_query_wire(domain, rtype)?;
         let selected_tags = self.select_upstreams_for_domain(domain);
-        let resp_bytes = self.race_upstreams(&selected_tags, &query_bytes).await?;
+        let resp_bytes = self.race_upstreams(selected_tags, &query_bytes).await?;
         let (mut ips, mut ttl) = parse_ips_and_ttl(&resp_bytes, rtype)?;
 
         let geoip_triggers_fallback = if !self.fallback_geoip_countries.is_empty()
@@ -537,20 +542,23 @@ impl NebulaDnsResolver {
         }
 
         let shared: Arc<[IpAddr]> = Arc::from(ips);
-        if !shared.is_empty() {
-            self.cache
-                .insert(domain, rtype.into(), Arc::clone(&shared), ttl);
-        }
-        Ok((shared, ttl.max(1)))
+        let cache_ttl = if shared.is_empty() {
+            ttl.clamp(5, 60)
+        } else {
+            ttl
+        };
+        self.cache
+            .insert(domain, rtype.into(), Arc::clone(&shared), cache_ttl);
+        Ok((shared, cache_ttl.max(1)))
     }
 
-    fn select_upstreams_for_domain(&self, domain: &str) -> Vec<String> {
+    fn select_upstreams_for_domain(&self, domain: &str) -> &[String] {
         for policy in &self.policies {
             if matches_any_pattern(domain, &policy.domains) {
-                return policy.upstreams.clone();
+                return &policy.upstreams;
             }
         }
-        self.default_upstreams.clone()
+        &self.default_upstreams
     }
 
     async fn race_upstreams(&self, tags: &[String], query_wire: &[u8]) -> Result<Vec<u8>> {
@@ -694,9 +702,9 @@ impl DnsResolver for NebulaDnsResolver {
         });
         let tags = match domain.as_deref() {
             Some(d) => self.select_upstreams_for_domain(d),
-            None => self.default_upstreams.clone(),
+            None => self.default_upstreams.as_slice(),
         };
-        self.race_upstreams(&tags, query).await
+        self.race_upstreams(tags, query).await
     }
 }
 

@@ -316,6 +316,7 @@ pub fn peek_packet_dst_ip(pkt: &[u8]) -> Option<IpAddr> {
 pub struct LinuxTunDevice {
     name: String,
     inner: tokio::io::unix::AsyncFd<std::fs::File>,
+    rx_scratch: std::sync::Mutex<Vec<u8>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -379,6 +380,7 @@ impl LinuxTunDevice {
         Ok(Self {
             name: actual_name,
             inner: async_fd,
+            rx_scratch: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -424,10 +426,13 @@ impl PacketTransport for LinuxTunDevice {
         if max == 0 {
             return Ok(0);
         }
-        let mut scratch = vec![0u8; 65535];
         let mut count = 0usize;
         loop {
             let mut guard = self.inner.readable().await?;
+            let mut scratch = self.rx_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if scratch.len() < 65535 {
+                scratch.resize(65535, 0);
+            }
             loop {
                 match guard.try_io(|inner| inner.get_ref().read(&mut scratch)) {
                     Ok(Ok(n)) => {

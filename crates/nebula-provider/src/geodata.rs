@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use nebula_config::GeoDataConfig;
 use nebula_core::Result;
-use nebula_router::{GeoIpDb, GeoSiteDb};
+use nebula_router::GeoIpDb;
 use serde::{Deserialize, Serialize};
 
 use crate::fetcher::{FetchOutcome, atomic_write, fetch_bytes_with_etag};
@@ -30,7 +30,7 @@ pub struct GeoUpdateSummary {
 ///
 /// Corrupt or truncated responses fail validation and never overwrite existing database files.
 pub async fn update_geodata(dir: &Path, cfg: &GeoDataConfig) -> Result<GeoUpdateSummary> {
-    std::fs::create_dir_all(dir)?;
+    tokio::fs::create_dir_all(dir).await?;
     let wait = Duration::from_secs(cfg.timeout_secs.max(5));
 
     let (geoip_updated, geoip_bytes) = if cfg.geoip_url.trim().is_empty() {
@@ -52,7 +52,7 @@ pub async fn update_geodata(dir: &Path, cfg: &GeoDataConfig) -> Result<GeoUpdate
             dir.join("geosite.dat").as_path(),
             &cfg.geosite_url,
             wait,
-            |b| GeoSiteDb::from_dat_bytes(b).map(|_| ()),
+            validate_geosite_dat_wire,
         )
         .await?
     };
@@ -64,6 +64,78 @@ pub async fn update_geodata(dir: &Path, cfg: &GeoDataConfig) -> Result<GeoUpdate
         geosite_updated,
         geosite_bytes,
     })
+}
+
+/// Lightweight protobuf wire validation for `geosite.dat` without compiling every regex/trie.
+fn validate_geosite_dat_wire(bytes: &[u8]) -> Result<()> {
+    fn read_varint(buf: &[u8], cur: &mut usize) -> Result<u64> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = *buf
+                .get(*cur)
+                .ok_or_else(|| nebula_core::NebulaError::Route("truncated geosite.dat".into()))?;
+            *cur += 1;
+            val |= u64::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(val);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err(nebula_core::NebulaError::Route(
+                    "invalid varint in geosite.dat".into(),
+                ));
+            }
+        }
+    }
+
+    if bytes.is_empty() {
+        return Err(nebula_core::NebulaError::Route("empty geosite.dat".into()));
+    }
+    let mut cur = 0usize;
+    let mut entries = 0usize;
+    while cur < bytes.len() {
+        let tag = read_varint(bytes, &mut cur)?;
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        match wire {
+            0 => {
+                let _ = read_varint(bytes, &mut cur)?;
+            }
+            1 => {
+                cur = cur.checked_add(8).filter(|&e| e <= bytes.len()).ok_or_else(|| {
+                    nebula_core::NebulaError::Route("truncated fixed64 in geosite.dat".into())
+                })?;
+            }
+            2 => {
+                let len = usize::try_from(read_varint(bytes, &mut cur)?).map_err(|_| {
+                    nebula_core::NebulaError::Route("length overflow in geosite.dat".into())
+                })?;
+                cur = cur.checked_add(len).filter(|&e| e <= bytes.len()).ok_or_else(|| {
+                    nebula_core::NebulaError::Route("truncated field in geosite.dat".into())
+                })?;
+                if field == 1 {
+                    entries += 1;
+                }
+            }
+            5 => {
+                cur = cur.checked_add(4).filter(|&e| e <= bytes.len()).ok_or_else(|| {
+                    nebula_core::NebulaError::Route("truncated fixed32 in geosite.dat".into())
+                })?;
+            }
+            _ => {
+                return Err(nebula_core::NebulaError::Route(format!(
+                    "invalid protobuf wire type {wire} in geosite.dat"
+                )));
+            }
+        }
+    }
+    if entries == 0 {
+        return Err(nebula_core::NebulaError::Route(
+            "geosite.dat contains no site entries".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn update_one<F>(
@@ -80,7 +152,8 @@ where
         target.extension().and_then(|s| s.to_str()).unwrap_or("dat")
     ));
     let stored_etag = if target.exists() && etag_path.exists() {
-        std::fs::read_to_string(&etag_path)
+        tokio::fs::read_to_string(&etag_path)
+            .await
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -92,9 +165,9 @@ where
         FetchOutcome::NotModified => Ok((false, 0)),
         FetchOutcome::Updated { bytes, etag } => {
             validate(&bytes)?;
-            atomic_write(target, &bytes)?;
+            atomic_write(target, &bytes).await?;
             if let Some(tag) = etag {
-                let _ = atomic_write(&etag_path, tag.as_bytes());
+                let _ = atomic_write(&etag_path, tag.as_bytes()).await;
             }
             Ok((true, bytes.len()))
         }

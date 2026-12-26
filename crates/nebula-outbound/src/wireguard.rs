@@ -141,12 +141,30 @@ pub struct ReplayWindow {
 }
 
 impl ReplayWindow {
-    /// Returns `true` if `counter` is fresh and records it.
-    pub fn check_and_record(&mut self, counter: u64) -> bool {
+    /// Returns `true` if `counter` would be accepted without mutating the window.
+    ///
+    /// Call [`Self::record`] only *after* AEAD authentication succeeds.
+    pub fn check(&self, counter: u64) -> bool {
+        if self.highest == 0 && self.bitmap == 0 {
+            return true;
+        }
+        if counter > self.highest {
+            true
+        } else {
+            let diff = self.highest - counter;
+            if diff >= 64 {
+                return false;
+            }
+            (self.bitmap & (1u64 << diff)) == 0
+        }
+    }
+
+    /// Records an authenticated `counter` into the sliding window.
+    pub fn record(&mut self, counter: u64) {
         if self.highest == 0 && self.bitmap == 0 {
             self.highest = counter;
             self.bitmap = 1;
-            return true;
+            return;
         }
         if counter > self.highest {
             let diff = counter - self.highest;
@@ -156,26 +174,28 @@ impl ReplayWindow {
                 self.bitmap = (self.bitmap << diff) | 1;
             }
             self.highest = counter;
-            true
         } else {
             let diff = self.highest - counter;
-            if diff >= 64 {
-                return false;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
             }
-            let mask = 1u64 << diff;
-            if (self.bitmap & mask) != 0 {
-                return false;
-            }
-            self.bitmap |= mask;
-            true
         }
+    }
+
+    /// Returns `true` if `counter` is fresh and records it.
+    pub fn check_and_record(&mut self, counter: u64) -> bool {
+        if !self.check(counter) {
+            return false;
+        }
+        self.record(counter);
+        true
     }
 }
 
 /// Established WireGuard symmetric transport session.
 pub struct WireGuardSession {
-    send_key: [u8; 32],
-    recv_key: [u8; 32],
+    send_cipher: ChaCha20Poly1305,
+    recv_cipher: ChaCha20Poly1305,
     remote_index: u32,
     reserved: [u8; 3],
     send_counter: AtomicU64,
@@ -183,10 +203,26 @@ pub struct WireGuardSession {
 }
 
 impl WireGuardSession {
+    fn new(send_key: [u8; 32], recv_key: [u8; 32], remote_index: u32, reserved: [u8; 3]) -> Self {
+        Self {
+            send_cipher: ChaCha20Poly1305::new_from_slice(&send_key).expect("32-byte WG key"),
+            recv_cipher: ChaCha20Poly1305::new_from_slice(&recv_key).expect("32-byte WG key"),
+            remote_index,
+            reserved,
+            send_counter: AtomicU64::new(0),
+            replay: Mutex::new(ReplayWindow::default()),
+        }
+    }
+
     /// Encrypts a raw IP packet into a WireGuard Type-4 Transport Data frame.
     pub fn seal_packet(&self, ip_packet: &[u8]) -> Result<Vec<u8>> {
         let counter = self.send_counter.fetch_add(1, Ordering::Relaxed);
-        let ct = aead_seal(&self.send_key, counter, ip_packet, &[])?;
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+        let ct = self
+            .send_cipher
+            .encrypt(Nonce::from_slice(&nonce), ip_packet)
+            .map_err(|_| NebulaError::Protocol("WG AEAD seal failed".into()))?;
         let mut out = Vec::with_capacity(16 + ct.len());
         out.push(WG_MSG_TRANSPORT);
         out.extend_from_slice(&self.reserved);
@@ -197,15 +233,27 @@ impl WireGuardSession {
     }
 
     /// Decrypts and replay-checks a WireGuard Type-4 Transport Data frame.
+    ///
+    /// Mutates the replay window *only* after Poly1305 authentication succeeds so a
+    /// spoofed packet with `counter = u64::MAX` cannot kill the tunnel.
     pub fn open_packet(&self, frame: &[u8]) -> Result<Vec<u8>> {
         if frame.len() < 32 || frame[0] != WG_MSG_TRANSPORT {
             return Err(NebulaError::Protocol("invalid WG transport packet".into()));
         }
         let counter = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+        if !self.replay.lock().check(counter) {
+            return Err(NebulaError::Auth("WG replayed transport packet".into()));
+        }
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+        let pt = self
+            .recv_cipher
+            .decrypt(Nonce::from_slice(&nonce), &frame[16..])
+            .map_err(|_| NebulaError::Auth("WG AEAD open failed".into()))?;
         if !self.replay.lock().check_and_record(counter) {
             return Err(NebulaError::Auth("WG replayed transport packet".into()));
         }
-        aead_open(&self.recv_key, counter, &frame[16..], &[])
+        Ok(pt)
     }
 }
 
@@ -314,14 +362,12 @@ pub fn consume_handshake_response(state: InitiatorState, resp: &[u8]) -> Result<
     mix_hash(&mut h, enc_empty);
 
     let (send_key, recv_key) = kdf2(&ck, &[]);
-    Ok(WireGuardSession {
+    Ok(WireGuardSession::new(
         send_key,
         recv_key,
         remote_index,
-        reserved: state.reserved,
-        send_counter: AtomicU64::new(0),
-        replay: Mutex::new(ReplayWindow::default()),
-    })
+        state.reserved,
+    ))
 }
 
 /// Server-side helper accepting a Type-1 initiation and producing Type-2 response + session.
@@ -402,14 +448,7 @@ pub fn respond_handshake(
     let (recv_key, send_key) = kdf2(&ck, &[]);
     Ok((
         resp,
-        WireGuardSession {
-            send_key,
-            recv_key,
-            remote_index: sender_index,
-            reserved,
-            send_counter: AtomicU64::new(0),
-            replay: Mutex::new(ReplayWindow::default()),
-        },
+        WireGuardSession::new(send_key, recv_key, sender_index, reserved),
     ))
 }
 
@@ -559,7 +598,9 @@ impl WireGuardOutbound {
 
     async fn ensure_runtime(&self) -> Result<Arc<WireGuardRuntime>> {
         let mut guard = self.runtime.lock().await;
-        if let Some(rt) = guard.as_ref() {
+        if let Some(rt) = guard.as_ref()
+            && !rt.cmd_tx.is_closed()
+        {
             return Ok(Arc::clone(rt));
         }
 
@@ -695,7 +736,7 @@ impl Outbound for WireGuardOutbound {
 struct TcpBridge {
     handle: smoltcp::iface::SocketHandle,
     from_app: mpsc::Receiver<Vec<u8>>,
-    to_app: mpsc::Sender<Vec<u8>>,
+    to_app: Option<mpsc::Sender<Vec<u8>>>,
     pending_tx: VecDeque<u8>,
 }
 
@@ -736,12 +777,17 @@ async fn run_smoltcp_pump(
             .add_default_ipv6_route(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
     }
 
+    const MAX_PENDING_TX_PER_SOCKET: usize = 128 * 1024;
+    const MAX_ACTIVE_SOCKETS: usize = 512;
+    const MAX_DEV_QUEUE: usize = 2048;
+
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_bridges: Vec<TcpBridge> = Vec::new();
     let mut udp_bridges: Vec<UdpBridge> = Vec::new();
     let mut next_ephemeral: u16 = 40_000;
     let mut udp_buf = vec![0u8; 65535];
     let mut tick = tokio::time::interval(Duration::from_millis(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -750,9 +796,15 @@ async fn run_smoltcp_pump(
                 let Some(cmd) = cmd else { break };
                 match cmd {
                     StackCmd::OpenTcp { dst, ready } => {
+                        if tcp_bridges.len() + udp_bridges.len() >= MAX_ACTIVE_SOCKETS {
+                            let _ = ready.send(Err(NebulaError::Protocol("WireGuard socket limit reached".into())));
+                            continue;
+                        }
                         let rx_buf = smol_tcp::SocketBuffer::new(vec![0u8; 65535]);
                         let tx_buf = smol_tcp::SocketBuffer::new(vec![0u8; 65535]);
                         let mut tcp = smol_tcp::Socket::new(rx_buf, tx_buf);
+                        tcp.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+                        tcp.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
                         let local_port = next_ephemeral;
                         next_ephemeral = next_ephemeral.wrapping_add(1).max(40_000);
                         if let Err(e) = tcp.connect(iface.context(), dst, local_port) {
@@ -765,12 +817,16 @@ async fn run_smoltcp_pump(
                         tcp_bridges.push(TcpBridge {
                             handle,
                             from_app,
-                            to_app,
+                            to_app: Some(to_app),
                             pending_tx: VecDeque::new(),
                         });
                         let _ = ready.send(Ok((app_tx, app_rx)));
                     }
                     StackCmd::OpenUdp { ready } => {
+                        if tcp_bridges.len() + udp_bridges.len() >= MAX_ACTIVE_SOCKETS {
+                            let _ = ready.send(Err(NebulaError::Protocol("WireGuard socket limit reached".into())));
+                            continue;
+                        }
                         let rx_buf = smol_udp::PacketBuffer::new(vec![smol_udp::PacketMetadata::EMPTY; 32], vec![0u8; 65535]);
                         let tx_buf = smol_udp::PacketBuffer::new(vec![smol_udp::PacketMetadata::EMPTY; 32], vec![0u8; 65535]);
                         let mut udp = smol_udp::Socket::new(rx_buf, tx_buf);
@@ -791,6 +847,7 @@ async fn run_smoltcp_pump(
             }
             res = sock.recv(&mut udp_buf) => {
                 if let Ok(n) = res
+                    && device.rx_queue.len() < MAX_DEV_QUEUE
                     && let Ok(ip_pkt) = session.open_packet(&udp_buf[..n])
                 {
                     device.rx_queue.push_back(ip_pkt);
@@ -798,16 +855,22 @@ async fn run_smoltcp_pump(
             }
         }
 
-        // Pump application -> smoltcp
+        // Pump application -> smoltcp (bounded pending_tx + zero-copy as_slices)
         for tb in &mut tcp_bridges {
-            while let Ok(chunk) = tb.from_app.try_recv() {
-                tb.pending_tx.extend(chunk);
+            while tb.pending_tx.len() < MAX_PENDING_TX_PER_SOCKET {
+                match tb.from_app.try_recv() {
+                    Ok(chunk) => tb.pending_tx.extend(chunk),
+                    Err(_) => break,
+                }
             }
             let sock_tcp = sockets.get_mut::<smol_tcp::Socket>(tb.handle);
-            if sock_tcp.can_send() && !tb.pending_tx.is_empty() {
-                let slice: Vec<u8> = tb.pending_tx.iter().copied().collect();
-                if let Ok(sent) = sock_tcp.send_slice(&slice) {
-                    tb.pending_tx.drain(..sent);
+            while sock_tcp.can_send() && !tb.pending_tx.is_empty() {
+                let (front, _) = tb.pending_tx.as_slices();
+                match sock_tcp.send_slice(front) {
+                    Ok(0) | Err(_) => break,
+                    Ok(sent) => {
+                        tb.pending_tx.drain(..sent);
+                    }
                 }
             }
         }
@@ -821,17 +884,26 @@ async fn run_smoltcp_pump(
         // Poll smoltcp state machine
         let _ = iface.poll(SmolInstant::now(), &mut device, &mut sockets);
 
-        // Drain smoltcp -> application
+        // Drain smoltcp -> application without ever dropping TCP bytes.
         for tb in &mut tcp_bridges {
             let sock_tcp = sockets.get_mut::<smol_tcp::Socket>(tb.handle);
-            if sock_tcp.can_recv() {
-                let mut tmp = vec![0u8; 4096];
-                if let Ok(n) = sock_tcp.recv_slice(&mut tmp)
-                    && n > 0
-                {
-                    tmp.truncate(n);
-                    let _ = tb.to_app.try_send(tmp);
+            if let Some(ref tx) = tb.to_app {
+                while sock_tcp.can_recv() {
+                    let Ok(permit) = tx.try_reserve() else {
+                        break;
+                    };
+                    let mut tmp = vec![0u8; 8192];
+                    match sock_tcp.recv_slice(&mut tmp) {
+                        Ok(n) if n > 0 => {
+                            tmp.truncate(n);
+                            permit.send(tmp);
+                        }
+                        _ => break,
+                    }
                 }
+            }
+            if !sock_tcp.may_recv() && !sock_tcp.can_recv() {
+                tb.to_app = None;
             }
         }
         for ub in &mut udp_bridges {
@@ -850,13 +922,16 @@ async fn run_smoltcp_pump(
 
         // Reap closed TCP & UDP sockets to prevent SocketSet and bridge leaks.
         tcp_bridges.retain(|tb| {
-            let dead = tb.to_app.is_closed() && tb.from_app.is_closed();
+            let rx_gone = tb.to_app.as_ref().is_none_or(mpsc::Sender::is_closed);
+            let app_dropped = rx_gone && tb.from_app.is_closed();
             let sock_tcp = sockets.get_mut::<smol_tcp::Socket>(tb.handle);
             let done = sock_tcp.state() == smol_tcp::State::Closed;
-            if dead && !done {
-                sock_tcp.close();
+            if app_dropped && !done {
+                sock_tcp.abort();
+                sockets.remove(tb.handle);
+                return false;
             }
-            if dead && done {
+            if app_dropped && done {
                 sockets.remove(tb.handle);
                 false
             } else {
@@ -1155,5 +1230,16 @@ mod tests {
             .unwrap();
         assert_eq!(&got.payload[..], b"wg-smoltcp-udp");
         peer_task.abort();
+    }
+
+    #[test]
+    fn replay_window_pre_auth_max_counter_does_not_kill_window() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check(u64::MAX));
+        // Spoofed packet failed AEAD so `record` is NOT called.
+        assert!(rw.check(1));
+        rw.record(1);
+        assert!(!rw.check(1));
+        assert!(rw.check(2));
     }
 }

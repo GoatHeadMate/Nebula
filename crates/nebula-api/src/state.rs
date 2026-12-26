@@ -1,5 +1,6 @@
 //! Decoupled control-plane trait and DTOs consumed by the Axum API server.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -100,9 +101,9 @@ pub struct LogEntry {
     /// Event timestamp.
     pub timestamp: DateTime<Utc>,
     /// Log level string.
-    pub level: String,
+    pub level: Cow<'static, str>,
     /// Module target.
-    pub target: String,
+    pub target: Cow<'static, str>,
     /// Human-readable message.
     pub message: String,
 }
@@ -303,4 +304,8 @@ pub struct ApiState {
     pub secret: Option<String>,
     /// Optional static web UI directory (`external-ui`).
     pub external_ui: Option<std::path::PathBuf>,
+    /// Cancellation token signaling server shutdown to active WS/streaming tasks.
+    pub shutdown: tokio_util::sync::CancellationToken,
+    /// Global cap on concurrent WS and HTTP NDJSON streaming responses.
+    pub stream_permits: Arc<tokio::sync::Semaphore>,
 }

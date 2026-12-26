@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -68,7 +68,16 @@ pub struct TuicOutbound {
     udp: bool,
     dialer: DirectDialer,
     conn: tokio::sync::Mutex<Option<(Connection, TuicUdpDemuxMap)>>,
+    active_conn: Mutex<Option<Connection>>,
     next_assoc_id: AtomicU16,
+}
+
+impl Drop for TuicOutbound {
+    fn drop(&mut self) {
+        if let Some(conn) = self.active_conn.lock().take() {
+            conn.close(0u32.into(), b"outbound dropped");
+        }
+    }
 }
 
 impl TuicOutbound {
@@ -100,6 +109,7 @@ impl TuicOutbound {
             udp,
             dialer,
             conn: tokio::sync::Mutex::new(None),
+            active_conn: Mutex::new(None),
             next_assoc_id: AtomicU16::new(1),
         })
     }
@@ -208,57 +218,84 @@ impl TuicOutbound {
             .map_err(|e| NebulaError::Auth(format!("TUIC write auth: {e}")))?;
         let _ = auth_uni.finish();
 
-        let demux: TuicUdpDemuxMap =
-            Arc::new(Mutex::new(HashMap::new()));
+        let demux: TuicUdpDemuxMap = Arc::new(Mutex::new(HashMap::new()));
         let demux_task = Arc::clone(&demux);
         let conn_task = conn.clone();
         let udp_mode = self.udp_mode;
+        let uni_sem = Arc::new(tokio::sync::Semaphore::new(64));
         tokio::spawn(async move {
             loop {
-                let raw = match udp_mode {
+                match udp_mode {
                     TuicUdpMode::Native => match conn_task.read_datagram().await {
-                        Ok(d) => d,
+                        Ok(raw) => {
+                            if raw.len() < 11 || raw[0] != TUIC_VERSION || raw[1] != CMD_PACKET {
+                                continue;
+                            }
+                            let assoc_id = u16::from_be_bytes([raw[2], raw[3]]);
+                            let maybe_tx = demux_task.lock().get(&assoc_id).cloned();
+                            if let Some(tx) = maybe_tx {
+                                let _ = tx.try_send(raw);
+                            }
+                        }
                         Err(_) => break,
                     },
                     TuicUdpMode::Quic => match conn_task.accept_uni().await {
-                        Ok(mut uni) => match uni.read_to_end(65535).await {
-                            Ok(b) => Bytes::from(b),
-                            Err(_) => continue,
-                        },
+                        Ok(mut uni) => {
+                            let Ok(permit) = Arc::clone(&uni_sem).try_acquire_owned() else {
+                                continue;
+                            };
+                            let d_task = Arc::clone(&demux_task);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let Ok(Ok(b)) = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    uni.read_to_end(65535),
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                let raw = Bytes::from(b);
+                                if raw.len() < 11 || raw[0] != TUIC_VERSION || raw[1] != CMD_PACKET
+                                {
+                                    return;
+                                }
+                                let assoc_id = u16::from_be_bytes([raw[2], raw[3]]);
+                                let maybe_tx = d_task.lock().get(&assoc_id).cloned();
+                                if let Some(tx) = maybe_tx {
+                                    let _ = tx.try_send(raw);
+                                }
+                            });
+                        }
                         Err(_) => break,
                     },
-                };
-                if raw.len() < 11 || raw[0] != TUIC_VERSION || raw[1] != CMD_PACKET {
-                    continue;
-                }
-                let assoc_id = u16::from_be_bytes([raw[2], raw[3]]);
-                let maybe_tx = demux_task.lock().get(&assoc_id).cloned();
-                if let Some(tx) = maybe_tx {
-                    let _ = tx.try_send(raw);
                 }
             }
             demux_task.lock().clear();
         });
 
-        // Periodic TUIC v5 Heartbeat task (every 15s until connection closes).
+        // Periodic TUIC v5 Heartbeat task (exits immediately when connection closes).
         let hb_conn = conn.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             loop {
-                interval.tick().await;
-                if hb_conn.close_reason().is_some() {
-                    break;
-                }
-                if hb_conn
-                    .send_datagram(Bytes::from_static(&[TUIC_VERSION, CMD_HEARTBEAT]))
-                    .is_err()
-                {
-                    break;
+                tokio::select! {
+                    _ = hb_conn.closed() => break,
+                    _ = interval.tick() => {
+                        if hb_conn
+                            .send_datagram(Bytes::from_static(&[TUIC_VERSION, CMD_HEARTBEAT]))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         });
 
+        *self.active_conn.lock() = Some(conn.clone());
         *guard = Some((conn.clone(), Arc::clone(&demux)));
         Ok((conn, demux))
     }
@@ -312,9 +349,20 @@ impl Outbound for TuicOutbound {
             ));
         }
         let (conn, demux) = self.get_connection().await?;
-        let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
         let (rx_tx, rx) = mpsc::channel(256);
-        demux.lock().insert(assoc_id, rx_tx);
+        let assoc_id = {
+            let mut map = demux.lock();
+            let mut chosen = None;
+            for _ in 0..=u16::MAX {
+                let candidate = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
+                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(candidate) {
+                    e.insert(rx_tx);
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| NebulaError::Protocol("no free TUIC assoc_id".into()))?
+        };
         Ok(Box::new(TuicUdpPacketConn {
             conn,
             assoc_id,
@@ -323,14 +371,22 @@ impl Outbound for TuicOutbound {
             mode: self.udp_mode,
             next_pkt_id: AtomicU16::new(1),
             reassembly: Mutex::new(HashMap::new()),
+            dissociated: AtomicBool::new(false),
         }))
     }
 }
 
+const TUIC_MAX_REASSEMBLY_ENTRIES: usize = 64;
+const TUIC_MAX_REASSEMBLY_FRAGS: u8 = 64;
+const TUIC_MAX_REASSEMBLED_BYTES: usize = 65_535;
+const TUIC_REASSEMBLY_TTL: Duration = Duration::from_secs(5);
+
 struct TuicFragBuf {
     total: u8,
     addr: Option<TargetAddr>,
-    parts: HashMap<u8, Vec<u8>>,
+    created: std::time::Instant,
+    total_bytes: usize,
+    parts: HashMap<u8, Bytes>,
 }
 
 struct TuicUdpPacketConn {
@@ -341,11 +397,28 @@ struct TuicUdpPacketConn {
     mode: TuicUdpMode,
     next_pkt_id: AtomicU16,
     reassembly: Mutex<HashMap<u16, TuicFragBuf>>,
+    dissociated: AtomicBool,
 }
 
 impl Drop for TuicUdpPacketConn {
     fn drop(&mut self) {
         self.demux.lock().remove(&self.assoc_id);
+        if !self.dissociated.swap(true, Ordering::AcqRel)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let conn = self.conn.clone();
+            let id = self.assoc_id;
+            handle.spawn(async move {
+                let mut frame = [0u8; 4];
+                frame[0] = TUIC_VERSION;
+                frame[1] = CMD_DISSOCIATE;
+                frame[2..4].copy_from_slice(&id.to_be_bytes());
+                if let Ok(mut uni) = conn.open_uni().await {
+                    let _ = uni.write_all(&frame).await;
+                    let _ = uni.finish();
+                }
+            });
+        }
     }
 }
 
@@ -365,10 +438,17 @@ impl PacketConn for TuicUdpPacketConn {
             let frag_total = raw[6];
             let frag_id = raw[7];
             let size = u16::from_be_bytes([raw[8], raw[9]]) as usize;
-            let (addr, consumed) = decode_tuic_addr(&raw[10..])?;
-            let payload_start = 10 + consumed;
-            let payload_end = (payload_start + size).min(raw.len());
-            let chunk = raw[payload_start..payload_end].to_vec();
+            let Ok((addr, consumed)) = decode_tuic_addr(&raw[10..]) else {
+                continue;
+            };
+            let Some(payload_start) = 10usize.checked_add(consumed) else {
+                continue;
+            };
+            let payload_end = payload_start.saturating_add(size).min(raw.len());
+            if payload_start > payload_end {
+                continue;
+            }
+            let chunk = raw.slice(payload_start..payload_end);
 
             if frag_total <= 1 {
                 let target = addr
@@ -376,30 +456,55 @@ impl PacketConn for TuicUdpPacketConn {
                 return Ok(Packet {
                     src: Some(target.clone()),
                     dst: target,
-                    payload: Bytes::from(chunk),
+                    payload: chunk,
                 });
+            }
+            if frag_total > TUIC_MAX_REASSEMBLY_FRAGS || frag_id >= frag_total {
+                continue;
             }
 
             let assembled = {
+                let now = std::time::Instant::now();
                 let mut map = self.reassembly.lock();
+                map.retain(|_, v| now.duration_since(v.created) < TUIC_REASSEMBLY_TTL);
+                if map.len() >= TUIC_MAX_REASSEMBLY_ENTRIES
+                    && !map.contains_key(&pkt_id)
+                    && let Some(&oldest) =
+                        map.iter().min_by_key(|(_, v)| v.created).map(|(k, _)| k)
+                {
+                    map.remove(&oldest);
+                }
                 let entry = map.entry(pkt_id).or_insert_with(|| TuicFragBuf {
                     total: frag_total,
                     addr: None,
+                    created: now,
+                    total_bytes: 0,
                     parts: HashMap::new(),
                 });
+                if entry.total != frag_total {
+                    map.remove(&pkt_id);
+                    continue;
+                }
+                let old_len = entry.parts.get(&frag_id).map_or(0, Bytes::len);
+                let new_total = entry.total_bytes - old_len + chunk.len();
+                if new_total > TUIC_MAX_REASSEMBLED_BYTES {
+                    map.remove(&pkt_id);
+                    continue;
+                }
+                entry.total_bytes = new_total;
                 if frag_id == 0 && addr.is_some() {
                     entry.addr = addr;
                 }
                 entry.parts.insert(frag_id, chunk);
                 if entry.parts.len() == entry.total as usize {
                     let done = map.remove(&pkt_id).unwrap();
-                    let mut out = Vec::new();
+                    let mut out = BytesMut::with_capacity(done.total_bytes);
                     for i in 0..done.total {
                         if let Some(p) = done.parts.get(&i) {
                             out.extend_from_slice(p);
                         }
                     }
-                    Some((done.addr, out))
+                    Some((done.addr, out.freeze()))
                 } else {
                     None
                 }
@@ -410,13 +515,19 @@ impl PacketConn for TuicUdpPacketConn {
                 return Ok(Packet {
                     src: Some(target.clone()),
                     dst: target,
-                    payload: Bytes::from(out),
+                    payload: out,
                 });
             }
         }
     }
 
     async fn send_packet(&self, packet: Packet) -> Result<()> {
+        let len_u16 = u16::try_from(packet.payload.len()).map_err(|_| {
+            NebulaError::Protocol(format!(
+                "TUIC UDP packet too large: {} bytes",
+                packet.payload.len()
+            ))
+        })?;
         let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
         let mut frame = BytesMut::with_capacity(64 + packet.payload.len());
         frame.put_u8(TUIC_VERSION);
@@ -425,7 +536,7 @@ impl PacketConn for TuicUdpPacketConn {
         frame.put_u16(pkt_id);
         frame.put_u8(1); // frag_total
         frame.put_u8(0); // frag_id
-        frame.put_u16(packet.payload.len() as u16);
+        frame.put_u16(len_u16);
         encode_tuic_addr(&packet.dst, &mut frame)?;
         frame.put_slice(&packet.payload);
 
@@ -456,6 +567,9 @@ impl PacketConn for TuicUdpPacketConn {
 
     async fn close(&self) -> Result<()> {
         self.demux.lock().remove(&self.assoc_id);
+        if self.dissociated.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         let mut frame = BytesMut::with_capacity(4);
         frame.put_u8(TUIC_VERSION);
         frame.put_u8(CMD_DISSOCIATE);

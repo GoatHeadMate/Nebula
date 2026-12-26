@@ -405,22 +405,25 @@ impl Outbound for VmessOutbound {
             ));
         }
         let s = self.open_vmess_stream(0x02, dst, meta).await?;
+        let (rd, wr) = tokio::io::split(s);
         Ok(Box::new(VmessUdpPacketConn {
-            stream: Mutex::new(s),
+            reader: Mutex::new(rd),
+            writer: Mutex::new(wr),
             dst: dst.clone(),
         }))
     }
 }
 
 struct VmessUdpPacketConn {
-    stream: Mutex<VmessStream>,
+    reader: Mutex<tokio::io::ReadHalf<VmessStream>>,
+    writer: Mutex<tokio::io::WriteHalf<VmessStream>>,
     dst: TargetAddr,
 }
 
 #[async_trait]
 impl PacketConn for VmessUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut s = self.stream.lock().await;
+        let mut s = self.reader.lock().await;
         let payload = std::future::poll_fn(|cx| {
             let mut buf = UdpBufPool::global().checkout();
             let mut rbuf = tokio::io::ReadBuf::new(&mut buf);
@@ -446,7 +449,7 @@ impl PacketConn for VmessUdpPacketConn {
     }
 
     async fn send_packet(&self, packet: Packet) -> Result<()> {
-        let mut s = self.stream.lock().await;
+        let mut s = self.writer.lock().await;
         s.write_all(&packet.payload).await?;
         s.flush().await?;
         Ok(())
@@ -457,7 +460,7 @@ impl PacketConn for VmessUdpPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
-        let mut s = self.stream.lock().await;
+        let mut s = self.writer.lock().await;
         let _ = s.shutdown().await;
         Ok(())
     }
@@ -649,7 +652,8 @@ impl AsyncRead for VmessStream {
                 let n = buf.remaining().min(self.plain_in.len());
                 buf.put_slice(&self.plain_in[..n]);
                 self.plain_in.advance(n);
-                if self.plain_in.is_empty() && self.plain_in.capacity() > 64 * 1024 {
+                if self.plain_in.is_empty() && self.plain_in.capacity() > 0 {
+                    // Drop refcount sharing with raw_in so raw_in can reclaim front space in place.
                     self.plain_in = BytesMut::new();
                 }
                 return Poll::Ready(Ok(()));
@@ -690,6 +694,9 @@ impl AsyncWrite for VmessStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         {
             let this = &mut *self;
             while !this.write_buf.is_empty() {

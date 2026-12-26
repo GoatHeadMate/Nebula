@@ -68,11 +68,21 @@ pub async fn probe_outbound_http_delay_with_status(
         stream.write_all(req.as_bytes()).await.ok()?;
         stream.flush().await.ok()?;
         let mut buf = [0u8; 128];
-        let n = stream.read(&mut buf).await.ok()?;
-        if n < 12 || !buf[..n].starts_with(b"HTTP/") {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = stream.read(&mut buf[filled..]).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if buf[..filled].contains(&b'\n') {
+                break;
+            }
+        }
+        if filled < 12 || !buf[..filled].starts_with(b"HTTP/") {
             return None;
         }
-        let line = std::str::from_utf8(&buf[..n]).ok()?;
+        let line = std::str::from_utf8(&buf[..filled]).ok()?;
         let status: u16 = line.split_whitespace().nth(1)?.parse().ok()?;
         if !status_matches(status, expected_status) {
             return None;

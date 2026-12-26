@@ -290,10 +290,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
 
-        let log_bus = Arc::new(LogBus::new_with_enabled(
-            cfg.logging.ring_buffer_size,
-            cfg.api.enabled || cfg.api.unix_socket.is_some() || cfg.api.named_pipe.is_some(),
-        ));
+        let log_bus = Arc::new(LogBus::new_with_enabled(cfg.logging.ring_buffer_size, false));
         init_tracing(&cfg.logging.level, cfg.logging.format, Some(Arc::clone(&log_bus)));
         for w in report.warnings {
             tracing::warn!(warning = %w, "config warning");
@@ -314,10 +311,7 @@ async fn main() -> Result<()> {
         Commands::Run { config } => {
             let (cfg, report) = load_from_file(&config)
                 .with_context(|| format!("failed to load config {}", config.display()))?;
-            let log_bus = Arc::new(LogBus::new_with_enabled(
-                cfg.logging.ring_buffer_size,
-                cfg.api.enabled || cfg.api.unix_socket.is_some() || cfg.api.named_pipe.is_some(),
-            ));
+            let log_bus = Arc::new(LogBus::new_with_enabled(cfg.logging.ring_buffer_size, false));
             init_tracing(&cfg.logging.level, cfg.logging.format, Some(Arc::clone(&log_bus)));
             for w in report.warnings {
                 tracing::warn!(warning = %w, "config warning");
@@ -548,25 +542,43 @@ async fn run_signal_loop(
 struct LogBusLayer(Arc<LogBus>);
 
 #[derive(Default)]
-struct MessageVisitor {
-    message: String,
-    extras: Vec<String>,
-}
+struct MessageVisitor(String);
 
 impl tracing::field::Visit for MessageVisitor {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write;
         if field.name() == "message" {
-            self.message = value.to_string();
+            if self.0.is_empty() {
+                self.0.push_str(value);
+            } else {
+                let rest = std::mem::take(&mut self.0);
+                self.0.reserve(value.len() + 1 + rest.len());
+                self.0.push_str(value);
+                self.0.push(' ');
+                self.0.push_str(&rest);
+            }
         } else {
-            self.extras.push(format!("{}={value}", field.name()));
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            let _ = write!(&mut self.0, "{}={value}", field.name());
         }
     }
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
         if field.name() == "message" {
-            self.message = format!("{value:?}");
+            if self.0.is_empty() {
+                let _ = write!(&mut self.0, "{value:?}");
+            } else {
+                let rest = std::mem::take(&mut self.0);
+                let _ = write!(&mut self.0, "{value:?} {rest}");
+            }
         } else {
-            self.extras.push(format!("{}={value:?}", field.name()));
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            let _ = write!(&mut self.0, "{}={value:?}", field.name());
         }
     }
 }
@@ -577,18 +589,14 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogBusLayer {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        if !self.0.is_active() {
+            return;
+        }
         let mut vis = MessageVisitor::default();
         event.record(&mut vis);
-        let msg = if vis.extras.is_empty() {
-            vis.message
-        } else if vis.message.is_empty() {
-            vis.extras.join(" ")
-        } else {
-            format!("{} {}", vis.message, vis.extras.join(" "))
-        };
         let level = event.metadata().level().as_str();
         let target = event.metadata().target();
-        self.0.publish(level, target, msg);
+        self.0.publish(level, target, vis.0);
     }
 }
 
@@ -609,6 +617,8 @@ fn init_tracing(level: &str, format: nebula_config::LogFormat, log_bus: Option<A
 }
 
 async fn run_benchmarks(iterations: usize, payload_kb: usize) -> Result<()> {
+    let iterations = iterations.max(1);
+    let payload_kb = payload_kb.max(1);
     // 1. Router 10,000-domain SuffixTrie lookup
     let mut dm_builder = DomainMatcher::builder();
     for i in 0..10_000 {

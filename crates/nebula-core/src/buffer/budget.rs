@@ -54,7 +54,7 @@ pub trait ByteBudgetObserver: Send + Sync {
 struct WaitEntry {
     id: u64,
     wanted: usize,
-    waker: Waker,
+    waker: Option<Waker>,
 }
 
 #[derive(Default)]
@@ -86,9 +86,11 @@ impl FairWaitQueue {
     ) -> bool {
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = *existing_id {
-            if let Some(entry) = q.iter_mut().find(|e| e.id == id) {
-                if !entry.waker.will_wake(waker) {
-                    entry.waker.clone_from(waker);
+            if let Some(entry) = q.iter_mut().find(|e| e.id == id && e.waker.is_some()) {
+                if let Some(existing_waker) = entry.waker.as_mut()
+                    && !existing_waker.will_wake(waker)
+                {
+                    existing_waker.clone_from(waker);
                 }
                 return false;
             }
@@ -100,7 +102,7 @@ impl FairWaitQueue {
         q.push_back(WaitEntry {
             id,
             wanted: wanted.max(1),
-            waker: waker.clone(),
+            waker: Some(waker.clone()),
         });
         self.count.fetch_add(1, Ordering::SeqCst);
         *existing_id = Some(id);
@@ -112,9 +114,12 @@ impl FairWaitQueue {
             return false;
         };
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = q.iter().position(|e| e.id == id) {
-            q.remove(pos);
-            self.count.fetch_sub(1, Ordering::SeqCst);
+        if let Some(entry) = q.iter_mut().find(|e| e.id == id && e.waker.is_some()) {
+            entry.waker = None;
+            let live = self.count.fetch_sub(1, Ordering::SeqCst) - 1;
+            if q.len() > 64 && live * 2 < q.len() {
+                q.retain(|e| e.waker.is_some());
+            }
             true
         } else {
             false
@@ -133,14 +138,19 @@ impl FairWaitQueue {
             let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let mut rem = avail;
             while let Some(front) = q.front() {
+                if front.waker.is_none() {
+                    q.pop_front();
+                    continue;
+                }
                 if first.is_none() || front.wanted <= rem {
                     let entry = q.pop_front().unwrap();
+                    let waker = entry.waker.expect("checked Some");
                     self.count.fetch_sub(1, Ordering::SeqCst);
                     rem = rem.saturating_sub(entry.wanted);
                     if first.is_none() {
-                        first = Some(entry.waker);
+                        first = Some(waker);
                     } else {
-                        others.push(entry.waker);
+                        others.push(waker);
                     }
                     if rem == 0 {
                         break;

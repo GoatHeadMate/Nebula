@@ -10,7 +10,7 @@ pub mod tls;
 use std::time::Duration;
 
 use nebula_config::SnifferConfig;
-use nebula_core::{Result, SessionMetadata, SniffProtocol, SniffResult, normalize_domain};
+use nebula_core::{Result, SessionMetadata, SniffProtocol, SniffResult, normalize_domain_cow};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use http::parse_http_host;
@@ -24,12 +24,28 @@ pub use tls::{
 #[derive(Debug, Clone)]
 pub struct Sniffer {
     config: SnifferConfig,
+    force_patterns: Vec<String>,
+    skip_patterns: Vec<String>,
 }
 
 impl Sniffer {
     /// Creates a new sniffer from [`SnifferConfig`].
     pub fn new(config: SnifferConfig) -> Self {
-        Self { config }
+        let force_patterns = config
+            .force_domains
+            .iter()
+            .map(|s| nebula_core::normalize_domain(s))
+            .collect();
+        let skip_patterns = config
+            .skip_domains
+            .iter()
+            .map(|s| nebula_core::normalize_domain(s))
+            .collect();
+        Self {
+            config,
+            force_patterns,
+            skip_patterns,
+        }
     }
 
     /// Returns a reference to the active sniffer config.
@@ -148,11 +164,11 @@ impl Sniffer {
             return false;
         }
         if let Some(domain) = meta.effective_domain() {
-            let norm = normalize_domain(domain);
-            if matches_any_pattern(&norm, &self.config.force_domains) {
+            let norm = normalize_domain_cow(domain);
+            if matches_any_pattern(&norm, &self.force_patterns) {
                 return true;
             }
-            if matches_any_pattern(&norm, &self.config.skip_domains) {
+            if matches_any_pattern(&norm, &self.skip_patterns) {
                 return false;
             }
         }
@@ -172,8 +188,8 @@ impl Sniffer {
             && !router_needs_sniff
             && !self.config.override_destination
         {
-            let norm = normalize_domain(dom);
-            if !matches_any_pattern(&norm, &self.config.force_domains) {
+            let norm = normalize_domain_cow(dom);
+            if !matches_any_pattern(&norm, &self.force_patterns) {
                 return false;
             }
         }
@@ -182,12 +198,17 @@ impl Sniffer {
 }
 
 fn matches_any_pattern(domain: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|raw| {
-        let pat = normalize_domain(raw);
+    patterns.iter().any(|pat| {
         if let Some(suffix) = pat.strip_prefix("*.") {
-            domain == suffix || domain.ends_with(&format!(".{suffix}"))
+            domain == suffix
+                || domain
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
         } else if let Some(suffix) = pat.strip_prefix('.') {
-            domain == suffix || domain.ends_with(&format!(".{suffix}"))
+            domain == suffix
+                || domain
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
         } else {
             domain == pat
         }

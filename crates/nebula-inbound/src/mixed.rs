@@ -80,7 +80,10 @@ impl MixedInbound {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 res = listener.accept() => {
-                    let Ok((mut stream, peer)) = res else { continue };
+                    let Ok((mut stream, peer)) = res else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let tag = Arc::clone(&self.tag);
                     let users = Arc::clone(&self.users);

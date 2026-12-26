@@ -192,31 +192,49 @@ struct MieruSession {
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>>,
     alive: Arc<AtomicBool>,
     next_sid: AtomicU32,
+    slot: u64,
+    shutdown: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for MieruSession {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.shutdown.notify_waiters();
+    }
 }
 
 impl MieruSession {
-    fn spawn(stream: ProxyStream, cipher: Arc<ChaCha20Poly1305>) -> Arc<Self> {
+    fn spawn(stream: ProxyStream, cipher: Arc<ChaCha20Poly1305>, slot: u64) -> Arc<Self> {
         let (write_tx, mut write_rx) = mpsc::channel::<MieruRecord>(256);
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(tokio::sync::Notify::new());
 
         let (mut rd, mut wr) = tokio::io::split(stream);
         let w_cipher = Arc::clone(&cipher);
         let w_alive = Arc::clone(&alive);
         let w_streams = Arc::clone(&streams);
+        let w_shutdown = Arc::clone(&shutdown);
         tokio::spawn(async move {
-            while let Some(rec) = write_rx.recv().await {
-                let Ok(bytes) = encode_mieru_record(&w_cipher, &rec) else {
-                    break;
-                };
-                if wr.write_all(&bytes).await.is_err() {
-                    break;
-                }
-                if write_rx.is_empty() && wr.flush().await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    _ = w_shutdown.notified() => break,
+                    maybe_rec = write_rx.recv() => {
+                        let Some(rec) = maybe_rec else { break };
+                        let Ok(bytes) = encode_mieru_record(&w_cipher, &rec) else {
+                            break;
+                        };
+                        if wr.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        if write_rx.is_empty() && wr.flush().await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
+            let _ = wr.shutdown().await;
             w_alive.store(false, Ordering::Relaxed);
             w_streams.lock().clear();
         });
@@ -224,14 +242,36 @@ impl MieruSession {
         let r_cipher = Arc::clone(&cipher);
         let r_alive = Arc::clone(&alive);
         let r_streams = Arc::clone(&streams);
+        let r_shutdown = Arc::clone(&shutdown);
         tokio::spawn(async move {
-            while let Ok(rec) = read_mieru_record(&mut rd, &r_cipher).await {
+            loop {
+                let rec = tokio::select! {
+                    _ = r_shutdown.notified() => break,
+                    res = read_mieru_record(&mut rd, &r_cipher) => {
+                        match res {
+                            Ok(r) => r,
+                            Err(_) => break,
+                        }
+                    }
+                };
                 match rec.proto {
                     PROTO_OPEN_SESSION_RESP => {}
                     PROTO_DATA_S2C => {
                         let tx = r_streams.lock().get(&rec.session_id).cloned();
                         if let Some(tx) = tx {
-                            let _ = tx.send(rec.payload).await;
+                            let delivered = match tx.try_send(rec.payload) {
+                                Ok(()) => true,
+                                Err(mpsc::error::TrySendError::Full(p)) => tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    tx.send(p),
+                                )
+                                .await
+                                .is_ok_and(|r| r.is_ok()),
+                                Err(mpsc::error::TrySendError::Closed(_)) => false,
+                            };
+                            if !delivered {
+                                r_streams.lock().remove(&rec.session_id);
+                            }
                         }
                     }
                     PROTO_CLOSE_SESSION_REQ => {
@@ -249,11 +289,15 @@ impl MieruSession {
             streams,
             alive,
             next_sid: AtomicU32::new(1),
+            slot,
+            shutdown,
         })
     }
 
-    fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed) && !self.write_tx.is_closed()
+    fn is_usable(&self, cur_slot: u64) -> bool {
+        self.alive.load(Ordering::Relaxed)
+            && !self.write_tx.is_closed()
+            && (self.slot == cur_slot || !self.streams.lock().is_empty())
     }
 }
 
@@ -320,26 +364,27 @@ impl MieruOutbound {
         }
     }
 
-    fn build_cipher(&self) -> Arc<ChaCha20Poly1305> {
-        let key = derive_mieru_key(&self.username, &self.password, current_slot());
+    fn build_cipher(&self, slot: u64) -> Arc<ChaCha20Poly1305> {
+        let key = derive_mieru_key(&self.username, &self.password, slot);
         Arc::new(ChaCha20Poly1305::new_from_slice(&key).unwrap())
     }
 
     async fn acquire_session(&self, meta: &SessionMetadata) -> Result<Arc<MieruSession>> {
+        let slot = current_slot();
         if !self.mux_enabled {
             let target = self.pick_server_target();
             let stream = self.dialer.dial_tcp(&target, meta).await?;
-            return Ok(MieruSession::spawn(stream, self.build_cipher()));
+            return Ok(MieruSession::spawn(stream, self.build_cipher(slot), slot));
         }
         let mut guard = self.pool.lock().await;
         if let Some(existing) = guard.as_ref()
-            && existing.is_alive()
+            && existing.is_usable(slot)
         {
             return Ok(Arc::clone(existing));
         }
         let target = self.pick_server_target();
         let stream = self.dialer.dial_tcp(&target, meta).await?;
-        let sess = MieruSession::spawn(stream, self.build_cipher());
+        let sess = MieruSession::spawn(stream, self.build_cipher(slot), slot);
         *guard = Some(Arc::clone(&sess));
         Ok(sess)
     }
@@ -352,8 +397,18 @@ impl MieruOutbound {
     ) -> Result<MieruStream> {
         let sess = self.acquire_session(meta).await?;
         let sid = sess.next_sid.fetch_add(1, Ordering::Relaxed);
-        let (rx_tx, rx_rx) = mpsc::channel(128);
+        let (rx_tx, rx_rx) = mpsc::channel(64);
         sess.streams.lock().insert(sid, rx_tx);
+        let stream_obj = MieruStream {
+            sid,
+            seq: 1,
+            write_tx: sess.write_tx.clone(),
+            streams: Arc::clone(&sess.streams),
+            rx: rx_rx,
+            read_buf: BytesMut::new(),
+            closed: false,
+            reserve_fut: std::sync::Mutex::new(None),
+        };
 
         let mut open_payload = BytesMut::new();
         open_payload.put_u8(cmd);
@@ -369,16 +424,7 @@ impl MieruOutbound {
             .await
             .map_err(|_| NebulaError::Closed("Mieru session closed".into()))?;
 
-        Ok(MieruStream {
-            sid,
-            seq: 1,
-            write_tx: sess.write_tx.clone(),
-            streams: Arc::clone(&sess.streams),
-            rx: rx_rx,
-            read_buf: BytesMut::new(),
-            closed: false,
-            reserve_fut: std::sync::Mutex::new(None),
-        })
+        Ok(stream_obj)
     }
 }
 
@@ -459,15 +505,18 @@ impl AsyncWrite for MieruStream {
             )));
         }
         let len = buf.len().min(MAX_PAYLOAD_LEN);
-        let rec = MieruRecord {
-            proto: PROTO_DATA_C2S,
-            session_id: this.sid,
-            seq: this.seq,
-            payload: Bytes::copy_from_slice(&buf[..len]),
-        };
-        if let Ok(permit) = this.write_tx.clone().try_reserve_owned() {
+        if len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        if let Ok(permit) = this.write_tx.try_reserve() {
+            let seq = this.seq;
             this.seq = this.seq.wrapping_add(1);
-            permit.send(rec);
+            permit.send(MieruRecord {
+                proto: PROTO_DATA_C2S,
+                session_id: this.sid,
+                seq,
+                payload: Bytes::copy_from_slice(&buf[..len]),
+            });
             return Poll::Ready(Ok(len));
         }
         let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
@@ -476,8 +525,14 @@ impl AsyncWrite for MieruStream {
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(permit)) => {
                 *guard = None;
+                let seq = this.seq;
                 this.seq = this.seq.wrapping_add(1);
-                permit.send(rec);
+                permit.send(MieruRecord {
+                    proto: PROTO_DATA_C2S,
+                    session_id: this.sid,
+                    seq,
+                    payload: Bytes::copy_from_slice(&buf[..len]),
+                });
                 Poll::Ready(Ok(len))
             }
             Poll::Ready(Err(_)) => {
@@ -498,7 +553,7 @@ impl AsyncWrite for MieruStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.closed {
             self.closed = true;
-            self.streams.lock().remove(&self.sid);
+            // Keep `sid` in `self.streams` until Drop so TCP half-close reads still succeed.
             let _ = self.write_tx.try_send(MieruRecord {
                 proto: PROTO_CLOSE_SESSION_REQ,
                 session_id: self.sid,
@@ -540,22 +595,25 @@ impl Outbound for MieruOutbound {
             ));
         }
         let st = self.open_logical(0x03, dst, meta).await?;
+        let (rd, wr) = tokio::io::split(st);
         Ok(Box::new(MieruUdpPacketConn {
-            stream: tokio::sync::Mutex::new(st),
+            reader: tokio::sync::Mutex::new(rd),
+            writer: tokio::sync::Mutex::new(wr),
             dst: dst.clone(),
         }))
     }
 }
 
 struct MieruUdpPacketConn {
-    stream: tokio::sync::Mutex<MieruStream>,
+    reader: tokio::sync::Mutex<tokio::io::ReadHalf<MieruStream>>,
+    writer: tokio::sync::Mutex<tokio::io::WriteHalf<MieruStream>>,
     dst: TargetAddr,
 }
 
 #[async_trait]
 impl PacketConn for MieruUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        let mut st = self.stream.lock().await;
+        let mut st = self.reader.lock().await;
         let mut lbuf = [0u8; 2];
         st.read_exact(&mut lbuf).await?;
         let plen = u16::from_be_bytes(lbuf) as usize;
@@ -576,7 +634,7 @@ impl PacketConn for MieruUdpPacketConn {
         let mut frame = BytesMut::with_capacity(2 + packet.payload.len());
         frame.put_u16(plen);
         frame.put_slice(&packet.payload);
-        let mut st = self.stream.lock().await;
+        let mut st = self.writer.lock().await;
         st.write_all(&frame).await?;
         st.flush().await?;
         Ok(())
@@ -587,7 +645,7 @@ impl PacketConn for MieruUdpPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
-        let mut st = self.stream.lock().await;
+        let mut st = self.writer.lock().await;
         let _ = st.shutdown().await;
         Ok(())
     }

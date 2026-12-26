@@ -37,6 +37,18 @@ impl GeoIpDb {
             .and_then(|c| c.iso_code)
             .map(|code| code.to_ascii_uppercase())
     }
+
+    /// Zero-allocation check whether `ip` belongs to ISO country code `expected`.
+    #[inline]
+    pub fn matches_country(&self, ip: IpAddr, expected: &str) -> bool {
+        let Ok(record) = self.reader.lookup::<geoip2::Country>(ip) else {
+            return false;
+        };
+        record
+            .country
+            .and_then(|c| c.iso_code)
+            .is_some_and(|code| code.eq_ignore_ascii_case(expected))
+    }
 }
 
 /// In-memory map of GeoSite category names to compiled rule-sets.
@@ -92,8 +104,13 @@ impl GeoSiteDb {
 
     /// Returns `true` if `domain` belongs to the given GeoSite `category`.
     pub fn matches(&self, category: &str, domain: &str) -> bool {
+        let key: std::borrow::Cow<'_, str> = if category.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(category.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(category)
+        };
         self.categories
-            .get(&category.to_ascii_lowercase())
+            .get(key.as_ref())
             .is_some_and(|set| set.matches_domain(domain))
     }
 
@@ -242,14 +259,15 @@ fn pb_read_tag(buf: &[u8], cursor: &mut usize) -> Result<(u64, u64)> {
 }
 
 fn pb_read_bytes<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a [u8]> {
-    let len = pb_read_varint(buf, cursor)? as usize;
-    if *cursor + len > buf.len() {
-        return Err(NebulaError::Route(
-            "truncated length-delimited protobuf field".into(),
-        ));
-    }
-    let slice = &buf[*cursor..*cursor + len];
-    *cursor += len;
+    let len_u64 = pb_read_varint(buf, cursor)?;
+    let len = usize::try_from(len_u64)
+        .map_err(|_| NebulaError::Route("protobuf field length overflow".into()))?;
+    let end = cursor
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| NebulaError::Route("truncated length-delimited protobuf field".into()))?;
+    let slice = &buf[*cursor..end];
+    *cursor = end;
     Ok(slice)
 }
 

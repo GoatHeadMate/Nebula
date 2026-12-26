@@ -18,6 +18,7 @@ use http::Method;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use nebula_api::ControlPlane;
 use nebula_config::{ConfigFormat, load_from_str_with_home};
 use nebula_runtime::NebulaKernel;
 use serde_json::Value;
@@ -630,5 +631,54 @@ rules:
     assert_eq!(&rbuf[10..n], b"E1:via-fakeip");
 
     drop(ctrl);
+    // Closing the SOCKS5 TCP control socket must promptly cancel and clean up active UDP sessions.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if kernel.tracker().active_count() == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected active UDP connections to drop to 0 after TCP control EOF, got {}",
+            kernel.tracker().active_count()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     kernel.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_ui_symlink_escape_returns_forbidden() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nebula-ui-symlink-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ui_dir = tmp.join("ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    let secret_file = tmp.join("secret.txt");
+    std::fs::write(&secret_file, "top-secret").unwrap();
+    std::fs::write(ui_dir.join("index.html"), "<h1>ok</h1>").unwrap();
+    std::os::unix::fs::symlink(&secret_file, ui_dir.join("escape.txt")).unwrap();
+
+    let mut cfg = nebula_config::NebulaConfig::default();
+    cfg.dns.enabled = false;
+    cfg.api.enabled = true;
+    cfg.api.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.api.external_ui = Some(ui_dir.clone());
+    let kernel = NebulaKernel::start(cfg).await.unwrap();
+    let api_addr = kernel.bound_addresses().api.unwrap();
+
+    let (st_ok, body_ok) = http_req(api_addr, Method::GET, "/ui/", None, None).await;
+    assert_eq!(st_ok, 200);
+    assert!(body_ok.contains("ok"));
+
+    let (st_esc, _) = http_req(api_addr, Method::GET, "/ui/escape.txt", None, None).await;
+    assert_eq!(st_esc, 403, "symlink escaping external-ui must return 403");
+
+    kernel.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
 }

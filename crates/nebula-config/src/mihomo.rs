@@ -58,32 +58,26 @@ pub fn is_mihomo_yaml(doc: &Value) -> bool {
 }
 
 fn get_str<'a>(map: &'a serde_yaml_ng::Mapping, key: &str) -> Option<&'a str> {
-    map.get(Value::String(key.to_string()))
-        .and_then(Value::as_str)
+    map.get(key).and_then(Value::as_str)
 }
 
 fn get_bool(map: &serde_yaml_ng::Mapping, key: &str) -> Option<bool> {
-    map.get(Value::String(key.to_string()))
-        .and_then(Value::as_bool)
+    map.get(key).and_then(Value::as_bool)
 }
 
 fn get_u64(map: &serde_yaml_ng::Mapping, key: &str) -> Option<u64> {
-    map.get(Value::String(key.to_string()))
-        .and_then(Value::as_u64)
+    map.get(key).and_then(Value::as_u64)
 }
 
 fn get_map<'a>(
     map: &'a serde_yaml_ng::Mapping,
     key: &str,
 ) -> Option<&'a serde_yaml_ng::Mapping> {
-    map.get(Value::String(key.to_string()))
-        .and_then(Value::as_mapping)
+    map.get(key).and_then(Value::as_mapping)
 }
 
 fn get_seq<'a>(map: &'a serde_yaml_ng::Mapping, key: &str) -> Option<&'a [Value]> {
-    map.get(Value::String(key.to_string()))
-        .and_then(Value::as_sequence)
-        .map(Vec::as_slice)
+    map.get(key).and_then(Value::as_sequence).map(Vec::as_slice)
 }
 
 fn get_str_vec(map: &serde_yaml_ng::Mapping, key: &str) -> Vec<String> {
@@ -760,8 +754,10 @@ pub fn parse_mihomo_yaml(doc: &Value, home_dir: Option<&Path>) -> Result<(Nebula
             if get_bool(m, "include-all").unwrap_or(false)
                 || get_bool(m, "include-all-proxies").unwrap_or(false)
             {
+                let mut seen: std::collections::HashSet<String> =
+                    members.iter().cloned().collect();
                 for pn in &proxy_names {
-                    if !members.contains(pn) {
+                    if seen.insert(pn.clone()) {
                         members.push(pn.clone());
                     }
                 }
@@ -769,8 +765,10 @@ pub fn parse_mihomo_yaml(doc: &Value, home_dir: Option<&Path>) -> Result<(Nebula
             if get_bool(m, "include-all").unwrap_or(false)
                 || get_bool(m, "include-all-providers").unwrap_or(false)
             {
+                let mut seen: std::collections::HashSet<String> =
+                    providers.iter().cloned().collect();
                 for pt in &all_proxy_provider_tags {
-                    if !providers.contains(pt) {
+                    if seen.insert(pt.clone()) {
                         providers.push(pt.clone());
                     }
                 }

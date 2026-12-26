@@ -43,7 +43,7 @@ fn lookup_process_linux(network: Network, src_addr: SocketAddr) -> Option<Proces
     };
 
     let (inode, uid) = find_socket_inode_and_uid(tables, src_addr)?;
-    let (pid, name, path) = find_process_by_inode(inode).unwrap_or((None, None, None));
+    let (pid, name, path) = find_process_by_inode(inode, uid).unwrap_or((None, None, None));
 
     Some(ProcessInfo {
         pid,
@@ -60,20 +60,26 @@ fn find_socket_inode_and_uid(tables: &[&str], target: SocketAddr) -> Option<(u64
             continue;
         };
         for line in content.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 10 {
+            let mut cols = line.split_whitespace();
+            let Some(local_raw) = cols.nth(1) else {
                 continue;
-            }
-            let Some(local) = parse_proc_addr(cols[1]) else {
+            };
+            let Some(local) = parse_proc_addr(local_raw) else {
                 continue;
             };
             if !addr_matches(local, target) {
                 continue;
             }
-            let Ok(uid) = cols[7].parse::<u32>() else {
+            let Some(uid_raw) = cols.nth(5) else {
                 continue;
             };
-            let Ok(inode) = cols[9].parse::<u64>() else {
+            let Ok(uid) = uid_raw.parse::<u32>() else {
+                continue;
+            };
+            let Some(inode_raw) = cols.nth(1) else {
+                continue;
+            };
+            let Ok(inode) = inode_raw.parse::<u64>() else {
                 continue;
             };
             if inode > 0 {
@@ -121,8 +127,13 @@ fn parse_proc_addr(raw: &str) -> Option<SocketAddr> {
 }
 
 #[cfg(target_os = "linux")]
-fn find_process_by_inode(inode: u64) -> Option<(Option<u32>, Option<String>, Option<String>)> {
+fn find_process_by_inode(
+    inode: u64,
+    uid: u32,
+) -> Option<(Option<u32>, Option<String>, Option<String>)> {
+    use std::os::unix::fs::MetadataExt;
     let needle = format!("socket:[{inode}]");
+    let needle_os = std::ffi::OsStr::new(&needle);
     let entries = std::fs::read_dir("/proc").ok()?;
 
     for entry in entries.flatten() {
@@ -133,6 +144,11 @@ fn find_process_by_inode(inode: u64) -> Option<(Option<u32>, Option<String>, Opt
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
+        if let Ok(meta) = entry.metadata()
+            && meta.uid() != uid
+        {
+            continue;
+        }
         let fd_dir = entry.path().join("fd");
         let Ok(fds) = std::fs::read_dir(&fd_dir) else {
             continue;
@@ -141,7 +157,7 @@ fn find_process_by_inode(inode: u64) -> Option<(Option<u32>, Option<String>, Opt
             let Ok(link) = std::fs::read_link(fd.path()) else {
                 continue;
             };
-            if link.to_string_lossy() == needle {
+            if link.as_os_str() == needle_os {
                 let proc_dir = PathBuf::from(format!("/proc/{pid}"));
                 let name = std::fs::read_to_string(proc_dir.join("comm"))
                     .ok()

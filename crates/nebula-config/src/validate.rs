@@ -69,6 +69,31 @@ impl NebulaConfig {
             ensure_unique(&mut rule_provider_tags, &provider.tag, "rule provider")?;
         }
 
+        if self.kernel.max_connections > 1_000_000 {
+            return Err(NebulaError::Validation(format!(
+                "kernel.max_connections must be <= 1000000, got {}",
+                self.kernel.max_connections
+            )));
+        }
+        if self.logging.ring_buffer_size > 100_000 {
+            return Err(NebulaError::Validation(format!(
+                "logging.ring_buffer_size must be <= 100000, got {}",
+                self.logging.ring_buffer_size
+            )));
+        }
+        if self.dns.cache_size > 1_000_000 {
+            return Err(NebulaError::Validation(format!(
+                "dns.cache_size must be <= 1000000, got {}",
+                self.dns.cache_size
+            )));
+        }
+        if self.dns.fake_ip.pool_size > 1_000_000 {
+            return Err(NebulaError::Validation(format!(
+                "dns.fake_ip.pool_size must be <= 1000000, got {}",
+                self.dns.fake_ip.pool_size
+            )));
+        }
+
         // 2. Fake-IP CIDR prefix checks.
         if self.dns.fake_ip.ipv4_cidr.prefix_len() > 28 {
             return Err(NebulaError::Validation(format!(
@@ -316,12 +341,30 @@ fn validate_port_spec(spec: &PortSpec) -> Result<()> {
     }
 }
 
+const MAX_MATCHER_DEPTH: usize = 32;
+const MAX_CYCLE_DEPTH: usize = 128;
+
 fn validate_matcher(
     matcher: &RuleMatcher,
     inbound_tags: &HashSet<String>,
     rule_provider_tags: &HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
+    validate_matcher_depth(matcher, inbound_tags, rule_provider_tags, warnings, 0)
+}
+
+fn validate_matcher_depth(
+    matcher: &RuleMatcher,
+    inbound_tags: &HashSet<String>,
+    rule_provider_tags: &HashSet<String>,
+    warnings: &mut Vec<String>,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_MATCHER_DEPTH {
+        return Err(NebulaError::Validation(format!(
+            "rule matcher nesting exceeds max depth {MAX_MATCHER_DEPTH}"
+        )));
+    }
     match matcher {
         RuleMatcher::DomainRegex(pattern) => {
             Regex::new(pattern).map_err(|e| {
@@ -362,11 +405,11 @@ fn validate_matcher(
                 ));
             }
             for item in items {
-                validate_matcher(item, inbound_tags, rule_provider_tags, warnings)?;
+                validate_matcher_depth(item, inbound_tags, rule_provider_tags, warnings, depth + 1)?;
             }
         }
         RuleMatcher::Not(inner) => {
-            validate_matcher(inner, inbound_tags, rule_provider_tags, warnings)?;
+            validate_matcher_depth(inner, inbound_tags, rule_provider_tags, warnings, depth + 1)?;
         }
         RuleMatcher::Unsupported(raw) => {
             warnings.push(format!("unsupported Mihomo rule (will never match): {raw}"));
@@ -421,6 +464,11 @@ fn dfs_cycle<'a>(
     stack: &mut Vec<&'a str>,
     kind: &str,
 ) -> Result<()> {
+    if stack.len() >= MAX_CYCLE_DEPTH {
+        return Err(NebulaError::Validation(format!(
+            "{kind} nesting exceeds max depth {MAX_CYCLE_DEPTH}"
+        )));
+    }
     state.insert(node, VisitState::Visiting);
     stack.push(node);
 

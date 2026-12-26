@@ -57,7 +57,8 @@ pub fn parse_http_host(data: &[u8]) -> ParseStatus<String> {
     };
 
     let mut saw_header_end = false;
-    for (idx, line) in text.split("\r\n").enumerate() {
+    let complete_text = text.rfind("\r\n").map_or("", |end| &text[..end]);
+    for (idx, line) in complete_text.split("\r\n").enumerate() {
         if idx == 0 {
             continue;
         }

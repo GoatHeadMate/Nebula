@@ -29,13 +29,50 @@ fn current_shard(shard_count: usize) -> usize {
 #[repr(align(64))]
 struct CachePaddedShard {
     buffers: Mutex<Vec<Vec<u8>>>,
+    cached: AtomicUsize,
+    allocations: std::sync::atomic::AtomicU64,
+    reuses: std::sync::atomic::AtomicU64,
+    in_use: AtomicUsize,
+    peak_in_use: AtomicUsize,
 }
 
 impl CachePaddedShard {
     fn new(cap: usize) -> Self {
         Self {
             buffers: Mutex::new(Vec::with_capacity(cap)),
+            cached: AtomicUsize::new(0),
+            allocations: std::sync::atomic::AtomicU64::new(0),
+            reuses: std::sync::atomic::AtomicU64::new(0),
+            in_use: AtomicUsize::new(0),
+            peak_in_use: AtomicUsize::new(0),
         }
+    }
+
+    #[inline]
+    fn record_checkout(&self, reused: bool) {
+        if reused {
+            self.reuses.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.allocations.fetch_add(1, Ordering::Relaxed);
+        }
+        let cur = self.in_use.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut peak = self.peak_in_use.load(Ordering::Relaxed);
+        while cur > peak {
+            match self.peak_in_use.compare_exchange_weak(
+                peak,
+                cur,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn record_return(&self) {
+        self.in_use.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -43,24 +80,27 @@ impl CachePaddedShard {
 /// allocations and global mutex contention.
 pub struct UdpBufPool {
     max_cached: usize,
-    cached_count: AtomicUsize,
+    per_shard_cap: usize,
     shards: Box<[CachePaddedShard]>,
-    metrics: BufferPoolMetrics,
 }
 
 impl UdpBufPool {
     /// Creates a new sharded pool retaining up to `max_cached` idle buffers total.
     pub fn new(max_cached: usize) -> Self {
         let shard_count = if max_cached <= 1 { 1 } else { POOL_SHARDS };
-        let per_shard_hint = (max_cached / shard_count).clamp(1, 8);
+        let per_shard_cap = if max_cached == 0 {
+            0
+        } else {
+            (max_cached / shard_count).max(1)
+        };
+        let per_shard_hint = per_shard_cap.clamp(1, 8);
         let shards = (0..shard_count)
             .map(|_| CachePaddedShard::new(per_shard_hint))
             .collect();
         Self {
             max_cached,
-            cached_count: AtomicUsize::new(0),
+            per_shard_cap,
             shards,
-            metrics: BufferPoolMetrics::new(),
         }
     }
 
@@ -73,27 +113,28 @@ impl UdpBufPool {
     /// Checks out a 64 KiB receive buffer, automatically returning it on drop.
     pub fn checkout(&self) -> PooledUdpBuf<'_> {
         let idx = current_shard(self.shards.len());
-        let mut reused = false;
         let mut buf = self.pop_from_shard(idx).or_else(|| {
-            if self.cached_count.load(Ordering::Relaxed) == 0 {
+            if self.max_cached == 0 {
                 return None;
             }
             for offset in 1..self.shards.len() {
-                if let Some(b) = self.pop_from_shard((idx + offset) % self.shards.len()) {
+                let sidx = (idx + offset) % self.shards.len();
+                if self.shards[sidx].cached.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                if let Some(b) = self.pop_from_shard(sidx) {
                     return Some(b);
                 }
             }
             None
         });
 
-        if buf.is_some() {
-            reused = true;
-        }
+        let reused = buf.is_some();
         let mut out = buf.take().unwrap_or_else(|| vec![0u8; UDP_MAX_PACKET_SIZE]);
         if out.len() != UDP_MAX_PACKET_SIZE {
             out.resize(UDP_MAX_PACKET_SIZE, 0);
         }
-        self.metrics.record_checkout(UDP_MAX_PACKET_SIZE, reused);
+        self.shards[idx].record_checkout(reused);
         PooledUdpBuf {
             pool: self,
             shard_idx: idx,
@@ -109,7 +150,7 @@ impl UdpBufPool {
             .unwrap_or_else(|e| e.into_inner())
             .pop();
         if popped.is_some() {
-            self.cached_count.fetch_sub(1, Ordering::Relaxed);
+            self.shards[idx].cached.fetch_sub(1, Ordering::Relaxed);
         }
         popped
     }
@@ -117,78 +158,73 @@ impl UdpBufPool {
     /// Returns total fresh buffer allocations performed by this pool.
     #[inline]
     pub fn allocations(&self) -> u64 {
-        self.metrics.allocations()
+        self.shards
+            .iter()
+            .map(|s| s.allocations.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Returns total buffer reuses served from this pool.
     #[inline]
     pub fn reuses(&self) -> u64 {
-        self.metrics.reuses()
+        self.shards
+            .iter()
+            .map(|s| s.reuses.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Returns total bytes currently checked out from this pool.
     #[inline]
     pub fn in_use_bytes(&self) -> usize {
-        self.metrics.in_use_bytes()
+        self.in_use_buffers() * UDP_MAX_PACKET_SIZE
     }
 
     /// Returns peak bytes checked out simultaneously from this pool.
     #[inline]
     pub fn peak_in_use_bytes(&self) -> usize {
-        self.metrics.peak_in_use_bytes()
+        self.peak_in_use_buffers() * UDP_MAX_PACKET_SIZE
     }
 
     /// Returns total buffers currently checked out from this pool.
     #[inline]
     pub fn in_use_buffers(&self) -> usize {
-        self.metrics.in_use_buffers()
+        self.shards
+            .iter()
+            .map(|s| s.in_use.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Returns peak buffers checked out simultaneously from this pool.
     #[inline]
     pub fn peak_in_use_buffers(&self) -> usize {
-        self.metrics.peak_in_use_buffers()
-    }
-
-    /// Returns a reference to the underlying [`BufferPoolMetrics`].
-    #[inline]
-    pub fn metrics(&self) -> &BufferPoolMetrics {
-        &self.metrics
+        self.shards
+            .iter()
+            .map(|s| s.peak_in_use.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Returns the number of idle buffers currently cached in the pool.
     pub fn cached_len(&self) -> usize {
-        self.cached_count.load(Ordering::Relaxed)
+        self.shards
+            .iter()
+            .map(|s| s.cached.load(Ordering::Relaxed))
+            .sum()
     }
 
     fn return_buf(&self, shard_idx: usize, buf: Vec<u8>) {
-        self.metrics.record_return(UDP_MAX_PACKET_SIZE);
-        if self.max_cached == 0
+        let shard = &self.shards[shard_idx];
+        shard.record_return();
+        if self.per_shard_cap == 0
             || buf.capacity() < UDP_MAX_PACKET_SIZE
             || buf.capacity() > UDP_MAX_PACKET_SIZE * 2
         {
             return;
         }
-        let mut cur = self.cached_count.load(Ordering::Relaxed);
-        loop {
-            if cur >= self.max_cached {
-                return;
-            }
-            match self.cached_count.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+        let mut guard = shard.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.per_shard_cap {
+            guard.push(buf);
+            shard.cached.fetch_add(1, Ordering::Relaxed);
         }
-        let mut guard = self.shards[shard_idx]
-            .buffers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.push(buf);
     }
 }
 
@@ -262,12 +298,15 @@ impl TieredBufPool {
         let popped = bucket.and_then(|b| b.lock().unwrap_or_else(|e| e.into_inner()).pop());
         let reused = popped.is_some();
         let mut buf = popped.unwrap_or_else(|| vec![0u8; tier_size]);
-        buf.resize(size, 0);
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
         let tracked_bytes = buf.capacity().max(size);
         self.metrics.record_checkout(tracked_bytes, reused);
         TieredBufGuard {
             pool: self,
             tracked_bytes,
+            len: size,
             buf: Some(buf),
         }
     }
@@ -301,6 +340,7 @@ impl TieredBufPool {
 pub struct TieredBufGuard<'a> {
     pool: &'a TieredBufPool,
     tracked_bytes: usize,
+    len: usize,
     buf: Option<Vec<u8>>,
 }
 
@@ -309,14 +349,15 @@ impl Deref for TieredBufGuard<'_> {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.buf.as_deref().expect("tiered buffer present")
+        &self.buf.as_deref().expect("tiered buffer present")[..self.len]
     }
 }
 
 impl DerefMut for TieredBufGuard<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.buf.as_deref_mut().expect("tiered buffer present")
+        let len = self.len;
+        &mut self.buf.as_deref_mut().expect("tiered buffer present")[..len]
     }
 }
 

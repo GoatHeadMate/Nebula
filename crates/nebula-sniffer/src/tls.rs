@@ -54,6 +54,25 @@ pub fn parse_tls_client_hello(data: &[u8]) -> ParseStatus<TlsHelloInfo> {
             return ParseStatus::NeedMore(rec_end);
         }
 
+        // Fast path: single-record complete ClientHello without copying into a Vec.
+        if offset == 0 && rec_len >= 4 {
+            let rec = &data[5..rec_end];
+            if rec[0] != 0x01 {
+                return ParseStatus::NotMatch;
+            }
+            let body_len =
+                ((rec[1] as usize) << 16) | ((rec[2] as usize) << 8) | (rec[3] as usize);
+            if body_len > 16384 {
+                return ParseStatus::NotMatch;
+            }
+            if 4 + body_len <= rec.len() {
+                return match parse_client_hello_handshake_body(&rec[..4 + body_len]) {
+                    Ok(info) => ParseStatus::Complete(info),
+                    Err(_) => ParseStatus::NotMatch,
+                };
+            }
+        }
+
         handshake_buf.extend_from_slice(&data[offset + 5..rec_end]);
         offset = rec_end;
 

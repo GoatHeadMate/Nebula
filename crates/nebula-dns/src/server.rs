@@ -60,17 +60,25 @@ impl DnsServer {
     ) -> Result<()> {
         let resolver_udp = Arc::clone(&self.resolver);
         let cancel_udp = cancel.clone();
+        let udp_sem = Arc::new(tokio::sync::Semaphore::new(1024));
         let udp_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
                 tokio::select! {
                     _ = cancel_udp.cancelled() => break,
                     res = udp.recv_from(&mut buf) => {
-                        let Ok((n, peer)) = res else { continue };
+                        let Ok((n, peer)) = res else {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let Ok(permit) = Arc::clone(&udp_sem).try_acquire_owned() else {
+                            continue;
+                        };
                         let query = buf[..n].to_vec();
                         let resolver = resolver_udp.load_full();
                         let sock = Arc::clone(&udp);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Ok(reply) = handle_dns_query(&resolver, &query).await {
                                 let _ = sock.send_to(&reply, peer).await;
                             }
@@ -83,15 +91,25 @@ impl DnsServer {
         let tcp_task = tcp.map(|listener| {
             let resolver_tcp = Arc::clone(&self.resolver);
             let cancel_tcp = cancel.clone();
+            let tcp_sem = Arc::new(tokio::sync::Semaphore::new(256));
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = cancel_tcp.cancelled() => break,
                         res = listener.accept() => {
-                            let Ok((stream, _)) = res else { continue };
+                            let Ok((stream, _)) = res else {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                continue;
+                            };
+                            let Ok(permit) = Arc::clone(&tcp_sem).try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
                             let resolver_slot = Arc::clone(&resolver_tcp);
+                            let conn_cancel = cancel_tcp.clone();
                             tokio::spawn(async move {
-                                let _ = handle_tcp_conn(resolver_slot, stream).await;
+                                let _permit = permit;
+                                let _ = handle_tcp_conn(resolver_slot, stream, conn_cancel).await;
                             });
                         }
                     }
@@ -110,27 +128,56 @@ impl DnsServer {
 async fn handle_tcp_conn(
     resolver_slot: Arc<ArcSwap<NebulaDnsResolver>>,
     mut stream: TcpStream,
+    cancel: CancellationToken,
 ) -> Result<()> {
+    const MAX_TCP_DNS_QUERY_LEN: usize = 16_384;
+    const TCP_DNS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     let _ = stream.set_nodelay(true);
     let mut len_buf = [0u8; 2];
+    let mut query = Vec::with_capacity(512);
     loop {
-        match stream.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e.into()),
+        let read_len = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(TCP_DNS_IDLE_TIMEOUT, stream.read_exact(&mut len_buf)) => res,
+        };
+        match read_len {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Ok(()),
         }
         let qlen = u16::from_be_bytes(len_buf) as usize;
-        let mut query = vec![0u8; qlen];
-        stream.read_exact(&mut query).await?;
+        if !(12..=MAX_TCP_DNS_QUERY_LEN).contains(&qlen) {
+            return Err(NebulaError::Dns(format!("invalid TCP DNS query length: {qlen}")));
+        }
+        query.resize(qlen, 0);
+        let read_body = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(TCP_DNS_IDLE_TIMEOUT, stream.read_exact(&mut query)) => res,
+        };
+        match read_body {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Ok(()),
+        }
 
         // Load the live resolver snapshot per query so long-lived TCP connections pick up reloads.
         let resolver = resolver_slot.load_full();
         let reply = handle_dns_query(&resolver, &query).await?;
         let rlen = u16::try_from(reply.len())
             .map_err(|_| NebulaError::Dns("DNS reply exceeds 65535 bytes".into()))?;
-        stream.write_all(&rlen.to_be_bytes()).await?;
-        stream.write_all(&reply).await?;
-        stream.flush().await?;
+        let write_res = tokio::time::timeout(TCP_DNS_IDLE_TIMEOUT, async {
+            stream.write_all(&rlen.to_be_bytes()).await?;
+            stream.write_all(&reply).await?;
+            stream.flush().await
+        })
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Ok(()),
+        }
     }
 }
 

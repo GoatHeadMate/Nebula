@@ -86,10 +86,10 @@ pub fn parse_quic_initial_sni(packet: &[u8]) -> Result<Option<TlsHelloInfo>> {
     pos += consumed;
     let token_len = usize::try_from(token_len)
         .map_err(|_| NebulaError::Sniff("QUIC token length overflow".into()))?;
-    if pos + token_len > packet.len() {
-        return Err(NebulaError::Sniff("truncated QUIC token".into()));
-    }
-    pos += token_len;
+    pos = pos
+        .checked_add(token_len)
+        .filter(|&e| e <= packet.len())
+        .ok_or_else(|| NebulaError::Sniff("truncated QUIC token".into()))?;
 
     // Payload length (includes packet number + ciphertext + 16-byte GCM tag)
     let (payload_len, consumed) = decode_varint(&packet[pos..])?;
@@ -97,21 +97,25 @@ pub fn parse_quic_initial_sni(packet: &[u8]) -> Result<Option<TlsHelloInfo>> {
     let payload_len = usize::try_from(payload_len)
         .map_err(|_| NebulaError::Sniff("QUIC length overflow".into()))?;
     let pn_offset = pos;
-    if pn_offset + payload_len > packet.len() || payload_len < 20 {
-        return Err(NebulaError::Sniff("truncated QUIC Initial payload".into()));
-    }
+    let pkt_end = pn_offset
+        .checked_add(payload_len)
+        .filter(|&e| e <= packet.len() && payload_len >= 20)
+        .ok_or_else(|| NebulaError::Sniff("truncated QUIC Initial payload".into()))?;
 
-    let sample_offset = pn_offset + 4;
-    if sample_offset + 16 > packet.len() {
-        return Err(NebulaError::Sniff("truncated QUIC HP sample".into()));
-    }
+    let sample_offset = pn_offset
+        .checked_add(4)
+        .ok_or_else(|| NebulaError::Sniff("QUIC HP sample offset overflow".into()))?;
+    let sample_end = sample_offset
+        .checked_add(16)
+        .filter(|&e| e <= packet.len())
+        .ok_or_else(|| NebulaError::Sniff("truncated QUIC HP sample".into()))?;
 
     let keys = derive_client_initial_keys(version, dcid)?;
-    let mask = header_protection_mask(&keys.hp, &packet[sample_offset..sample_offset + 16]);
+    let mask = header_protection_mask(&keys.hp, &packet[sample_offset..sample_end]);
 
     let unmasked_first = first ^ (mask[0] & 0x0F);
     let pn_len = ((unmasked_first & 0x03) + 1) as usize;
-    if pn_offset + pn_len + 16 > pn_offset + payload_len {
+    if pn_offset.checked_add(pn_len + 16).is_none_or(|e| e > pkt_end) {
         return Err(NebulaError::Sniff(
             "invalid QUIC packet number length".into(),
         ));
@@ -194,14 +198,18 @@ pub(crate) fn derive_client_initial_keys(version: u32, dcid: &[u8]) -> Result<In
 
 fn hkdf_expand_label(hkdf: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]) -> Result<()> {
     let full_label_len = 6 + label.len();
-    let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1);
-    info.extend_from_slice(&(out.len() as u16).to_be_bytes());
-    info.push(full_label_len as u8);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label);
-    info.push(0u8); // empty context
+    let total = 2 + 1 + full_label_len + 1;
+    let mut info = [0u8; 32];
+    if total > info.len() {
+        return Err(NebulaError::Sniff("HKDF label too long".into()));
+    }
+    info[0..2].copy_from_slice(&(out.len() as u16).to_be_bytes());
+    info[2] = full_label_len as u8;
+    info[3..9].copy_from_slice(b"tls13 ");
+    info[9..9 + label.len()].copy_from_slice(label);
+    info[9 + label.len()] = 0u8; // empty context
 
-    hkdf.expand(&info, out)
+    hkdf.expand(&info[..total], out)
         .map_err(|_| NebulaError::Sniff("HKDF-Expand-Label failed".into()))
 }
 
@@ -225,7 +233,7 @@ pub(crate) fn build_nonce(iv: &[u8; 12], pn: u64) -> [u8; 12] {
 
 fn extract_crypto_stream(frames: &[u8]) -> Result<Vec<u8>> {
     let mut pos = 0usize;
-    let mut fragments: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut fragments: BTreeMap<usize, &[u8]> = BTreeMap::new();
 
     while pos < frames.len() {
         let (frame_type, consumed) = decode_varint(&frames[pos..])?;
@@ -267,11 +275,12 @@ fn extract_crypto_stream(frames: &[u8]) -> Result<Vec<u8>> {
                     .map_err(|_| NebulaError::Sniff("CRYPTO offset overflow".into()))?;
                 let len = usize::try_from(len)
                     .map_err(|_| NebulaError::Sniff("CRYPTO length overflow".into()))?;
-                if pos + len > frames.len() {
-                    return Err(NebulaError::Sniff("truncated QUIC CRYPTO frame".into()));
-                }
-                fragments.insert(offset, frames[pos..pos + len].to_vec());
-                pos += len;
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= frames.len())
+                    .ok_or_else(|| NebulaError::Sniff("truncated QUIC CRYPTO frame".into()))?;
+                fragments.insert(offset, &frames[pos..end]);
+                pos = end;
             }
             // Other unexpected frames stop scanning cleanly
             _ => break,
@@ -284,7 +293,9 @@ fn extract_crypto_stream(frames: &[u8]) -> Result<Vec<u8>> {
         if offset > assembled.len() {
             break;
         }
-        let end = offset + data.len();
+        let Some(end) = offset.checked_add(data.len()) else {
+            break;
+        };
         if end > assembled.len() {
             let skip = assembled.len() - offset;
             assembled.extend_from_slice(&data[skip..]);

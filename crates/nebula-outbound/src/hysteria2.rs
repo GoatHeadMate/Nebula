@@ -58,16 +58,38 @@ impl SalamanderObfs {
         h.finalize().into()
     }
 
-    /// Obfuscates `payload` into a newly allocated buffer prefixed with an 8-byte random salt.
-    pub fn obfuscate(&self, payload: &[u8]) -> Vec<u8> {
+    /// Obfuscates `payload` into `out` (must have length >= `HY2_SALT_LEN + payload.len()`).
+    pub fn obfuscate_into(&self, payload: &[u8], out: &mut [u8]) -> usize {
         let mut salt = [0u8; HY2_SALT_LEN];
         rand::thread_rng().fill_bytes(&mut salt);
         let key = self.keystream_hash(&salt);
-        let mut out = Vec::with_capacity(HY2_SALT_LEN + payload.len());
-        out.extend_from_slice(&salt);
+        out[..HY2_SALT_LEN].copy_from_slice(&salt);
         for (i, &b) in payload.iter().enumerate() {
-            out.push(b ^ key[i % 32]);
+            out[HY2_SALT_LEN + i] = b ^ key[i & 31];
         }
+        HY2_SALT_LEN + payload.len()
+    }
+
+    /// De-obfuscates a Salamander packet in place, returning plaintext length.
+    pub fn deobfuscate_in_place(&self, packet: &mut [u8]) -> Option<usize> {
+        if packet.len() < HY2_SALT_LEN {
+            return None;
+        }
+        let mut salt = [0u8; HY2_SALT_LEN];
+        salt.copy_from_slice(&packet[..HY2_SALT_LEN]);
+        let key = self.keystream_hash(&salt);
+        let pt_len = packet.len() - HY2_SALT_LEN;
+        packet.copy_within(HY2_SALT_LEN.., 0);
+        for (i, b) in packet[..pt_len].iter_mut().enumerate() {
+            *b ^= key[i & 31];
+        }
+        Some(pt_len)
+    }
+
+    /// Obfuscates `payload` into a newly allocated buffer prefixed with an 8-byte random salt.
+    pub fn obfuscate(&self, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; HY2_SALT_LEN + payload.len()];
+        self.obfuscate_into(payload, &mut out);
         out
     }
 
@@ -76,12 +98,9 @@ impl SalamanderObfs {
         if packet.len() < HY2_SALT_LEN {
             return None;
         }
-        let salt = &packet[..HY2_SALT_LEN];
-        let key = self.keystream_hash(salt);
-        let mut out = Vec::with_capacity(packet.len() - HY2_SALT_LEN);
-        for (i, &b) in packet[HY2_SALT_LEN..].iter().enumerate() {
-            out.push(b ^ key[i % 32]);
-        }
+        let mut out = packet.to_vec();
+        let n = self.deobfuscate_in_place(&mut out)?;
+        out.truncate(n);
         Some(out)
     }
 }
@@ -106,15 +125,28 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let obfuscated = self.obfs.obfuscate(transmit.contents);
-        let wrapped = Transmit {
-            destination: transmit.destination,
-            ecn: transmit.ecn,
-            contents: &obfuscated,
-            segment_size: None,
-            src_ip: transmit.src_ip,
-        };
-        self.inner.try_send(&wrapped)
+        if HY2_SALT_LEN + transmit.contents.len() <= 2048 {
+            let mut stack = [0u8; 2048];
+            let n = self.obfs.obfuscate_into(transmit.contents, &mut stack);
+            let wrapped = Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &stack[..n],
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            self.inner.try_send(&wrapped)
+        } else {
+            let obfuscated = self.obfs.obfuscate(transmit.contents);
+            let wrapped = Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &obfuscated,
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            self.inner.try_send(&wrapped)
+        }
     }
 
     fn poll_recv(
@@ -129,10 +161,9 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         };
         for i in 0..n {
             let len = meta[i].len;
-            if let Some(plain) = self.obfs.deobfuscate(&bufs[i][..len]) {
-                bufs[i][..plain.len()].copy_from_slice(&plain);
-                meta[i].len = plain.len();
-                meta[i].stride = plain.len();
+            if let Some(pt_len) = self.obfs.deobfuscate_in_place(&mut bufs[i][..len]) {
+                meta[i].len = pt_len;
+                meta[i].stride = pt_len;
             } else {
                 meta[i].len = 0;
                 meta[i].stride = 0;
@@ -288,7 +319,16 @@ pub struct Hysteria2Outbound {
     udp: bool,
     dialer: DirectDialer,
     conn: tokio::sync::Mutex<Option<(Connection, UdpDemuxMap)>>,
+    active_conn: Mutex<Option<Connection>>,
     next_session_id: AtomicU32,
+}
+
+impl Drop for Hysteria2Outbound {
+    fn drop(&mut self) {
+        if let Some(conn) = self.active_conn.lock().take() {
+            conn.close(0u32.into(), b"outbound dropped");
+        }
+    }
 }
 
 impl Hysteria2Outbound {
@@ -316,6 +356,7 @@ impl Hysteria2Outbound {
             udp,
             dialer,
             conn: tokio::sync::Mutex::new(None),
+            active_conn: Mutex::new(None),
             next_session_id: AtomicU32::new(1),
         }
     }
@@ -392,19 +433,32 @@ impl Hysteria2Outbound {
         };
         endpoint.set_default_client_config(client_cfg);
 
-        let conn = endpoint
-            .connect(server_addr, &sni)
-            .map_err(|e| NebulaError::Protocol(format!("Hysteria2 connect error: {e}")))?
-            .await
-            .map_err(|e| NebulaError::Protocol(format!("Hysteria2 QUIC handshake failed: {e}")))?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            endpoint
+                .connect(server_addr, &sni)
+                .map_err(|e| NebulaError::Protocol(format!("Hysteria2 connect error: {e}")))?,
+        )
+        .await
+        .map_err(|_| NebulaError::Timeout("Hysteria2 QUIC handshake timed out".into()))?
+        .map_err(|e| NebulaError::Protocol(format!("Hysteria2 QUIC handshake failed: {e}")))?;
 
         // Perform HTTP/3 control stream + POST /auth handshake expecting status 233.
-        self.perform_h3_auth(&conn).await?;
+        match tokio::time::timeout(Duration::from_secs(10), self.perform_h3_auth(&conn)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                conn.close(0u32.into(), b"auth failed");
+                return Err(e);
+            }
+            Err(_) => {
+                conn.close(0u32.into(), b"auth timeout");
+                return Err(NebulaError::Timeout("Hysteria2 H3 auth timed out".into()));
+            }
+        }
 
         // Spawn a single per-connection UDP datagram demux loop so concurrent sessions
         // never consume or drop each other's packets.
-        let demux: UdpDemuxMap =
-            Arc::new(Mutex::new(HashMap::new()));
+        let demux: UdpDemuxMap = Arc::new(Mutex::new(HashMap::new()));
         let demux_task = Arc::clone(&demux);
         let conn_task = conn.clone();
         tokio::spawn(async move {
@@ -421,6 +475,7 @@ impl Hysteria2Outbound {
             demux_task.lock().clear();
         });
 
+        *self.active_conn.lock() = Some(conn.clone());
         *guard = Some((conn.clone(), Arc::clone(&demux)));
         Ok((conn, demux))
     }
@@ -506,19 +561,31 @@ impl Outbound for Hysteria2Outbound {
         recv.read_exact(&mut status)
             .await
             .map_err(|e| NebulaError::Protocol(format!("Hy2 read TCP status: {e}")))?;
-        let msg_len = read_quic_varint(&mut recv).await? as usize;
+        const MAX_HY2_TCP_MSG_LEN: usize = 4096;
+        const MAX_HY2_TCP_PAD_LEN: usize = 4096;
+        let msg_len_u64 = read_quic_varint(&mut recv).await?;
+        let msg_len = usize::try_from(msg_len_u64)
+            .ok()
+            .filter(|&n| n <= MAX_HY2_TCP_MSG_LEN)
+            .ok_or_else(|| NebulaError::Protocol(format!("Hy2 TCP msg_len too large: {msg_len_u64}")))?;
         let mut msg = vec![0u8; msg_len];
         if msg_len > 0 {
             recv.read_exact(&mut msg)
                 .await
                 .map_err(|e| NebulaError::Protocol(format!("Hy2 read TCP msg: {e}")))?;
         }
-        let pad_len = read_quic_varint(&mut recv).await? as usize;
-        if pad_len > 0 {
-            let mut pad = vec![0u8; pad_len];
-            recv.read_exact(&mut pad)
+        let pad_len_u64 = read_quic_varint(&mut recv).await?;
+        let mut pad_rem = usize::try_from(pad_len_u64)
+            .ok()
+            .filter(|&n| n <= MAX_HY2_TCP_PAD_LEN)
+            .ok_or_else(|| NebulaError::Protocol(format!("Hy2 TCP pad_len too large: {pad_len_u64}")))?;
+        let mut discard = [0u8; 512];
+        while pad_rem > 0 {
+            let take = pad_rem.min(discard.len());
+            recv.read_exact(&mut discard[..take])
                 .await
                 .map_err(|e| NebulaError::Protocol(format!("Hy2 read TCP pad: {e}")))?;
+            pad_rem -= take;
         }
         if status[0] != 0x00 {
             return Err(NebulaError::Protocol(format!(
@@ -555,10 +622,17 @@ impl Outbound for Hysteria2Outbound {
     }
 }
 
+const HY2_MAX_REASSEMBLY_ENTRIES: usize = 64;
+const HY2_MAX_REASSEMBLY_FRAGS: u8 = 64;
+const HY2_MAX_REASSEMBLED_BYTES: usize = 65_535;
+const HY2_REASSEMBLY_TTL: Duration = Duration::from_secs(5);
+
 struct FragmentBuffer {
     total: u8,
     addr: String,
-    parts: HashMap<u8, Vec<u8>>,
+    created: std::time::Instant,
+    total_bytes: usize,
+    parts: HashMap<u8, Bytes>,
 }
 
 struct Hy2UdpPacketConn {
@@ -591,16 +665,23 @@ impl PacketConn for Hy2UdpPacketConn {
             let pkt_id = u16::from_be_bytes(dgram[4..6].try_into().unwrap());
             let frag_id = dgram[6];
             let frag_count = dgram[7];
-            let (addr_len, c) = decode_quic_varint(&dgram[8..])?;
-            let addr_start = 8 + c;
-            let addr_end = addr_start + addr_len as usize;
+            let Ok((addr_len_u64, c)) = decode_quic_varint(&dgram[8..]) else {
+                continue;
+            };
+            let Ok(addr_len) = usize::try_from(addr_len_u64) else {
+                continue;
+            };
+            let Some(addr_start) = 8usize.checked_add(c) else {
+                continue;
+            };
+            let Some(addr_end) = addr_start.checked_add(addr_len) else {
+                continue;
+            };
             if addr_end > dgram.len() {
                 continue;
             }
-            let addr_str = std::str::from_utf8(&dgram[addr_start..addr_end])
-                .unwrap_or("0.0.0.0:0")
-                .to_string();
-            let payload_slice = dgram[addr_end..].to_vec();
+            let addr_str = std::str::from_utf8(&dgram[addr_start..addr_end]).unwrap_or("0.0.0.0:0");
+            let frag_bytes = dgram.slice(addr_end..);
 
             if frag_count <= 1 {
                 let target = addr_str
@@ -609,30 +690,52 @@ impl PacketConn for Hy2UdpPacketConn {
                 return Ok(Packet {
                     src: Some(target.clone()),
                     dst: target,
-                    payload: Bytes::from(payload_slice),
+                    payload: frag_bytes,
                 });
+            }
+            if frag_count > HY2_MAX_REASSEMBLY_FRAGS || frag_id >= frag_count {
+                continue;
             }
 
             let assembled = {
+                let now = std::time::Instant::now();
                 let mut map = self.reassembly.lock();
-                if map.len() >= 256 && !map.contains_key(&pkt_id) {
-                    map.clear();
+                map.retain(|_, v| now.duration_since(v.created) < HY2_REASSEMBLY_TTL);
+                if map.len() >= HY2_MAX_REASSEMBLY_ENTRIES
+                    && !map.contains_key(&pkt_id)
+                    && let Some(&oldest) =
+                        map.iter().min_by_key(|(_, v)| v.created).map(|(k, _)| k)
+                {
+                    map.remove(&oldest);
                 }
                 let entry = map.entry(pkt_id).or_insert_with(|| FragmentBuffer {
                     total: frag_count,
-                    addr: addr_str.clone(),
+                    addr: addr_str.to_string(),
+                    created: now,
+                    total_bytes: 0,
                     parts: HashMap::new(),
                 });
-                entry.parts.insert(frag_id, payload_slice);
+                if entry.total != frag_count {
+                    map.remove(&pkt_id);
+                    continue;
+                }
+                let old_len = entry.parts.get(&frag_id).map_or(0, Bytes::len);
+                let new_total = entry.total_bytes - old_len + frag_bytes.len();
+                if new_total > HY2_MAX_REASSEMBLED_BYTES {
+                    map.remove(&pkt_id);
+                    continue;
+                }
+                entry.total_bytes = new_total;
+                entry.parts.insert(frag_id, frag_bytes);
                 if entry.parts.len() == entry.total as usize {
                     let done = map.remove(&pkt_id).unwrap();
-                    let mut out = Vec::new();
+                    let mut out = BytesMut::with_capacity(done.total_bytes);
                     for idx in 0..done.total {
                         if let Some(p) = done.parts.get(&idx) {
                             out.extend_from_slice(p);
                         }
                     }
-                    Some((done.addr, out))
+                    Some((done.addr, out.freeze()))
                 } else {
                     None
                 }
@@ -645,7 +748,7 @@ impl PacketConn for Hy2UdpPacketConn {
                 return Ok(Packet {
                     src: Some(target.clone()),
                     dst: target,
-                    payload: Bytes::from(payload),
+                    payload,
                 });
             }
         }
@@ -926,11 +1029,11 @@ async fn read_quic_varint(recv: &mut RecvStream) -> Result<u64> {
     let len = 1usize << (first[0] >> 6);
     let mut val = u64::from(first[0] & 0x3F);
     if len > 1 {
-        let mut rest = vec![0u8; len - 1];
-        recv.read_exact(&mut rest)
+        let mut rest = [0u8; 7];
+        recv.read_exact(&mut rest[..len - 1])
             .await
             .map_err(|e| NebulaError::Protocol(format!("read QUIC varint tail: {e}")))?;
-        for b in rest {
+        for &b in &rest[..len - 1] {
             val = (val << 8) | u64::from(b);
         }
     }
