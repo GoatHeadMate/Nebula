@@ -259,6 +259,8 @@ fn parse_vmess_uri(rest: &str, idx: usize) -> Result<OutboundConfig> {
         "ws" => TransportConfig::Ws {
             path,
             headers: HashMap::new(),
+            max_early_data: 0,
+            early_data_header_name: None,
         },
         "grpc" => TransportConfig::Grpc { service_name: path },
         "httpupgrade" => TransportConfig::HttpUpgrade {
@@ -311,6 +313,8 @@ fn parse_vless_uri(rest: &str, idx: usize) -> Result<OutboundConfig> {
         "ws" => TransportConfig::Ws {
             path: q.get("path").cloned().unwrap_or_else(|| "/".into()),
             headers: HashMap::new(),
+            max_early_data: 0,
+            early_data_header_name: None,
         },
         "grpc" => TransportConfig::Grpc {
             service_name: q.get("servicename").cloned().unwrap_or_default(),
@@ -359,6 +363,8 @@ fn parse_trojan_uri(rest: &str, idx: usize) -> Result<OutboundConfig> {
         "ws" => TransportConfig::Ws {
             path: q.get("path").cloned().unwrap_or_else(|| "/".into()),
             headers: HashMap::new(),
+            max_early_data: 0,
+            early_data_header_name: None,
         },
         "grpc" => TransportConfig::Grpc {
             service_name: q.get("servicename").cloned().unwrap_or_default(),
@@ -511,237 +517,8 @@ fn parse_clash_yaml(raw: &str) -> Result<Vec<OutboundConfig>> {
     let Some(proxies) = doc.get("proxies").and_then(|v| v.as_sequence()) else {
         return Ok(Vec::new());
     };
-
-    let mut out = Vec::new();
-    for p in proxies {
-        let Some(tag) = p.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(ptype) = p.get("type").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let server = p
-            .get("server")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-        let sni = p
-            .get("servername")
-            .or_else(|| p.get("sni"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let insecure = p
-            .get("skip-cert-verify")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let kind = match ptype.to_ascii_lowercase().as_str() {
-            "ss" => OutboundKind::Shadowsocks {
-                server,
-                port,
-                method: p
-                    .get("cipher")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                password: p
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-            },
-            "trojan" => OutboundKind::Trojan {
-                server,
-                port,
-                password: p
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                tls: TlsConfig {
-                    enabled: true,
-                    server_name: sni,
-                    insecure,
-                    ..TlsConfig::default()
-                },
-                transport: TransportConfig::Tcp,
-            },
-            "vmess" => OutboundKind::Vmess {
-                server,
-                port,
-                uuid: p.get("uuid").and_then(|v| v.as_str()).unwrap_or("").into(),
-                cipher: p
-                    .get("cipher")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("auto")
-                    .into(),
-                tls: TlsConfig {
-                    enabled: p.get("tls").and_then(|v| v.as_bool()).unwrap_or(false),
-                    server_name: sni,
-                    insecure,
-                    ..TlsConfig::default()
-                },
-                transport: TransportConfig::Tcp,
-            },
-            "vless" => OutboundKind::Vless {
-                server,
-                port,
-                uuid: p.get("uuid").and_then(|v| v.as_str()).unwrap_or("").into(),
-                flow: p.get("flow").and_then(|v| v.as_str()).map(String::from),
-                tls: TlsConfig {
-                    enabled: p.get("tls").and_then(|v| v.as_bool()).unwrap_or(false),
-                    server_name: sni,
-                    insecure,
-                    ..TlsConfig::default()
-                },
-                transport: TransportConfig::Tcp,
-            },
-            "hysteria2" => OutboundKind::Hysteria2 {
-                server,
-                port,
-                password: p
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                up_mbps: None,
-                down_mbps: None,
-                obfs_password: p
-                    .get("obfs-password")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                tls: TlsConfig {
-                    enabled: true,
-                    server_name: sni,
-                    insecure,
-                    ..TlsConfig::default()
-                },
-            },
-            "tuic" => OutboundKind::Tuic {
-                server,
-                port,
-                uuid: p.get("uuid").and_then(|v| v.as_str()).unwrap_or("").into(),
-                password: p
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                udp_relay_mode: p
-                    .get("udp-relay-mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("native")
-                    .into(),
-                congestion_control: p
-                    .get("congestion-controller")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("bbr")
-                    .into(),
-                reduce_rtt: p
-                    .get("reduce-rtt")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                tls: TlsConfig {
-                    enabled: true,
-                    server_name: sni,
-                    insecure,
-                    ..TlsConfig::default()
-                },
-            },
-            "socks5" => OutboundKind::Socks5 {
-                server,
-                port,
-                username: p.get("username").and_then(|v| v.as_str()).map(String::from),
-                password: p.get("password").and_then(|v| v.as_str()).map(String::from),
-                tls: TlsConfig::default(),
-            },
-            "http" => OutboundKind::Http {
-                server,
-                port,
-                username: p.get("username").and_then(|v| v.as_str()).map(String::from),
-                password: p.get("password").and_then(|v| v.as_str()).map(String::from),
-                tls: TlsConfig::default(),
-            },
-            "anytls" => OutboundKind::AnyTls {
-                server,
-                port,
-                password: p
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                idle_session_check_interval_secs: p
-                    .get("idle-session-check-interval")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(30),
-                idle_session_timeout_secs: p
-                    .get("idle-session-timeout")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(30),
-                min_idle_session: p
-                    .get("min-idle-session")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize,
-                tls: TlsConfig {
-                    enabled: true,
-                    server_name: sni,
-                    insecure,
-                    ..TlsConfig::default()
-                },
-            },
-            "snell" => {
-                let obfs = p.get("obfs-opts");
-                OutboundKind::Snell {
-                    server,
-                    port,
-                    psk: p.get("psk").and_then(|v| v.as_str()).unwrap_or("").into(),
-                    version: p.get("version").and_then(|v| v.as_u64()).unwrap_or(4) as u8,
-                    obfs_mode: obfs
-                        .and_then(|o| o.get("mode"))
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                    obfs_host: obfs
-                        .and_then(|o| o.get("host"))
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                }
-            }
-            "mieru" => OutboundKind::Mieru {
-                server,
-                port,
-                port_range: p
-                    .get("port-range")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                username: p
-                    .get("username")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                password: p
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                transport: p
-                    .get("transport")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("TCP")
-                    .into(),
-                multiplexing: p
-                    .get("multiplexing")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("MULTIPLEXING_LOW")
-                    .into(),
-            },
-            _ => continue,
-        };
-
-        out.push(OutboundConfig {
-            tag: tag.to_string(),
-            common: OutboundCommon::default(),
-            kind,
-        });
-    }
-    Ok(out)
+    Ok(proxies
+        .iter()
+        .filter_map(nebula_config::parse_clash_proxy_value)
+        .collect())
 }

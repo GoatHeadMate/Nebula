@@ -377,9 +377,21 @@ impl MieruOutbound {
             rx: rx_rx,
             read_buf: BytesMut::new(),
             closed: false,
+            reserve_fut: std::sync::Mutex::new(None),
         })
     }
 }
+
+type MieruPermitFuture = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = std::result::Result<
+                    mpsc::OwnedPermit<MieruRecord>,
+                    mpsc::error::SendError<()>,
+                >,
+            > + Send,
+    >,
+>;
 
 struct MieruStream {
     sid: u32,
@@ -389,6 +401,7 @@ struct MieruStream {
     rx: mpsc::Receiver<Bytes>,
     read_buf: BytesMut,
     closed: bool,
+    reserve_fut: std::sync::Mutex<Option<MieruPermitFuture>>,
 }
 
 impl Drop for MieruStream {
@@ -434,30 +447,47 @@ impl AsyncRead for MieruStream {
 
 impl AsyncWrite for MieruStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.closed || this.write_tx.is_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Mieru session closed",
+            )));
+        }
         let len = buf.len().min(MAX_PAYLOAD_LEN);
         let rec = MieruRecord {
             proto: PROTO_DATA_C2S,
-            session_id: self.sid,
-            seq: self.seq,
+            session_id: this.sid,
+            seq: this.seq,
             payload: Bytes::copy_from_slice(&buf[..len]),
         };
-        match self.write_tx.try_send(rec) {
-            Ok(()) => {
-                self.seq = self.seq.wrapping_add(1);
+        if let Ok(permit) = this.write_tx.clone().try_reserve_owned() {
+            this.seq = this.seq.wrapping_add(1);
+            permit.send(rec);
+            return Poll::Ready(Ok(len));
+        }
+        let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
+        let tx_clone = this.write_tx.clone();
+        let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                *guard = None;
+                this.seq = this.seq.wrapping_add(1);
+                permit.send(rec);
                 Poll::Ready(Ok(len))
             }
-            Err(mpsc::error::TrySendError::Full(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Mieru tx queue full",
-            ))),
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "Mieru session closed",
-            ))),
+            Poll::Ready(Err(_)) => {
+                *guard = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Mieru session closed",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 

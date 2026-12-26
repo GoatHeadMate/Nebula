@@ -12,11 +12,22 @@ use tokio::time::timeout;
 
 /// Measures round-trip HTTP `HEAD` latency in milliseconds through `outbound`.
 ///
-/// Returns `None` if dialing, TLS handshake, HTTP exchange, or timeout fails.
+/// Validates HTTP status code against `200..=399` by default.
 pub async fn probe_outbound_http_delay(
     outbound: &Arc<dyn Outbound>,
     url: &str,
     wait: Duration,
+) -> Option<u64> {
+    probe_outbound_http_delay_with_status(outbound, url, wait, None).await
+}
+
+/// Measures round-trip HTTP `HEAD` latency validating status against an optional
+/// Clash `expected-status` expression (e.g. `"204"` or `"200/301-302"`).
+pub async fn probe_outbound_http_delay_with_status(
+    outbound: &Arc<dyn Outbound>,
+    url: &str,
+    wait: Duration,
+    expected_status: Option<&str>,
 ) -> Option<u64> {
     let uri: Uri = url.parse().ok()?;
     let is_https = match uri.scheme_str() {
@@ -56,13 +67,39 @@ pub async fn probe_outbound_http_delay(
         let started = Instant::now();
         stream.write_all(req.as_bytes()).await.ok()?;
         stream.flush().await.ok()?;
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 128];
         let n = stream.read(&mut buf).await.ok()?;
-        if n == 0 || !buf[..n].starts_with(b"HTTP/") {
+        if n < 12 || !buf[..n].starts_with(b"HTTP/") {
+            return None;
+        }
+        let line = std::str::from_utf8(&buf[..n]).ok()?;
+        let status: u16 = line.split_whitespace().nth(1)?.parse().ok()?;
+        if !status_matches(status, expected_status) {
             return None;
         }
         Some(started.elapsed().as_millis().max(1) as u64)
     };
 
     timeout(wait, work).await.ok().flatten()
+}
+
+fn status_matches(code: u16, spec: Option<&str>) -> bool {
+    let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (200..=399).contains(&code);
+    };
+    for part in spec.split('/') {
+        let p = part.trim();
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+                && (lo..=hi).contains(&code)
+            {
+                return true;
+            }
+        } else if let Ok(exact) = p.parse::<u16>()
+            && exact == code
+        {
+            return true;
+        }
+    }
+    false
 }

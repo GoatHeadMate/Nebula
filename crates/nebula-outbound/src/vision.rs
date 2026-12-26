@@ -26,6 +26,8 @@ pub struct VisionStream<S> {
     read_remaining_content: usize,
     read_remaining_padding: usize,
     read_pending_cmd: Option<u8>,
+    write_packets_filtered: u8,
+    saw_tls_handshake: bool,
 }
 
 impl<S> VisionStream<S> {
@@ -44,6 +46,8 @@ impl<S> VisionStream<S> {
             read_remaining_content: 0,
             read_remaining_padding: 0,
             read_pending_cmd: None,
+            write_packets_filtered: 0,
+            saw_tls_handshake: false,
         }
     }
 
@@ -61,6 +65,12 @@ impl<S> VisionStream<S> {
         if !self.read_uuid_skipped {
             if self.raw_in.len() < 16 {
                 return Ok(());
+            }
+            if self.raw_in[..16] != self.uuid {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "VLESS Vision response UUID mismatch",
+                ));
             }
             self.raw_in.advance(16);
             self.read_uuid_skipped = true;
@@ -188,17 +198,28 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
 
         let content_len = buf.len().min(u16::MAX as usize);
         let chunk = &buf[..content_len];
-        // Transition to Direct mode when inner TLS 1.3 ApplicationData (0x17 0x03 0x03) appears.
+        // Track TLS handshake records before transitioning to Direct mode on TLS 1.3 AppData;
+        // emit CMD_END after 8 non-TLS packets so non-TLS protocols stop paying padding overhead.
+        if chunk.len() >= 3 && chunk[0] == 0x16 && chunk[1] == 0x03 {
+            this.saw_tls_handshake = true;
+        }
         let is_tls_app_data =
             chunk.len() >= 3 && chunk[0] == 0x17 && chunk[1] == 0x03 && chunk[2] == 0x03;
-        let cmd = if is_tls_app_data {
+        this.write_packets_filtered = this.write_packets_filtered.saturating_add(1);
+        let cmd = if is_tls_app_data && this.saw_tls_handshake {
+            CMD_DIRECT
+        } else if !this.saw_tls_handshake && this.write_packets_filtered >= 8 {
+            CMD_END
+        } else if is_tls_app_data {
             CMD_DIRECT
         } else {
             CMD_CONTINUE
         };
 
-        let pad_len = if is_tls_app_data {
+        let pad_len = if cmd == CMD_DIRECT {
             (rand::random::<u8>() % 32) as usize
+        } else if cmd == CMD_END {
+            0
         } else {
             (rand::random::<u8>() % 64) as usize + 16
         };
@@ -219,7 +240,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
             rand::thread_rng().fill_bytes(&mut this.write_buf[start..]);
         }
 
-        if cmd == CMD_DIRECT {
+        if cmd == CMD_DIRECT || cmd == CMD_END {
             this.write_direct = true;
         }
 

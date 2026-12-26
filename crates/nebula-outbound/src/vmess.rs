@@ -51,8 +51,10 @@ pub enum VmessCipher {
     Aes128Gcm,
     /// ChaCha20-Poly1305.
     ChaCha20Poly1305,
-    /// Unencrypted payload (`zero` / `none`).
+    /// Unencrypted payload (`none`).
     None,
+    /// Zero-framed unencrypted payload (`zero`, security byte `0x06`).
+    Zero,
 }
 
 impl VmessCipher {
@@ -61,7 +63,8 @@ impl VmessCipher {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" | "aes-128-gcm" => Ok(Self::Aes128Gcm),
             "chacha20-poly1305" => Ok(Self::ChaCha20Poly1305),
-            "none" | "zero" => Ok(Self::None),
+            "none" => Ok(Self::None),
+            "zero" => Ok(Self::Zero),
             other => Err(NebulaError::Config(format!(
                 "unsupported VMess cipher '{other}'"
             ))),
@@ -73,6 +76,7 @@ impl VmessCipher {
             Self::Aes128Gcm => 0x03,
             Self::ChaCha20Poly1305 => 0x04,
             Self::None => 0x05,
+            Self::Zero => 0x06,
         }
     }
 }
@@ -476,7 +480,7 @@ impl VmessAead {
                 let unbound = UnboundKey::new(&ring_aead::CHACHA20_POLY1305, &k32).unwrap();
                 Self::Key(Box::new(LessSafeKey::new(unbound)))
             }
-            VmessCipher::None => Self::None,
+            VmessCipher::None | VmessCipher::Zero => Self::None,
         }
     }
 
@@ -562,20 +566,18 @@ impl VmessStream {
             }
             let rlen_key = vmess_kdf(&self.read_key, &[KDF_SALT_CONST_RESP_LEN_KEY]);
             let rlen_iv = vmess_kdf(&self.read_iv, &[KDF_SALT_CONST_RESP_LEN_IV]);
-            let enc_len = self.raw_in.split_to(18);
             let len_plain = Aes128Gcm::new_from_slice(&rlen_key[..16])
                 .unwrap()
-                .decrypt(Nonce::from_slice(&rlen_iv[..12]), enc_len.as_ref())
+                .decrypt(Nonce::from_slice(&rlen_iv[..12]), &self.raw_in[..18])
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "VMess resp len decrypt failed")
                 })?;
             let resp_hdr_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
-            if self.raw_in.len() < resp_hdr_len + TAG_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated VMess resp header",
-                ));
+            if self.raw_in.len() < 18 + resp_hdr_len + TAG_LEN {
+                // Wait for remaining response header bytes instead of failing on partial reads.
+                return Ok(());
             }
+            let _ = self.raw_in.split_to(18);
             let rh_key = vmess_kdf(&self.read_key, &[KDF_SALT_CONST_RESP_KEY]);
             let rh_iv = vmess_kdf(&self.read_iv, &[KDF_SALT_CONST_RESP_IV]);
             let enc_hdr = self.raw_in.split_to(resp_hdr_len + TAG_LEN);
@@ -952,7 +954,7 @@ mod tests {
                         )
                         .unwrap()
                 }
-                VmessCipher::None => ct,
+                VmessCipher::None | VmessCipher::Zero => ct,
             };
             r_count = r_count.wrapping_add(1);
 
@@ -973,7 +975,7 @@ mod tests {
                         )
                         .unwrap()
                 }
-                VmessCipher::None => plain,
+                VmessCipher::None | VmessCipher::Zero => plain,
             };
             w_count = w_count.wrapping_add(1);
             let out_len = (out_ct.len() as u16) ^ w_mask.next_mask();

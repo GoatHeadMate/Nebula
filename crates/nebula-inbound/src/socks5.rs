@@ -169,6 +169,11 @@ pub async fn handle_socks5_tcp_with_buf(
         stream.write_all(&[0x01, 0x00]).await?;
         stream.flush().await?;
     } else {
+        if !methods.contains(&0x00) {
+            stream.write_all(&[0x05, 0xFF]).await?;
+            stream.flush().await?;
+            return Err(NebulaError::Auth("no acceptable SOCKS5 auth method".into()));
+        }
         stream.write_all(&[0x05, 0x00]).await?;
         stream.flush().await?;
     }
@@ -219,7 +224,20 @@ pub async fn handle_socks5_tcp_with_buf(
             client_addr: Mutex::new(client_hint),
         });
         let meta = SessionMetadata::new(tag, "socks5", Network::Udp, peer, dst);
-        return handler.handle_udp(pc, meta).await;
+        let mut ctrl_buf = [0u8; 16];
+        let udp_res = tokio::select! {
+            r = handler.handle_udp(pc, meta) => r,
+            _ = async {
+                loop {
+                    match tokio::time::timeout(std::time::Duration::from_secs(300), stream.read(&mut ctrl_buf)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(_)) => continue,
+                        Err(_) => continue,
+                    }
+                }
+            } => Ok(()),
+        };
+        return udp_res;
     }
     stream
         .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])

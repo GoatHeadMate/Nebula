@@ -229,6 +229,12 @@ pub struct SessionMetadata {
     pub inbound_tag: SharedStr,
     /// Inbound protocol type (e.g., `mixed`, `tun`, `tproxy`).
     pub inbound_type: Cow<'static, str>,
+    /// Inbound listener port (for `IN-PORT` rules and Clash API metadata).
+    #[serde(default)]
+    pub inbound_port: u16,
+    /// Authenticated inbound username, if any (for `IN-USER` rules and Clash API metadata).
+    #[serde(default)]
+    pub inbound_user: Option<String>,
     /// Transport protocol (`tcp` or `udp`).
     pub network: Network,
     /// Client source socket address.
@@ -250,6 +256,12 @@ pub struct SessionMetadata {
     pub process: Option<ProcessInfo>,
     /// Human-readable description of the matched routing rule.
     pub matched_rule: Option<String>,
+    /// Clash/Mihomo rule type (e.g. `DOMAIN-SUFFIX`, `IP-CIDR`, `MATCH`).
+    #[serde(default)]
+    pub matched_rule_type: Option<String>,
+    /// Clash/Mihomo rule payload (e.g. `google.com`, `10.0.0.0/8`).
+    #[serde(default)]
+    pub matched_rule_payload: Option<String>,
     /// Chain of proxy groups/outbounds selected for forwarding.
     pub outbound_chain: Vec<String>,
     /// Timestamp when the session was created.
@@ -271,6 +283,8 @@ impl SessionMetadata {
             session_uuid: fast_session_uuid(id.0),
             inbound_tag: inbound_tag.into(),
             inbound_type: inbound_type.into(),
+            inbound_port: 0,
+            inbound_user: None,
             network,
             src_addr,
             dst,
@@ -281,6 +295,8 @@ impl SessionMetadata {
             sniff: None,
             process: None,
             matched_rule: None,
+            matched_rule_type: None,
+            matched_rule_payload: None,
             outbound_chain: Vec::new(),
             created_at: Utc::now(),
         }

@@ -20,6 +20,8 @@ use nebula_transport::DirectDialer;
 use parking_lot::Mutex;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
+use rustls_pki_types::pem::PemObject;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::hysteria2::QuinnBiStream;
@@ -51,6 +53,8 @@ impl TuicUdpMode {
     }
 }
 
+type TuicUdpDemuxMap = Arc<Mutex<HashMap<u16, mpsc::Sender<Bytes>>>>;
+
 /// TUIC v5 outbound client over `quinn`.
 pub struct TuicOutbound {
     tag: String,
@@ -63,7 +67,7 @@ pub struct TuicOutbound {
     tls: TlsConfig,
     udp: bool,
     dialer: DirectDialer,
-    conn: tokio::sync::Mutex<Option<Connection>>,
+    conn: tokio::sync::Mutex<Option<(Connection, TuicUdpDemuxMap)>>,
     next_assoc_id: AtomicU16,
 }
 
@@ -100,12 +104,14 @@ impl TuicOutbound {
         })
     }
 
-    async fn get_connection(&self) -> Result<Connection> {
+    async fn get_connection(
+        &self,
+    ) -> Result<(Connection, TuicUdpDemuxMap)> {
         let mut guard = self.conn.lock().await;
-        if let Some(existing) = guard.as_ref()
+        if let Some((existing, demux)) = guard.as_ref()
             && existing.close_reason().is_none()
         {
-            return Ok(existing.clone());
+            return Ok((existing.clone(), Arc::clone(demux)));
         }
 
         let server_addr = self
@@ -130,7 +136,16 @@ impl TuicOutbound {
                 .collect()
         };
 
-        let mut tls_cfg = build_tls_client_config(self.tls.insecure, None, alpn)?;
+        let custom_roots = self.tls.ca_cert_path.as_deref().and_then(|p| {
+            let mut store = rustls::RootCertStore::empty();
+            let data = std::fs::read(p).ok()?;
+            let mut cursor = std::io::Cursor::new(data);
+            for cert in rustls_pki_types::CertificateDer::pem_reader_iter(&mut cursor).flatten() {
+                let _ = store.add(cert);
+            }
+            (!store.is_empty()).then_some(store)
+        });
+        let mut tls_cfg = build_tls_client_config(self.tls.insecure, custom_roots, alpn)?;
         if self.reduce_rtt {
             tls_cfg.enable_early_data = true;
         }
@@ -193,13 +208,64 @@ impl TuicOutbound {
             .map_err(|e| NebulaError::Auth(format!("TUIC write auth: {e}")))?;
         let _ = auth_uni.finish();
 
-        *guard = Some(conn.clone());
-        Ok(conn)
+        let demux: TuicUdpDemuxMap =
+            Arc::new(Mutex::new(HashMap::new()));
+        let demux_task = Arc::clone(&demux);
+        let conn_task = conn.clone();
+        let udp_mode = self.udp_mode;
+        tokio::spawn(async move {
+            loop {
+                let raw = match udp_mode {
+                    TuicUdpMode::Native => match conn_task.read_datagram().await {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    },
+                    TuicUdpMode::Quic => match conn_task.accept_uni().await {
+                        Ok(mut uni) => match uni.read_to_end(65535).await {
+                            Ok(b) => Bytes::from(b),
+                            Err(_) => continue,
+                        },
+                        Err(_) => break,
+                    },
+                };
+                if raw.len() < 11 || raw[0] != TUIC_VERSION || raw[1] != CMD_PACKET {
+                    continue;
+                }
+                let assoc_id = u16::from_be_bytes([raw[2], raw[3]]);
+                let maybe_tx = demux_task.lock().get(&assoc_id).cloned();
+                if let Some(tx) = maybe_tx {
+                    let _ = tx.try_send(raw);
+                }
+            }
+            demux_task.lock().clear();
+        });
+
+        // Periodic TUIC v5 Heartbeat task (every 15s until connection closes).
+        let hb_conn = conn.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if hb_conn.close_reason().is_some() {
+                    break;
+                }
+                if hb_conn
+                    .send_datagram(Bytes::from_static(&[TUIC_VERSION, CMD_HEARTBEAT]))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        *guard = Some((conn.clone(), Arc::clone(&demux)));
+        Ok((conn, demux))
     }
 
     /// Sends a TUIC v5 `Heartbeat` (`[0x05, 0x04]`) frame.
     pub async fn send_heartbeat(&self) -> Result<()> {
-        let conn = self.get_connection().await?;
+        let (conn, _) = self.get_connection().await?;
         conn.send_datagram(Bytes::from_static(&[TUIC_VERSION, CMD_HEARTBEAT]))
             .map_err(|e| NebulaError::Protocol(format!("TUIC heartbeat failed: {e}")))
     }
@@ -220,7 +286,7 @@ impl Outbound for TuicOutbound {
     }
 
     async fn dial_tcp(&self, dst: &TargetAddr, _meta: &SessionMetadata) -> Result<ProxyStream> {
-        let conn = self.get_connection().await?;
+        let (conn, _) = self.get_connection().await?;
         let (mut send, recv) = conn
             .open_bi()
             .await
@@ -245,11 +311,15 @@ impl Outbound for TuicOutbound {
                 "UDP disabled on TUIC outbound".into(),
             ));
         }
-        let conn = self.get_connection().await?;
+        let (conn, demux) = self.get_connection().await?;
         let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
+        let (rx_tx, rx) = mpsc::channel(256);
+        demux.lock().insert(assoc_id, rx_tx);
         Ok(Box::new(TuicUdpPacketConn {
             conn,
             assoc_id,
+            demux,
+            rx: tokio::sync::Mutex::new(rx),
             mode: self.udp_mode,
             next_pkt_id: AtomicU16::new(1),
             reassembly: Mutex::new(HashMap::new()),
@@ -266,39 +336,29 @@ struct TuicFragBuf {
 struct TuicUdpPacketConn {
     conn: Connection,
     assoc_id: u16,
+    demux: TuicUdpDemuxMap,
+    rx: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
     mode: TuicUdpMode,
     next_pkt_id: AtomicU16,
     reassembly: Mutex<HashMap<u16, TuicFragBuf>>,
 }
 
+impl Drop for TuicUdpPacketConn {
+    fn drop(&mut self) {
+        self.demux.lock().remove(&self.assoc_id);
+    }
+}
+
 #[async_trait]
 impl PacketConn for TuicUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
+        let mut rx = self.rx.lock().await;
         loop {
-            let raw = match self.mode {
-                TuicUdpMode::Native => self
-                    .conn
-                    .read_datagram()
-                    .await
-                    .map_err(|e| NebulaError::Closed(format!("TUIC read datagram: {e}")))?,
-                TuicUdpMode::Quic => {
-                    let mut uni = self
-                        .conn
-                        .accept_uni()
-                        .await
-                        .map_err(|e| NebulaError::Closed(format!("TUIC accept uni: {e}")))?;
-                    Bytes::from(
-                        uni.read_to_end(65535)
-                            .await
-                            .map_err(|e| NebulaError::Closed(format!("TUIC read uni: {e}")))?,
-                    )
-                }
-            };
+            let raw = rx
+                .recv()
+                .await
+                .ok_or_else(|| NebulaError::Closed("TUIC UDP session closed".into()))?;
             if raw.len() < 11 || raw[0] != TUIC_VERSION || raw[1] != CMD_PACKET {
-                continue;
-            }
-            let assoc_id = u16::from_be_bytes([raw[2], raw[3]]);
-            if assoc_id != self.assoc_id {
                 continue;
             }
             let pkt_id = u16::from_be_bytes([raw[4], raw[5]]);
@@ -395,6 +455,7 @@ impl PacketConn for TuicUdpPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
+        self.demux.lock().remove(&self.assoc_id);
         let mut frame = BytesMut::with_capacity(4);
         frame.put_u8(TUIC_VERSION);
         frame.put_u8(CMD_DISSOCIATE);

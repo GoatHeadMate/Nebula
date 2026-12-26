@@ -5,7 +5,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BytesMut};
 use futures::{Sink, Stream};
 use http::Request;
 use nebula_core::{NebulaError, ProxyStream, Result};
@@ -18,7 +18,6 @@ use tokio_tungstenite::{WebSocketStream, client_async};
 pub struct WsProxyStream<S> {
     ws: WebSocketStream<S>,
     read_buf: BytesMut,
-    pending_write: Option<Bytes>,
 }
 
 impl<S> WsProxyStream<S> {
@@ -27,7 +26,6 @@ impl<S> WsProxyStream<S> {
         Self {
             ws,
             read_buf: BytesMut::new(),
-            pending_write: None,
         }
     }
 }
@@ -74,13 +72,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsProxyStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.pending_write.is_none() {
-            self.pending_write = Some(Bytes::copy_from_slice(buf));
+        match Pin::new(&mut self.ws).poll_ready(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
+            Poll::Pending => return Poll::Pending,
         }
-        if let Poll::Ready(Err(e)) = Pin::new(&mut self.ws).poll_ready(cx) {
-            return Poll::Ready(Err(io::Error::other(e.to_string())));
-        }
-        let payload = self.pending_write.take().unwrap();
+        let payload = bytes::Bytes::copy_from_slice(buf);
         let len = payload.len();
         if let Err(e) = Pin::new(&mut self.ws).start_send(Message::Binary(payload)) {
             return Poll::Ready(Err(io::Error::other(e.to_string())));

@@ -8,7 +8,7 @@ pub mod parser;
 
 pub use fetcher::{
     FetchOutcome, FetchedContent, fetch_bytes_with_etag, fetch_source, load_proxy_provider,
-    load_rule_provider,
+    load_proxy_provider_with_meta, load_rule_provider,
 };
 pub use geodata::{GeoUpdateSummary, update_geodata};
 pub use parser::parse_proxy_subscription;

@@ -21,6 +21,13 @@ enum VisitState {
     Visited,
 }
 
+fn is_builtin_outbound(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "direct" | "reject" | "reject-drop" | "reject_drop" | "compatible" | "pass" | "dns"
+    )
+}
+
 impl NebulaConfig {
     /// Performs full semantic validation across tags, references, cycles, CIDRs, ports, and regexes.
     pub fn validate(&self) -> Result<ValidationReport> {
@@ -116,6 +123,7 @@ impl NebulaConfig {
         // 4. Default outbound reference.
         if let Some(def) = &self.kernel.default_outbound
             && !outbound_tags.contains(def)
+            && !is_builtin_outbound(def)
         {
             return Err(NebulaError::Validation(format!(
                 "kernel.default_outbound references unknown target '{def}'"
@@ -124,7 +132,7 @@ impl NebulaConfig {
 
         // 5. Dialer proxy references & cycle detection.
         for (src, dst) in &dialer_edges {
-            if !outbound_tags.contains(dst) {
+            if !outbound_tags.contains(dst) && !is_builtin_outbound(dst) {
                 return Err(NebulaError::Validation(format!(
                     "outbound '{src}' dialer_proxy references unknown target '{dst}'"
                 )));
@@ -143,6 +151,14 @@ impl NebulaConfig {
                     ))
                 })?;
             }
+            if let Some(pattern) = &group.exclude_filter {
+                Regex::new(pattern).map_err(|e| {
+                    NebulaError::Validation(format!(
+                        "group '{}' has invalid exclude_filter '{pattern}': {e}",
+                        group.tag
+                    ))
+                })?;
+            }
             for provider in &group.providers {
                 if !proxy_provider_tags.contains(provider) {
                     return Err(NebulaError::Validation(format!(
@@ -153,7 +169,7 @@ impl NebulaConfig {
             }
             let mut edges = Vec::new();
             for member in &group.members {
-                if !outbound_tags.contains(member) {
+                if !outbound_tags.contains(member) && !is_builtin_outbound(member) {
                     return Err(NebulaError::Validation(format!(
                         "group '{}' references unknown member '{member}'",
                         group.tag
@@ -204,6 +220,7 @@ impl NebulaConfig {
                 &rule_provider_tags,
                 &self.sub_rules,
                 None,
+                &mut warnings,
             )?;
         }
         for (name, chain) in &self.sub_rules {
@@ -216,6 +233,7 @@ impl NebulaConfig {
                     &rule_provider_tags,
                     &self.sub_rules,
                     Some(&mut edges),
+                    &mut warnings,
                 )?;
             }
             sub_rule_edges.insert(name.clone(), edges);
@@ -247,11 +265,12 @@ fn validate_rule(
     rule_provider_tags: &HashSet<String>,
     sub_rules: &HashMap<String, Vec<RuleConfig>>,
     sub_edges: Option<&mut Vec<String>>,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
-    validate_matcher(&rule.matcher, inbound_tags, rule_provider_tags)?;
+    validate_matcher(&rule.matcher, inbound_tags, rule_provider_tags, warnings)?;
     match &rule.action {
         RuleAction::Outbound(tag) => {
-            if !outbound_tags.contains(tag) {
+            if !outbound_tags.contains(tag) && !is_builtin_outbound(tag) {
                 return Err(NebulaError::Validation(format!(
                     "rule references unknown outbound/group '{tag}'"
                 )));
@@ -267,15 +286,41 @@ fn validate_rule(
                 edges.push(name.clone());
             }
         }
-        RuleAction::Direct | RuleAction::Reject | RuleAction::RejectDrop | RuleAction::Dns => {}
+        RuleAction::Direct
+        | RuleAction::Reject
+        | RuleAction::RejectDrop
+        | RuleAction::Pass
+        | RuleAction::Dns => {}
     }
     Ok(())
+}
+
+fn validate_port_spec(spec: &PortSpec) -> Result<()> {
+    match spec {
+        PortSpec::Single(_) => Ok(()),
+        PortSpec::Range { start, end } => {
+            if start > end {
+                Err(NebulaError::Validation(format!(
+                    "invalid port range {start}-{end}: start > end"
+                )))
+            } else {
+                Ok(())
+            }
+        }
+        PortSpec::List(items) => {
+            for item in items {
+                validate_port_spec(item)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 fn validate_matcher(
     matcher: &RuleMatcher,
     inbound_tags: &HashSet<String>,
     rule_provider_tags: &HashSet<String>,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
     match matcher {
         RuleMatcher::DomainRegex(pattern) => {
@@ -283,14 +328,18 @@ fn validate_matcher(
                 NebulaError::Validation(format!("invalid domain_regex '{pattern}': {e}"))
             })?;
         }
-        RuleMatcher::Port(spec) | RuleMatcher::SrcPort(spec) => {
-            if let PortSpec::Range { start, end } = spec
-                && start > end
-            {
-                return Err(NebulaError::Validation(format!(
-                    "invalid port range {start}-{end}: start > end"
-                )));
-            }
+        RuleMatcher::ProcessNameRegex(pattern) => {
+            Regex::new(pattern).map_err(|e| {
+                NebulaError::Validation(format!("invalid process_name_regex '{pattern}': {e}"))
+            })?;
+        }
+        RuleMatcher::ProcessPathRegex(pattern) => {
+            Regex::new(pattern).map_err(|e| {
+                NebulaError::Validation(format!("invalid process_path_regex '{pattern}': {e}"))
+            })?;
+        }
+        RuleMatcher::Port(spec) | RuleMatcher::SrcPort(spec) | RuleMatcher::InPort(spec) => {
+            validate_port_spec(spec)?;
         }
         RuleMatcher::Inbound(tag) => {
             if !inbound_tags.is_empty() && !inbound_tags.contains(tag) {
@@ -313,20 +362,29 @@ fn validate_matcher(
                 ));
             }
             for item in items {
-                validate_matcher(item, inbound_tags, rule_provider_tags)?;
+                validate_matcher(item, inbound_tags, rule_provider_tags, warnings)?;
             }
         }
         RuleMatcher::Not(inner) => {
-            validate_matcher(inner, inbound_tags, rule_provider_tags)?;
+            validate_matcher(inner, inbound_tags, rule_provider_tags, warnings)?;
+        }
+        RuleMatcher::Unsupported(raw) => {
+            warnings.push(format!("unsupported Mihomo rule (will never match): {raw}"));
         }
         RuleMatcher::Domain(_)
         | RuleMatcher::DomainSuffix(_)
         | RuleMatcher::DomainKeyword(_)
+        | RuleMatcher::DomainWildcard(_)
         | RuleMatcher::IpCidr(_)
         | RuleMatcher::SrcIpCidr(_)
+        | RuleMatcher::IpSuffix(_)
+        | RuleMatcher::SrcIpSuffix(_)
         | RuleMatcher::GeoIp(_)
+        | RuleMatcher::SrcGeoIp(_)
         | RuleMatcher::GeoSite(_)
         | RuleMatcher::Network(_)
+        | RuleMatcher::InType(_)
+        | RuleMatcher::InUser(_)
         | RuleMatcher::ProcessName(_)
         | RuleMatcher::ProcessPath(_)
         | RuleMatcher::Uid(_)

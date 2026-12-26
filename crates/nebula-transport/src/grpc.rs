@@ -104,14 +104,35 @@ impl AsyncRead for GrpcProxyStream {
 impl AsyncWrite for GrpcProxyStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let frame = encode_grpc_bytes_frame(buf);
-        self.send
-            .send_data(frame, false)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        Poll::Ready(Ok(buf.len()))
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let max_chunk = buf.len().min(64 * 1024);
+        // Reserve H2 flow-control capacity matching the framed payload length.
+        let need = max_chunk + 10;
+        self.send.reserve_capacity(need);
+        match self.send.poll_capacity(cx) {
+            Poll::Ready(Some(Ok(cap))) => {
+                let take = cap.saturating_sub(10).min(max_chunk);
+                if take == 0 {
+                    return Poll::Pending;
+                }
+                let frame = encode_grpc_bytes_frame(&buf[..take]);
+                self.send
+                    .send_data(frame, false)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                Poll::Ready(Ok(take))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(io::Error::other(e.to_string()))),
+            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gRPC H2 send stream closed",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

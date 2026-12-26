@@ -41,31 +41,84 @@ impl ConfigFormat {
 }
 
 /// Parses, interpolates env variables, and strictly validates a configuration string.
+///
+/// Automatically detects and translates Mihomo/Clash YAML documents when `format` is YAML or JSON.
 pub fn load_from_str(
     raw: &str,
     format: ConfigFormat,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<(NebulaConfig, ValidationReport)> {
+    load_from_str_with_home(raw, format, None, env_lookup)
+}
+
+/// Same as [`load_from_str`] but resolves relative paths (providers, geodata, profiles) against `home_dir`.
+pub fn load_from_str_with_home(
+    raw: &str,
+    format: ConfigFormat,
+    home_dir: Option<&Path>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(NebulaConfig, ValidationReport)> {
+    // Check Mihomo/Clash YAML *before* env interpolation so literal `$` / `${...}`
+    // inside proxy passwords or regex rules do not trigger interpolation errors.
+    if format == ConfigFormat::Yaml
+        && let Ok(yaml_val) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw)
+        && crate::mihomo::is_mihomo_yaml(&yaml_val)
+    {
+        let (cfg, mut mihomo_warnings) = crate::mihomo::parse_mihomo_yaml(&yaml_val, home_dir)?;
+        let mut report = cfg.validate()?;
+        mihomo_warnings.append(&mut report.warnings);
+        report.warnings = mihomo_warnings;
+        return Ok((cfg, report));
+    }
+    if format == ConfigFormat::Json
+        && let Ok(yaml_val) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw)
+        && crate::mihomo::is_mihomo_yaml(&yaml_val)
+    {
+        let (cfg, mut mihomo_warnings) = crate::mihomo::parse_mihomo_yaml(&yaml_val, home_dir)?;
+        let mut report = cfg.validate()?;
+        mihomo_warnings.append(&mut report.warnings);
+        report.warnings = mihomo_warnings;
+        return Ok((cfg, report));
+    }
     let interpolated = interpolate_env(raw, env_lookup)?;
-    let cfg: NebulaConfig = match format {
+    match format {
         ConfigFormat::Toml => {
-            toml::from_str(&interpolated).map_err(|e| NebulaError::Config(e.to_string()))?
+            let cfg: NebulaConfig =
+                toml::from_str(&interpolated).map_err(|e| NebulaError::Config(e.to_string()))?;
+            let report = cfg.validate()?;
+            Ok((cfg, report))
         }
         ConfigFormat::Json => {
-            serde_json::from_str(&interpolated).map_err(|e| NebulaError::Config(e.to_string()))?
+            let cfg: NebulaConfig = serde_json::from_str(&interpolated)
+                .map_err(|e| NebulaError::Config(e.to_string()))?;
+            let report = cfg.validate()?;
+            Ok((cfg, report))
         }
-        ConfigFormat::Yaml => serde_yaml_ng::from_str(&interpolated)
-            .map_err(|e| NebulaError::Config(e.to_string()))?,
-    };
-    let report = cfg.validate()?;
-    Ok((cfg, report))
+        ConfigFormat::Yaml => {
+            let yaml_val: serde_yaml_ng::Value = serde_yaml_ng::from_str(&interpolated)
+                .map_err(|e| NebulaError::Config(e.to_string()))?;
+            let cfg: NebulaConfig = serde_yaml_ng::from_value(yaml_val)
+                .map_err(|e| NebulaError::Config(e.to_string()))?;
+            let report = cfg.validate()?;
+            Ok((cfg, report))
+        }
+    }
 }
 
 /// Reads, parses, interpolates using the process environment, and validates a config file.
 pub fn load_from_file(path: &Path) -> Result<(NebulaConfig, ValidationReport)> {
+    load_from_file_with_home(path, path.parent())
+}
+
+/// Reads, parses, and validates a config file with an explicit Mihomo home/working directory (`-d`).
+pub fn load_from_file_with_home(
+    path: &Path,
+    home_dir: Option<&Path>,
+) -> Result<(NebulaConfig, ValidationReport)> {
     let format = ConfigFormat::from_path(path)?;
     let raw = std::fs::read_to_string(path)?;
-    load_from_str(&raw, format, |key| std::env::var(key).ok())
+    // Skip env interpolation for Mihomo YAML files containing literal `${...}` or `$` passwords unless valid.
+    load_from_str_with_home(&raw, format, home_dir, |key| std::env::var(key).ok())
 }
 
 /// Lock-free atomic manager holding the currently active [`NebulaConfig`].

@@ -88,6 +88,26 @@ pub struct KernelConfig {
     pub default_outbound: Option<String>,
     /// Optional JSON file path persisting manual selector group choices across restarts/reloads.
     pub store_selected: Option<PathBuf>,
+    /// Working/home directory (set via `-d`).
+    pub home_dir: Option<PathBuf>,
+    /// Allow connections from non-loopback LAN addresses.
+    pub allow_lan: bool,
+    /// Bind address used for Mihomo-style port listeners (`*` or IP).
+    pub bind_address: String,
+    /// Use GeoData `.dat` mode instead of MMDB.
+    pub geodata_mode: bool,
+    /// Default outbound network interface name.
+    pub interface_name: Option<String>,
+    /// Default Linux routing mark.
+    pub routing_mark: Option<u32>,
+    /// Allowed LAN client CIDRs when `allow_lan = true`.
+    pub lan_allowed_ips: Vec<ipnet::IpNet>,
+    /// Disallowed LAN client CIDRs when `allow_lan = true`.
+    pub lan_disallowed_ips: Vec<ipnet::IpNet>,
+    /// Client IP prefixes exempted from inbound authentication.
+    pub skip_auth_prefixes: Vec<ipnet::IpNet>,
+    /// Global inbound authentication credentials (Mihomo `authentication`).
+    pub authentication: Vec<UserCredential>,
     /// Remote GeoIP/GeoSite auto-update configuration.
     #[serde(default)]
     pub geodata: GeoDataConfig,
@@ -138,6 +158,16 @@ impl Default for KernelConfig {
             geodata_dir: None,
             default_outbound: None,
             store_selected: None,
+            home_dir: None,
+            allow_lan: false,
+            bind_address: "127.0.0.1".into(),
+            geodata_mode: false,
+            interface_name: None,
+            routing_mark: None,
+            lan_allowed_ips: Vec::new(),
+            lan_disallowed_ips: Vec::new(),
+            skip_auth_prefixes: Vec::new(),
+            authentication: Vec::new(),
             geodata: GeoDataConfig::default(),
         }
     }
@@ -193,6 +223,12 @@ pub struct ApiConfig {
     /// Enable Mihomo/Clash-compatible REST+WS adapter routes (MetaCubeXD / Yacd / Zashboard).
     #[serde(default = "default_true")]
     pub clash_compat: bool,
+    /// Optional Unix domain socket path for IPC (`external-controller-unix`).
+    pub unix_socket: Option<PathBuf>,
+    /// Optional Windows named pipe path for IPC (`external-controller-pipe`).
+    pub named_pipe: Option<String>,
+    /// Optional static web dashboard directory (`external-ui`).
+    pub external_ui: Option<PathBuf>,
 }
 
 impl Default for ApiConfig {
@@ -204,6 +240,9 @@ impl Default for ApiConfig {
             cors_origins: vec!["*".into()],
             enable_ws: true,
             clash_compat: true,
+            unix_socket: None,
+            named_pipe: None,
+            external_ui: None,
         }
     }
 }
@@ -522,7 +561,23 @@ pub enum InboundKind {
         /// Enable strict routing rules.
         #[serde(default)]
         strict_route: bool,
+        /// TUN stack metadata (`system`, `gvisor`, `mixed`).
+        #[serde(default = "default_tun_stack")]
+        stack: String,
+        /// DNS hijack rules (e.g. `any:53`).
+        #[serde(default)]
+        dns_hijack: Vec<String>,
+        /// Automatically detect default egress interface.
+        #[serde(default)]
+        auto_detect_interface: bool,
+        /// Excluded CIDRs from auto_route.
+        #[serde(default)]
+        route_exclude_address: Vec<ipnet::IpNet>,
     },
+}
+
+fn default_tun_stack() -> String {
+    "system".into()
 }
 
 /// Basic username/password credential pair.
@@ -593,6 +648,12 @@ pub enum TransportConfig {
         /// Optional HTTP headers.
         #[serde(default)]
         headers: HashMap<String, String>,
+        /// Maximum early data bytes (`max-early-data`).
+        #[serde(default)]
+        max_early_data: usize,
+        /// Header name carrying early data (`early-data-header-name`, e.g. `Sec-WebSocket-Protocol`).
+        #[serde(default)]
+        early_data_header_name: Option<String>,
     },
     /// gRPC HTTP/2 framing transport.
     Grpc {
@@ -989,6 +1050,24 @@ pub struct GroupConfig {
     /// Optional regex filtering members sourced from providers.
     #[serde(default)]
     pub filter_regex: Option<String>,
+    /// Optional regex excluding members sourced from providers (`exclude-filter`).
+    #[serde(default)]
+    pub exclude_filter: Option<String>,
+    /// Hide group in Clash UI dashboards (`hidden`).
+    #[serde(default)]
+    pub hidden: bool,
+    /// Optional icon URL for Clash UI dashboards (`icon`).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Expected HTTP status code range for health probes (e.g. `"204"` or `"200/301"`).
+    #[serde(default)]
+    pub expected_status: Option<String>,
+    /// Defer periodic health checks until group is used (`lazy`).
+    #[serde(default)]
+    pub lazy: bool,
+    /// Disable UDP relay through this group (`disable-udp`).
+    #[serde(default)]
+    pub disable_udp: bool,
 }
 
 /// Load-balancing hash strategy.
@@ -1082,6 +1161,15 @@ pub struct ProxyProviderConfig {
     /// Refresh interval in seconds.
     #[serde(default = "default_provider_interval")]
     pub interval_secs: u64,
+    /// Optional regex filter applied to fetched proxies (`filter`).
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// Optional exclude regex filter applied to fetched proxies (`exclude-filter`).
+    #[serde(default)]
+    pub exclude_filter: Option<String>,
+    /// Skip TLS certificate verification when fetching.
+    #[serde(default)]
+    pub insecure_tls: bool,
 }
 
 /// Format of an external rule-set provider.
@@ -1093,6 +1181,8 @@ pub enum RuleSetFormat {
     /// Plain text ruleset.
     #[default]
     Text,
+    /// Clash YAML `payload:` rule-set.
+    Yaml,
 }
 
 /// Behavior/kind of an external rule-set provider.
@@ -1113,7 +1203,7 @@ pub enum RuleSetBehavior {
 pub struct RuleProviderConfig {
     /// Unique rule-set tag.
     pub tag: String,
-    /// Format (`nrs` or `text`).
+    /// Format (`nrs`, `text`, or `yaml`).
     #[serde(default)]
     pub format: RuleSetFormat,
     /// Rule content kind.
@@ -1127,6 +1217,15 @@ pub struct RuleProviderConfig {
     /// Refresh interval in seconds.
     #[serde(default = "default_provider_interval")]
     pub interval_secs: u64,
+    /// Optional regex filter (`filter`).
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// Optional exclude regex filter (`exclude-filter`).
+    #[serde(default)]
+    pub exclude_filter: Option<String>,
+    /// Skip TLS certificate verification when fetching.
+    #[serde(default)]
+    pub insecure_tls: bool,
 }
 
 fn default_provider_interval() -> u64 {

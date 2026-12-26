@@ -313,6 +313,7 @@ impl Outbound for AnyTlsOutbound {
             rx: rx_rx,
             read_buf: BytesMut::new(),
             closed: false,
+            reserve_fut: std::sync::Mutex::new(None),
         }))
     }
 
@@ -334,6 +335,17 @@ impl Outbound for AnyTlsOutbound {
     }
 }
 
+type AnyTlsPermitFuture = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = std::result::Result<
+                    mpsc::OwnedPermit<AnyTlsFrame>,
+                    mpsc::error::SendError<()>,
+                >,
+            > + Send,
+    >,
+>;
+
 struct AnyTlsStream {
     sid: u32,
     write_tx: mpsc::Sender<AnyTlsFrame>,
@@ -341,6 +353,7 @@ struct AnyTlsStream {
     rx: mpsc::Receiver<Bytes>,
     read_buf: BytesMut,
     closed: bool,
+    reserve_fut: std::sync::Mutex<Option<AnyTlsPermitFuture>>,
 }
 
 impl Drop for AnyTlsStream {
@@ -386,25 +399,43 @@ impl AsyncRead for AnyTlsStream {
 impl AsyncWrite for AnyTlsStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.closed || this.write_tx.is_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AnyTLS session closed",
+            )));
+        }
         let len = buf.len().min(MAX_FRAME_PAYLOAD);
         let frame = AnyTlsFrame {
             cmd: CMD_PSH,
-            sid: self.sid,
+            sid: this.sid,
             payload: Bytes::copy_from_slice(&buf[..len]),
         };
-        match self.write_tx.try_send(frame) {
-            Ok(()) => Poll::Ready(Ok(len)),
-            Err(mpsc::error::TrySendError::Full(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "AnyTLS tx queue full",
-            ))),
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "AnyTLS session closed",
-            ))),
+        if let Ok(permit) = this.write_tx.clone().try_reserve_owned() {
+            permit.send(frame);
+            return Poll::Ready(Ok(len));
+        }
+        let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
+        let tx_clone = this.write_tx.clone();
+        let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                *guard = None;
+                permit.send(frame);
+                Poll::Ready(Ok(len))
+            }
+            Poll::Ready(Err(_)) => {
+                *guard = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "AnyTLS session closed",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 

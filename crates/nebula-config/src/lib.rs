@@ -4,13 +4,18 @@
 
 pub mod env;
 pub mod manager;
+pub mod mihomo;
 pub mod rule;
 pub mod schema;
 pub mod validate;
 
 pub use env::interpolate_env;
-pub use manager::{ConfigFormat, ConfigManager, load_from_file, load_from_str};
-pub use rule::{PortSpec, RuleAction, RuleConfig, RuleMatcher, parse_shorthand_rule};
+pub use manager::{
+    ConfigFormat, ConfigManager, load_from_file, load_from_file_with_home, load_from_str,
+    load_from_str_with_home,
+};
+pub use mihomo::{is_mihomo_yaml, parse_clash_proxy_value, parse_mihomo_yaml};
+pub use rule::{PortSpec, RuleAction, RuleConfig, RuleMatcher, parse_clash_rule, parse_shorthand_rule};
 pub use schema::*;
 pub use validate::ValidationReport;
 
@@ -236,5 +241,65 @@ multiplexing = "MULTIPLEXING_HIGH"
                 .is_some_and(|m| m.enabled && m.max_streams == 8)
         );
         assert!(matches!(cfg.outbounds[1].kind, OutboundKind::Mieru { .. }));
+    }
+
+    #[test]
+    fn mihomo_yaml_and_clash_csv_rules_parse() {
+        let yaml = r#"
+mixed-port: 7890
+allow-lan: false
+mode: rule
+external-controller: 127.0.0.1:9090
+external-controller-unix: /tmp/mihomo.sock
+secret: "s3cr3t"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - https://1.1.1.1/dns-query
+proxies:
+  - name: "Node$Literal"
+    type: ss
+    server: 1.2.3.4
+    port: 8388
+    cipher: aes-256-gcm
+    password: "pw${NOT_INTERPOLATED}"
+  - name: "Node-WG"
+    type: wireguard
+    server: wg.example.com
+    port: 51820
+    private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    public-key: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+    ip: 10.0.0.2
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - "Node$Literal"
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,pass.test,PASS
+  - DOMAIN-WILDCARD,*.wild.test,Proxy
+  - DST-PORT,80/443/8000-9000,DIRECT
+  - GEOIP,LAN,DIRECT,no-resolve
+  - IP-ASN,13335,DIRECT
+  - MATCH,Proxy
+"#;
+        let (cfg, report) = load_from_str(yaml, ConfigFormat::Yaml, empty_env).unwrap();
+        assert_eq!(cfg.inbounds.len(), 1);
+        assert!(cfg.api.enabled);
+        assert!(cfg.api.unix_socket.is_some());
+        assert_eq!(cfg.kernel.default_outbound.as_deref(), Some("GLOBAL"));
+        assert!(cfg.groups.iter().any(|g| g.tag == "GLOBAL"));
+        assert_eq!(cfg.rules[0].action, RuleAction::Pass);
+        assert!(matches!(cfg.rules[1].matcher, RuleMatcher::DomainWildcard(_)));
+        assert!(matches!(cfg.rules[2].matcher, RuleMatcher::Port(PortSpec::List(_))));
+        assert!(matches!(cfg.rules[4].matcher, RuleMatcher::Unsupported(_)));
+        assert!(
+            report.warnings.iter().any(|w| w.contains("IP-ASN")),
+            "expected warning for unsupported IP-ASN, got {:?}",
+            report.warnings
+        );
     }
 }

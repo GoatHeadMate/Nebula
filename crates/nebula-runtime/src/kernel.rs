@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use nebula_api::{
-    ControlPlane, GroupInfo, KernelInfo, LogEntry, MemoryInfo, OutboundInfo, ProviderInfo,
-    RuleSummary, build_router_with_compat,
+    ControlPlane, GroupInfo, KernelInfo, LogEntry, MemoryInfo, OutboundInfo, PatchConfigRequest,
+    ProviderInfo, RuleSummary, build_router_with_options,
 };
 use nebula_config::{
-    ConfigFormat, InboundKind, KernelMode, NebulaConfig, RuleAction, RuleSetFormat, load_from_str,
+    ConfigFormat, InboundKind, KernelMode, NebulaConfig, OutboundConfig, RuleAction,
+    RuleSetBehavior, RuleSetFormat, load_from_file_with_home, load_from_str_with_home,
 };
 use nebula_core::{
     ConnId, ConnTracker, ConnectionSnapshot, DnsResolver, NebulaError, Network, Outbound,
-    PacketConn, ProxyStream, ResolveStrategy, Result, SessionMetadata, TargetAddr,
+    Packet, PacketConn, ProxyStream, ResolveStrategy, Result, SessionMetadata, TargetAddr,
     copy_bidirectional_refs, copy_bidirectional_tcp,
 };
 use nebula_dns::{DnsServer, FakeIpPool, GeoIpLookupFn, NebulaDnsResolver};
@@ -28,7 +29,7 @@ use nebula_inbound::{
     TproxyInbound, TunnelInbound,
 };
 use nebula_outbound::OutboundRegistry;
-use nebula_provider::{load_proxy_provider, load_rule_provider};
+use nebula_provider::{load_proxy_provider_with_meta, load_rule_provider};
 use nebula_router::{
     CompiledRouter, CompiledRuleSet, ExplainQuery, GeoIpDb, GeoSiteDb, RouteDecision, RuleSetKind,
     decode_nrs, lookup_process, parse_text_ruleset,
@@ -67,28 +68,47 @@ impl RuntimeState {
         Self::build_with_fake_ip(config, None)
     }
 
-    /// Compiles a runtime snapshot optionally reusing a compatible [`FakeIpPool`].
+    /// Compiles a runtime snapshot optionally reusing a compatible [`FakeIpPool`] and [`nebula_dns::DnsCache`].
     pub fn build_with_fake_ip(
         config: NebulaConfig,
         reusable_fake_ip: Option<Arc<FakeIpPool>>,
+    ) -> Result<Self> {
+        Self::build_full(config, reusable_fake_ip, None, &[], HashMap::new())
+    }
+
+    /// Compiles a runtime snapshot with optional shared Fake-IP pool, DNS cache, cached provider outbounds, and rule sets.
+    pub fn build_full(
+        config: NebulaConfig,
+        reusable_fake_ip: Option<Arc<FakeIpPool>>,
+        reusable_dns_cache: Option<Arc<nebula_dns::DnsCache>>,
+        extra_outbounds: &[OutboundConfig],
+        extra_rule_sets: HashMap<String, Arc<CompiledRuleSet>>,
     ) -> Result<Self> {
         let (geoip, geosite) = load_geodata(&config);
         let geoip_fn: Option<GeoIpLookupFn> = geoip.as_ref().map(|db| {
             let db_c = Arc::clone(db);
             Arc::new(move |ip| db_c.lookup_country(ip)) as GeoIpLookupFn
         });
-        let dns = NebulaDnsResolver::from_config_full(
+        let dns = NebulaDnsResolver::from_config_with_shared(
             &config.dns,
             None,
             geoip_fn,
             config.kernel.ipv6,
             reusable_fake_ip,
+            reusable_dns_cache,
         )?;
         let dns_trait: Arc<dyn DnsResolver> = dns.clone();
 
+        let mut all_outbounds = config.outbounds.clone();
+        for eo in extra_outbounds {
+            if !all_outbounds.iter().any(|o| o.tag == eo.tag) {
+                all_outbounds.push(eo.clone());
+            }
+        }
+
         let late_slot: OutboundMapSlot = Arc::new(RwLock::new(std::sync::Weak::new()));
         let mut out_registry = OutboundRegistry::build_with_late_slot(
-            &config.outbounds,
+            &all_outbounds,
             Arc::clone(&dns_trait),
             config.kernel.tcp_concurrent,
             Arc::clone(&late_slot),
@@ -102,7 +122,10 @@ impl RuntimeState {
             weak_for_dns.upgrade().and_then(|map| map.get(tag).cloned())
         }));
 
-        let rule_sets = load_local_rule_sets(&config)?;
+        let mut rule_sets = load_local_rule_sets(&config)?;
+        for (k, v) in extra_rule_sets {
+            rule_sets.insert(k, v);
+        }
         let router = CompiledRouter::compile(&config, rule_sets, geoip, geosite)?;
         let sniffer = Sniffer::new(config.sniffer.clone());
 
@@ -118,11 +141,17 @@ impl RuntimeState {
 
     fn resolve_action_outbound(&self, action: &RuleAction) -> Result<Arc<dyn Outbound>> {
         let tag = match action {
-            RuleAction::Direct => "direct",
+            RuleAction::Direct | RuleAction::Pass => "direct",
             RuleAction::Reject => "reject",
             RuleAction::RejectDrop => "reject_drop",
             RuleAction::Dns => "dns",
-            RuleAction::Outbound(tag) => tag.as_str(),
+            RuleAction::Outbound(tag) => match tag.to_ascii_uppercase().as_str() {
+                "DIRECT" | "COMPATIBLE" | "PASS" => "direct",
+                "REJECT" => "reject",
+                "REJECT-DROP" | "REJECT_DROP" => "reject_drop",
+                "DNS" => "dns",
+                _ => tag.as_str(),
+            },
             RuleAction::SubRule(name) => {
                 return Err(NebulaError::Route(format!("unresolved sub_rule '{name}'")));
             }
@@ -157,7 +186,7 @@ fn load_local_rule_sets(config: &NebulaConfig) -> Result<HashMap<String, Arc<Com
                 let raw = std::fs::read(&path)?;
                 decode_nrs(&raw)?
             }
-            RuleSetFormat::Text => {
+            RuleSetFormat::Text | RuleSetFormat::Yaml => {
                 let text = std::fs::read_to_string(&path)?;
                 parse_text_ruleset(&text, kind)?.compile()?
             }
@@ -200,7 +229,31 @@ pub struct BoundAddresses {
     pub dns: Option<SocketAddr>,
     /// Bound control API address.
     pub api: Option<SocketAddr>,
+    /// Bound Unix domain socket IPC path (`external-controller-unix`).
+    pub unix_socket: Option<std::path::PathBuf>,
+    /// Bound Windows named pipe path (`external-controller-pipe`).
+    pub named_pipe: Option<String>,
 }
+
+struct ActiveListener {
+    sig: String,
+    cancel: CancellationToken,
+    bound: Option<SocketAddr>,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct ManagedListeners {
+    inbounds: HashMap<String, ActiveListener>,
+    dns: Option<ActiveListener>,
+    api_tcp: Option<ActiveListener>,
+    api_unix: Option<ActiveListener>,
+    #[cfg(windows)]
+    api_pipe: Option<ActiveListener>,
+}
+
+type ProviderProxiesCache = HashMap<String, (Vec<OutboundInfo>, Option<serde_json::Value>)>;
+type DelayHistoryMap = HashMap<String, Vec<(chrono::DateTime<chrono::Utc>, u64)>>;
 
 /// Single shared runtime coordinator referenced by the kernel handle, Control API,
 /// background schedulers, and session handlers so updates never split locks or generations.
@@ -212,6 +265,13 @@ struct SharedRuntime {
     /// Monotonically incremented on every state swap to prevent stale async refreshes from overwriting.
     generation: AtomicU64,
     provider_stats: RwLock<HashMap<String, (usize, u64)>>,
+    provider_proxies: RwLock<ProviderProxiesCache>,
+    cached_provider_outbounds: RwLock<HashMap<String, Vec<OutboundConfig>>>,
+    cached_rule_sets: RwLock<HashMap<String, Arc<CompiledRuleSet>>>,
+    delay_history: RwLock<DelayHistoryMap>,
+    config_path: RwLock<Option<std::path::PathBuf>>,
+    home_dir: RwLock<Option<std::path::PathBuf>>,
+    listeners: tokio::sync::Mutex<ManagedListeners>,
     tracker: Arc<ConnTracker>,
     log_bus: Arc<LogBus>,
     started_at: Instant,
@@ -227,6 +287,25 @@ pub struct NebulaKernel {
 impl NebulaKernel {
     /// Validates configuration, builds runtime state, and starts all configured listeners.
     pub async fn start(config: NebulaConfig) -> Result<Arc<Self>> {
+        Self::start_with_options(config, None, None).await
+    }
+
+    /// Starts the kernel recording an optional config file path and Mihomo home directory (`-d`).
+    pub async fn start_with_options(
+        config: NebulaConfig,
+        config_path: Option<std::path::PathBuf>,
+        home_dir: Option<std::path::PathBuf>,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_log_bus(config, config_path, home_dir, None).await
+    }
+
+    /// Starts the kernel optionally attaching an external [`LogBus`] (used by CLI tracing bridge).
+    pub async fn start_with_log_bus(
+        config: NebulaConfig,
+        config_path: Option<std::path::PathBuf>,
+        home_dir: Option<std::path::PathBuf>,
+        external_log_bus: Option<Arc<LogBus>>,
+    ) -> Result<Arc<Self>> {
         config.validate()?;
         let initial_state = Arc::new(RuntimeState::build(config.clone())?);
         if let Some(sel_path) = &config.kernel.store_selected
@@ -238,10 +317,14 @@ impl NebulaKernel {
         }
 
         let dns_slot = Arc::new(ArcSwap::from(Arc::clone(&initial_state.dns)));
-        let log_bus = Arc::new(LogBus::new_with_enabled(
-            config.logging.ring_buffer_size,
-            config.api.enabled,
-        ));
+        let log_bus = external_log_bus.unwrap_or_else(|| {
+            Arc::new(LogBus::new_with_enabled(
+                config.logging.ring_buffer_size,
+                config.api.enabled
+                    || config.api.unix_socket.is_some()
+                    || config.api.named_pipe.is_some(),
+            ))
+        });
         let cancel = CancellationToken::new();
 
         let shared = Arc::new(SharedRuntime {
@@ -250,6 +333,13 @@ impl NebulaKernel {
             update_lock: parking_lot::Mutex::new(()),
             generation: AtomicU64::new(0),
             provider_stats: RwLock::new(HashMap::new()),
+            provider_proxies: RwLock::new(HashMap::new()),
+            cached_provider_outbounds: RwLock::new(HashMap::new()),
+            cached_rule_sets: RwLock::new(HashMap::new()),
+            delay_history: RwLock::new(HashMap::new()),
+            config_path: RwLock::new(config_path),
+            home_dir: RwLock::new(home_dir.or_else(|| config.kernel.home_dir.clone())),
+            listeners: tokio::sync::Mutex::new(ManagedListeners::default()),
             tracker: Arc::new(ConnTracker::new(512)),
             log_bus: Arc::clone(&log_bus),
             started_at: Instant::now(),
@@ -261,150 +351,7 @@ impl NebulaKernel {
             bound: BoundAddresses::default(),
         });
 
-        let handler: Arc<dyn SessionHandler> = Arc::new(KernelSessionHandler {
-            shared: Arc::clone(&shared),
-        });
-
-        let mut bound = BoundAddresses::default();
-
-        // Start inbounds
-        for ib in &config.inbounds {
-            let tag = ib.tag.clone();
-            let c = cancel.clone();
-            match &ib.kind {
-                InboundKind::Mixed { listen, users, udp } => {
-                    let listener = TcpListener::bind(*listen).await?;
-                    let addr = listener.local_addr()?;
-                    bound.inbounds.insert(tag.clone(), addr);
-                    let inbound =
-                        MixedInbound::new(tag, addr, users.clone(), *udp, Arc::clone(&handler));
-                    tokio::spawn(async move {
-                        let _ = inbound.serve(listener, c).await;
-                    });
-                }
-                InboundKind::Socks5 { listen, users, udp } => {
-                    let listener = TcpListener::bind(*listen).await?;
-                    let addr = listener.local_addr()?;
-                    bound.inbounds.insert(tag.clone(), addr);
-                    let inbound =
-                        Socks5Inbound::new(tag, addr, users.clone(), *udp, Arc::clone(&handler));
-                    tokio::spawn(async move {
-                        let _ = inbound.serve(listener, c).await;
-                    });
-                }
-                InboundKind::Http { listen, users } => {
-                    let listener = TcpListener::bind(*listen).await?;
-                    let addr = listener.local_addr()?;
-                    bound.inbounds.insert(tag.clone(), addr);
-                    let inbound = HttpInbound::new(tag, addr, users.clone(), Arc::clone(&handler));
-                    tokio::spawn(async move {
-                        let _ = inbound.serve(listener, c).await;
-                    });
-                }
-                InboundKind::Tunnel {
-                    listen,
-                    target,
-                    udp,
-                } => {
-                    let target_addr: TargetAddr = target.parse()?;
-                    let tcp = TcpListener::bind(*listen).await?;
-                    let addr = tcp.local_addr()?;
-                    bound.inbounds.insert(tag.clone(), addr);
-                    let udp_sock = if *udp {
-                        Some(Arc::new(UdpSocket::bind(addr).await?))
-                    } else {
-                        None
-                    };
-                    let inbound =
-                        TunnelInbound::new(tag, addr, target_addr, *udp, Arc::clone(&handler));
-                    tokio::spawn(async move {
-                        let _ = inbound.serve(tcp, udp_sock, c).await;
-                    });
-                }
-                InboundKind::Dns { listen, enable_tcp } => {
-                    let inbound =
-                        DnsInbound::from_shared(tag, Arc::clone(&dns_slot), *listen, *enable_tcp);
-                    tokio::spawn(async move {
-                        let _ = nebula_core::Inbound::start(&inbound, c).await;
-                    });
-                }
-                InboundKind::Tproxy { listen, udp } => {
-                    let inbound = TproxyInbound::new(tag, *listen, *udp, Arc::clone(&handler));
-                    tokio::spawn(async move {
-                        let _ = nebula_core::Inbound::start(&inbound, c).await;
-                    });
-                }
-                InboundKind::Redirect { listen } => {
-                    let inbound = RedirectInbound::new(tag, *listen, Arc::clone(&handler));
-                    tokio::spawn(async move {
-                        let _ = nebula_core::Inbound::start(&inbound, c).await;
-                    });
-                }
-                InboundKind::Tun {
-                    interface_name,
-                    ipv4_cidr,
-                    ipv6_cidr,
-                    mtu,
-                    auto_route,
-                    strict_route,
-                } => {
-                    let inbound = TunInbound::new(
-                        tag,
-                        interface_name.clone(),
-                        *ipv4_cidr,
-                        *ipv6_cidr,
-                        *mtu,
-                        *auto_route,
-                        *strict_route,
-                        Arc::clone(&handler),
-                    );
-                    tokio::spawn(async move {
-                        let _ = nebula_core::Inbound::start(&inbound, c).await;
-                    });
-                }
-            }
-        }
-
-        // Start built-in DNS server if configured
-        if config.dns.enabled
-            && let Some(listen) = config.dns.listen
-        {
-            let udp = Arc::new(UdpSocket::bind(listen).await?);
-            let addr = udp.local_addr()?;
-            let tcp = if config.dns.enable_tcp {
-                Some(TcpListener::bind(addr).await?)
-            } else {
-                None
-            };
-            bound.dns = Some(addr);
-            let dns_srv =
-                DnsServer::from_shared(Arc::clone(&dns_slot), addr, config.dns.enable_tcp);
-            let c = cancel.clone();
-            tokio::spawn(async move {
-                let _ = dns_srv.serve_sockets(udp, tcp, c).await;
-            });
-        }
-
-        // Start control API if enabled
-        if config.api.enabled {
-            let listener = TcpListener::bind(config.api.listen).await?;
-            let addr = listener.local_addr()?;
-            bound.api = Some(addr);
-            let app = build_router_with_compat(
-                api_kernel.clone(),
-                config.api.secret.clone(),
-                config.api.enable_ws,
-                config.api.clash_compat,
-            );
-            let c = cancel.clone();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        c.cancelled().await;
-                    })
-                    .await;
-            });
-        }
+        let bound = api_kernel.reconcile_listeners(&config).await?;
 
         log_bus.publish("INFO", "nebula-runtime", "kernel started");
         info!(?bound, "Nebula kernel started");
@@ -514,8 +461,392 @@ impl NebulaKernel {
         self.shared.state.load_full()
     }
 
+    /// Returns the shared [`LogBus`] used for live log streaming.
+    pub fn log_bus(&self) -> Arc<LogBus> {
+        Arc::clone(&self.shared.log_bus)
+    }
+
+    /// Reconciles live listeners (inbounds, TUN, DNS, TCP API, Unix socket IPC, named pipe IPC)
+    /// against `config`. Unchanged listeners stay alive with zero interruption.
+    async fn reconcile_listeners(&self, config: &NebulaConfig) -> Result<BoundAddresses> {
+        let mut mgr = self.shared.listeners.lock().await;
+        let handler: Arc<dyn SessionHandler> = Arc::new(KernelSessionHandler {
+            shared: Arc::clone(&self.shared),
+        });
+        let dns_slot = Arc::clone(&self.shared.dns_slot);
+        let root_cancel = &self.shared.cancel;
+        let mut bound = BoundAddresses::default();
+
+        // 1. Reconcile inbounds
+        let desired_sigs: HashMap<String, String> = config
+            .inbounds
+            .iter()
+            .map(|ib| {
+                (
+                    ib.tag.clone(),
+                    serde_json::to_string(&ib.kind).unwrap_or_default(),
+                )
+            })
+            .collect();
+        let mut next_inbounds: HashMap<String, ActiveListener> = HashMap::new();
+        let mut stopped_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        for (tag, existing) in mgr.inbounds.drain() {
+            if desired_sigs.get(&tag).is_some_and(|s| s == &existing.sig) {
+                if let Some(a) = existing.bound {
+                    bound.inbounds.insert(tag.clone(), a);
+                }
+                next_inbounds.insert(tag, existing);
+            } else {
+                existing.cancel.cancel();
+                if let Some(h) = existing.join {
+                    stopped_handles.push(h);
+                }
+            }
+        }
+        // Wait briefly for cancelled inbound tasks to release their sockets before rebinding.
+        for h in stopped_handles {
+            let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+        }
+        for ib in &config.inbounds {
+            let tag = ib.tag.clone();
+            if next_inbounds.contains_key(&tag) {
+                continue;
+            }
+            let sig = desired_sigs.get(&tag).cloned().unwrap_or_default();
+            let c = root_cancel.child_token();
+            let mut bound_addr = None;
+            let handle = match &ib.kind {
+                InboundKind::Mixed { listen, users, udp } => {
+                    let listener = TcpListener::bind(*listen).await?;
+                    let addr = listener.local_addr()?;
+                    bound_addr = Some(addr);
+                    bound.inbounds.insert(tag.clone(), addr);
+                    let inbound =
+                        MixedInbound::new(tag.clone(), addr, users.clone(), *udp, Arc::clone(&handler));
+                    let cc = c.clone();
+                    tokio::spawn(async move {
+                        let _ = inbound.serve(listener, cc).await;
+                    })
+                }
+                InboundKind::Socks5 { listen, users, udp } => {
+                    let listener = TcpListener::bind(*listen).await?;
+                    let addr = listener.local_addr()?;
+                    bound_addr = Some(addr);
+                    bound.inbounds.insert(tag.clone(), addr);
+                    let inbound =
+                        Socks5Inbound::new(tag.clone(), addr, users.clone(), *udp, Arc::clone(&handler));
+                    let cc = c.clone();
+                    tokio::spawn(async move {
+                        let _ = inbound.serve(listener, cc).await;
+                    })
+                }
+                InboundKind::Http { listen, users } => {
+                    let listener = TcpListener::bind(*listen).await?;
+                    let addr = listener.local_addr()?;
+                    bound_addr = Some(addr);
+                    bound.inbounds.insert(tag.clone(), addr);
+                    let inbound =
+                        HttpInbound::new(tag.clone(), addr, users.clone(), Arc::clone(&handler));
+                    let cc = c.clone();
+                    tokio::spawn(async move {
+                        let _ = inbound.serve(listener, cc).await;
+                    })
+                }
+                InboundKind::Tunnel {
+                    listen,
+                    target,
+                    udp,
+                } => {
+                    let target_addr: TargetAddr = target.parse()?;
+                    let tcp = TcpListener::bind(*listen).await?;
+                    let addr = tcp.local_addr()?;
+                    bound_addr = Some(addr);
+                    bound.inbounds.insert(tag.clone(), addr);
+                    let udp_sock = if *udp {
+                        Some(Arc::new(UdpSocket::bind(addr).await?))
+                    } else {
+                        None
+                    };
+                    let inbound = TunnelInbound::new(
+                        tag.clone(),
+                        addr,
+                        target_addr,
+                        *udp,
+                        Arc::clone(&handler),
+                    );
+                    let cc = c.clone();
+                    tokio::spawn(async move {
+                        let _ = inbound.serve(tcp, udp_sock, cc).await;
+                    })
+                }
+                InboundKind::Dns { listen, enable_tcp } => {
+                    let inbound = DnsInbound::from_shared(
+                        tag.clone(),
+                        Arc::clone(&dns_slot),
+                        *listen,
+                        *enable_tcp,
+                    );
+                    let cc = c.clone();
+                    tokio::spawn(async move {
+                        let _ = nebula_core::Inbound::start(&inbound, cc).await;
+                    })
+                }
+                InboundKind::Tproxy { listen, udp } => {
+                    let inbound =
+                        TproxyInbound::new(tag.clone(), *listen, *udp, Arc::clone(&handler));
+                    let cc = c.clone();
+                    tokio::spawn(async move {
+                        let _ = nebula_core::Inbound::start(&inbound, cc).await;
+                    })
+                }
+                InboundKind::Redirect { listen } => {
+                    let inbound = RedirectInbound::new(tag.clone(), *listen, Arc::clone(&handler));
+                    let cc = c.clone();
+                    tokio::spawn(async move {
+                        let _ = nebula_core::Inbound::start(&inbound, cc).await;
+                    })
+                }
+                InboundKind::Tun {
+                    interface_name,
+                    ipv4_cidr,
+                    ipv6_cidr,
+                    mtu,
+                    auto_route,
+                    strict_route,
+                    ..
+                } => {
+                    let inbound = TunInbound::new(
+                        tag.clone(),
+                        interface_name.clone(),
+                        *ipv4_cidr,
+                        *ipv6_cidr,
+                        *mtu,
+                        *auto_route,
+                        *strict_route,
+                        Arc::clone(&handler),
+                    );
+                    let cc = c.clone();
+                    tokio::spawn(async move {
+                        let _ = nebula_core::Inbound::start(&inbound, cc).await;
+                    })
+                }
+            };
+            next_inbounds.insert(
+                tag,
+                ActiveListener {
+                    sig,
+                    cancel: c,
+                    bound: bound_addr,
+                    join: Some(handle),
+                },
+            );
+        }
+        mgr.inbounds = next_inbounds;
+
+        // 2. Reconcile DNS server
+        let dns_sig = if config.dns.enabled {
+            config
+                .dns
+                .listen
+                .map(|addr| format!("{addr}|{}", config.dns.enable_tcp))
+        } else {
+            None
+        };
+        if let Some(ref sig) = dns_sig {
+            if let Some(existing) = mgr.dns.as_ref()
+                && &existing.sig == sig
+            {
+                bound.dns = existing.bound;
+            } else {
+                if let Some(old) = mgr.dns.take() {
+                    old.cancel.cancel();
+                    if let Some(h) = old.join {
+                        let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+                    }
+                }
+                if let Some(listen) = config.dns.listen {
+                    let udp = Arc::new(UdpSocket::bind(listen).await?);
+                    let addr = udp.local_addr()?;
+                    let tcp = if config.dns.enable_tcp {
+                        Some(TcpListener::bind(addr).await?)
+                    } else {
+                        None
+                    };
+                    bound.dns = Some(addr);
+                    let dns_srv =
+                        DnsServer::from_shared(Arc::clone(&dns_slot), addr, config.dns.enable_tcp);
+                    let c = root_cancel.child_token();
+                    let cc = c.clone();
+                    let handle = tokio::spawn(async move {
+                        let _ = dns_srv.serve_sockets(udp, tcp, cc).await;
+                    });
+                    mgr.dns = Some(ActiveListener {
+                        sig: sig.clone(),
+                        cancel: c,
+                        bound: Some(addr),
+                        join: Some(handle),
+                    });
+                }
+            }
+        } else if let Some(old) = mgr.dns.take() {
+            old.cancel.cancel();
+            if let Some(h) = old.join {
+                let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+            }
+        }
+
+        let api_handle: Arc<Self> = Arc::new(Self {
+            shared: Arc::clone(&self.shared),
+            bound: BoundAddresses::default(),
+        });
+
+        // 3. Reconcile TCP Control API
+        let api_sig = config.api.enabled.then(|| {
+            format!(
+                "{}|{:?}|{}|{}|{:?}",
+                config.api.listen,
+                config.api.secret,
+                config.api.enable_ws,
+                config.api.clash_compat,
+                config.api.external_ui
+            )
+        });
+        if let Some(ref sig) = api_sig {
+            if let Some(existing) = mgr.api_tcp.as_ref()
+                && &existing.sig == sig
+            {
+                bound.api = existing.bound;
+            } else {
+                if let Some(old) = mgr.api_tcp.take() {
+                    old.cancel.cancel();
+                }
+                let listener = TcpListener::bind(config.api.listen).await?;
+                let addr = listener.local_addr()?;
+                bound.api = Some(addr);
+                let app = build_router_with_options(
+                    api_handle.clone(),
+                    config.api.secret.clone(),
+                    config.api.enable_ws,
+                    config.api.clash_compat,
+                    config.api.external_ui.clone(),
+                );
+                let c = root_cancel.child_token();
+                let cc = c.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            cc.cancelled().await;
+                        })
+                        .await;
+                });
+                mgr.api_tcp = Some(ActiveListener {
+                    sig: sig.clone(),
+                    cancel: c,
+                    bound: Some(addr),
+                    join: None,
+                });
+            }
+        } else if let Some(old) = mgr.api_tcp.take() {
+            old.cancel.cancel();
+        }
+
+        // 4. Reconcile Unix Socket IPC (`external-controller-unix`, secret bypassed per Mihomo spec)
+        #[cfg(unix)]
+        {
+            let unix_sig = config
+                .api
+                .unix_socket
+                .as_ref()
+                .map(|p| format!("{}|{:?}", p.display(), config.api.external_ui));
+            if let Some(ref sig) = unix_sig {
+                if mgr.api_unix.as_ref().is_some_and(|e| &e.sig == sig) {
+                    bound.unix_socket = config.api.unix_socket.clone();
+                } else {
+                    if let Some(old) = mgr.api_unix.take() {
+                        old.cancel.cancel();
+                        tokio::task::yield_now().await;
+                    }
+                    if let Some(sock_path) = config.api.unix_socket.clone() {
+                        bound.unix_socket = Some(sock_path.clone());
+                        let app = build_router_with_options(
+                            api_handle.clone(),
+                            None,
+                            config.api.enable_ws,
+                            true,
+                            config.api.external_ui.clone(),
+                        );
+                        let c = root_cancel.child_token();
+                        let cc = c.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = nebula_api::serve_ipc_unix(sock_path, app, cc).await {
+                                tracing::error!(error = %e, "Unix IPC server error");
+                            }
+                        });
+                        mgr.api_unix = Some(ActiveListener {
+                            sig: sig.clone(),
+                            cancel: c,
+                            bound: None,
+                            join: None,
+                        });
+                    }
+                }
+            } else if let Some(old) = mgr.api_unix.take() {
+                old.cancel.cancel();
+            }
+        }
+
+        // 5. Reconcile Windows Named Pipe IPC (`external-controller-pipe`, secret bypassed per Mihomo spec)
+        #[cfg(windows)]
+        {
+            let pipe_sig = config
+                .api
+                .named_pipe
+                .as_ref()
+                .map(|p| format!("{p}|{:?}", config.api.external_ui));
+            if let Some(ref sig) = pipe_sig {
+                if mgr.api_pipe.as_ref().is_some_and(|e| &e.sig == sig) {
+                    bound.named_pipe = config.api.named_pipe.clone();
+                } else {
+                    if let Some(old) = mgr.api_pipe.take() {
+                        old.cancel.cancel();
+                    }
+                    if let Some(pipe_name) = config.api.named_pipe.clone() {
+                        bound.named_pipe = Some(pipe_name.clone());
+                        let app = build_router_with_options(
+                            api_handle.clone(),
+                            None,
+                            config.api.enable_ws,
+                            true,
+                            config.api.external_ui.clone(),
+                        );
+                        let c = root_cancel.child_token();
+                        let cc = c.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                nebula_api::serve_ipc_named_pipe(pipe_name, app, cc).await
+                            {
+                                tracing::error!(error = %e, "Named pipe IPC server error");
+                            }
+                        });
+                        mgr.api_pipe = Some(ActiveListener {
+                            sig: sig.clone(),
+                            cancel: c,
+                            bound: None,
+                            join: None,
+                        });
+                    }
+                }
+            } else if let Some(old) = mgr.api_pipe.take() {
+                old.cancel.cancel();
+            }
+        }
+
+        Ok(bound)
+    }
+
     /// Atomically validates, builds, and swaps in a new [`NebulaConfig`].
     ///
+    /// Preserves compatible Fake-IP pool, DNS cache, manual selector choices, and cached provider data.
     /// On any error, the previous active state stays completely untouched.
     pub fn reload(&self, new_config: NebulaConfig) -> Result<Vec<String>> {
         let report = new_config.validate()?;
@@ -529,7 +860,23 @@ impl NebulaKernel {
             let _ = prev.dns.save_fake_ip();
             None
         };
-        let next_state = RuntimeState::build_with_fake_ip(new_config, reuse_pool)?;
+        let reuse_cache = Some(prev.dns.cache());
+        let cached_obs: Vec<OutboundConfig> = self
+            .shared
+            .cached_provider_outbounds
+            .read()
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        let cached_rs = self.shared.cached_rule_sets.read().clone();
+        let next_state = RuntimeState::build_full(
+            new_config,
+            reuse_pool,
+            reuse_cache,
+            &cached_obs,
+            cached_rs,
+        )?;
         apply_saved_selections(&next_state.groups, &saved_sel);
         let _ = next_state.dns.save_fake_ip();
         let next_dns = Arc::clone(&next_state.dns);
@@ -540,6 +887,13 @@ impl NebulaKernel {
             .log_bus
             .publish("INFO", "nebula-runtime", "configuration reloaded");
         Ok(report.warnings)
+    }
+
+    /// Atomically reloads config AND reconciles changed listeners (ports, TUN, DNS bind, API).
+    pub async fn reload_and_reconcile(&self, new_config: NebulaConfig) -> Result<Vec<String>> {
+        let warnings = self.reload(new_config.clone())?;
+        self.reconcile_listeners(&new_config).await?;
+        Ok(warnings)
     }
 
     /// Gracefully stops all listeners and cancels active connections.
@@ -619,19 +973,22 @@ impl SessionHandler for KernelSessionHandler {
             return Err(NebulaError::Protocol("max_connections reached".into()));
         }
 
+        // 1. Fake-IP reverse lookup BEFORE sniffing (matching handle_tcp)
+        if let Some(ip) = meta.dst.as_ip() {
+            if let Some(dom) = state.dns.lookup_fake_ip(ip) {
+                meta.fake_ip = Some(ip);
+                meta.fake_ip_domain = Some(dom);
+            } else if state.dns.is_fake_ip(ip) {
+                meta.fake_ip = Some(ip);
+            }
+        }
+
         // If sniffing is required, fall back seamlessly to the general PeekStream path.
         if state
             .sniffer
             .should_sniff_for(&meta, state.router.needs_sniff())
         {
             return self.handle_tcp(Box::new(stream), meta).await;
-        }
-
-        if let Some(ip) = meta.dst.as_ip()
-            && let Some(dom) = state.dns.lookup_fake_ip(ip)
-        {
-            meta.fake_ip = Some(ip);
-            meta.fake_ip_domain = Some(dom);
         }
         if state
             .router
@@ -651,6 +1008,8 @@ impl SessionHandler for KernelSessionHandler {
         }
         meta.resolved_ips = decision.resolved_ips;
         meta.matched_rule = Some(decision.matched_rule_desc);
+        meta.matched_rule_type = Some(decision.rule_type);
+        meta.matched_rule_payload = Some(decision.rule_payload);
         let outbound = state.resolve_action_outbound(&decision.action)?;
         meta.outbound_chain = if state.groups.is_empty() {
             vec![outbound.tag().to_string()]
@@ -711,12 +1070,14 @@ impl SessionHandler for KernelSessionHandler {
             return Err(NebulaError::Protocol("max_connections reached".into()));
         }
 
-        // 1. Fake-IP reverse lookup
-        if let Some(ip) = meta.dst.as_ip()
-            && let Some(dom) = state.dns.lookup_fake_ip(ip)
-        {
-            meta.fake_ip = Some(ip);
-            meta.fake_ip_domain = Some(dom);
+        // 1. Fake-IP reverse lookup (also clear evicted synthetic Fake-IPs)
+        if let Some(ip) = meta.dst.as_ip() {
+            if let Some(dom) = state.dns.lookup_fake_ip(ip) {
+                meta.fake_ip = Some(ip);
+                meta.fake_ip_domain = Some(dom);
+            } else if state.dns.is_fake_ip(ip) {
+                meta.fake_ip = Some(ip);
+            }
         }
 
         // 2. Linux /proc process attribution
@@ -761,6 +1122,8 @@ impl SessionHandler for KernelSessionHandler {
         }
         meta.resolved_ips = decision.resolved_ips;
         meta.matched_rule = Some(decision.matched_rule_desc);
+        meta.matched_rule_type = Some(decision.rule_type);
+        meta.matched_rule_payload = Some(decision.rule_payload);
         let outbound = state.resolve_action_outbound(&decision.action)?;
         meta.outbound_chain = if state.groups.is_empty() {
             vec![outbound.tag().to_string()]
@@ -822,8 +1185,9 @@ impl SessionHandler for KernelSessionHandler {
     async fn handle_udp(
         &self,
         client: Box<dyn PacketConn>,
-        mut meta: SessionMetadata,
+        meta: SessionMetadata,
     ) -> Result<()> {
+        let client: Arc<dyn PacketConn> = Arc::from(client);
         let state = self.shared.state.load_full();
         if state.config.kernel.max_connections > 0
             && self.shared.tracker.stats_ref().active_connections()
@@ -831,104 +1195,218 @@ impl SessionHandler for KernelSessionHandler {
         {
             return Err(NebulaError::Protocol("max_connections reached".into()));
         }
-        if state
+        let process_info = if state
             .router
             .needs_process(state.config.kernel.find_process_mode)
         {
-            meta.process = lookup_process(
+            lookup_process(
                 Network::Udp,
                 meta.src_addr,
                 state.config.kernel.find_process_mode,
-            );
-        }
-        let first_pkt = client.recv_packet().await?;
-
-        meta.dst = first_pkt.dst.clone();
-        if let Some(ip) = meta.dst.as_ip()
-            && let Some(dom) = state.dns.lookup_fake_ip(ip)
-        {
-            meta.fake_ip = Some(ip);
-            meta.fake_ip_domain = Some(dom);
-        }
-        if let Some(sniff) = state.sniffer.sniff_udp(&first_pkt.payload, &meta) {
-            if state.config.sniffer.override_destination
-                && let Some(host) = &sniff.host
-            {
-                meta.dst = TargetAddr::from_domain(host, meta.dst.port);
-            }
-            meta.sniff = Some(sniff);
-        }
-
-        let dns_ref: &dyn DnsResolver = state.dns.as_ref();
-        let decision = state.router.match_session(&meta, Some(dns_ref)).await?;
-        meta.matched_rule = Some(decision.matched_rule_desc);
-        let outbound = state.resolve_action_outbound(&decision.action)?;
-        meta.outbound_chain = if state.groups.is_empty() {
-            vec![outbound.tag().to_string()]
+            )
         } else {
-            resolve_outbound_chain(outbound.tag(), &state.groups)
+            None
         };
 
-        let tracked = self.shared.tracker.track(meta);
-        let mut fwd_pkt = first_pkt;
-        fwd_pkt.dst = tracked.metadata.effective_target();
-        let remote = outbound.dial_udp(&fwd_pkt.dst, &tracked.metadata).await?;
-        let first_len = fwd_pkt.payload.len() as u64;
-        remote.send_packet(fwd_pkt).await?;
-        tracked
-            .upload_bytes
-            .fetch_add(first_len, std::sync::atomic::Ordering::Relaxed);
-
+        let first_pkt = client.recv_packet().await?;
         let idle = Duration::from_secs(state.config.kernel.idle_timeout_secs.max(10));
-        let stats = self.shared.tracker.stats_ref();
+        let shared_root = Arc::clone(&self.shared);
+        let first_dst = first_pkt.dst.clone();
+        let (first_tx, first_handle) = open_udp_dest_relay(
+            Arc::clone(&shared_root),
+            Arc::clone(&client),
+            &meta,
+            process_info.clone(),
+            first_pkt,
+            first_dst.clone(),
+            idle,
+        )
+        .await?;
+        let mut nat: HashMap<String, (tokio::sync::mpsc::Sender<Packet>, tokio::task::JoinHandle<()>)> =
+            HashMap::new();
+        nat.insert(first_dst.to_string(), (first_tx, first_handle));
+
+        // Dispatch subsequent packets per destination with independent routing & Fake-IP restore.
+        while let Ok(Ok(pkt)) = tokio::time::timeout(idle, client.recv_packet()).await {
+            nat.retain(|_, (tx, _)| !tx.is_closed());
+            let key = pkt.dst.to_string();
+            if let Some((tx, _)) = nat.get(&key) {
+                let _ = tx.try_send(pkt);
+                continue;
+            }
+            let dst = pkt.dst.clone();
+            if let Ok((tx, handle)) = open_udp_dest_relay(
+                Arc::clone(&shared_root),
+                Arc::clone(&client),
+                &meta,
+                process_info.clone(),
+                pkt,
+                dst,
+                idle,
+            )
+            .await
+            {
+                nat.insert(key, (tx, handle));
+            }
+        }
+        for (_, (_, h)) in nat {
+            h.abort();
+        }
+        Ok(())
+    }
+}
+
+async fn open_udp_dest_relay(
+    shared_root: Arc<SharedRuntime>,
+    client: Arc<dyn PacketConn>,
+    meta: &SessionMetadata,
+    process_info: Option<nebula_core::ProcessInfo>,
+    first_pkt: Packet,
+    orig_client_dst: TargetAddr,
+    idle: Duration,
+) -> Result<(
+    tokio::sync::mpsc::Sender<Packet>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let st = shared_root.state.load_full();
+    let mut m = SessionMetadata::new(
+        meta.inbound_tag.clone(),
+        meta.inbound_type.clone(),
+        Network::Udp,
+        meta.src_addr,
+        orig_client_dst.clone(),
+    );
+    m.inbound_port = meta.inbound_port;
+    m.inbound_user = meta.inbound_user.clone();
+    m.process = process_info;
+
+    let orig_fake_ip = if let Some(ip) = m.dst.as_ip() {
+        if let Some(dom) = st.dns.lookup_fake_ip(ip) {
+            m.fake_ip = Some(ip);
+            m.fake_ip_domain = Some(dom);
+            Some(ip)
+        } else if st.dns.is_fake_ip(ip) {
+            m.fake_ip = Some(ip);
+            Some(ip)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(sniff) = st.sniffer.sniff_udp(&first_pkt.payload, &m) {
+        if st.config.sniffer.override_destination
+            && let Some(host) = &sniff.host
+        {
+            m.dst = TargetAddr::from_domain(host, m.dst.port);
+        }
+        m.sniff = Some(sniff);
+    }
+
+    let dns_ref: &dyn DnsResolver = st.dns.as_ref();
+    let decision = st.router.match_session(&m, Some(dns_ref)).await?;
+    if let Some(ip) = decision.resolved_ips.first() {
+        m.resolved_ip = Some(*ip);
+    }
+    m.resolved_ips = decision.resolved_ips;
+    m.matched_rule = Some(decision.matched_rule_desc);
+    m.matched_rule_type = Some(decision.rule_type);
+    m.matched_rule_payload = Some(decision.rule_payload);
+    let outbound = st.resolve_action_outbound(&decision.action)?;
+    m.outbound_chain = if st.groups.is_empty() {
+        vec![outbound.tag().to_string()]
+    } else {
+        resolve_outbound_chain(outbound.tag(), &st.groups)
+    };
+
+    let eff_target = m.effective_target();
+    shared_root.log_bus.publish_lazy("INFO", "router", || {
+        format!(
+            "UDP {} -> {} via {}",
+            eff_target,
+            decision.action,
+            outbound.tag()
+        )
+    });
+
+    let mut fwd_pkt = first_pkt;
+    fwd_pkt.dst = eff_target.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<tokio::sync::mpsc::Sender<Packet>>>();
+    let handle = tokio::spawn(async move {
+        let tracked = shared_root.tracker.track(m);
+        let remote = match outbound.dial_udp(&fwd_pkt.dst, &tracked.metadata).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+        let first_len = fwd_pkt.payload.len() as u64;
+        if let Err(e) = remote.send_packet(fwd_pkt).await {
+            let _ = remote.close().await;
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+        tracked.upload_bytes.fetch_add(first_len, Ordering::Relaxed);
+        let stats = shared_root.tracker.stats_ref();
         stats.add_upload(first_len);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Packet>(64);
+        if ready_tx.send(Ok(tx)).is_err() {
+            let _ = remote.close().await;
+            return;
+        }
+
         let cancel_fut = tracked.wait_cancelled();
         tokio::pin!(cancel_fut);
         let mut idle_sleep = std::pin::pin!(tokio::time::sleep(idle));
+        let target_for_up = eff_target;
 
         loop {
             tokio::select! {
                 _ = &mut cancel_fut => break,
                 _ = &mut idle_sleep => break,
-                res = client.recv_packet() => {
-                    match res {
-                        Ok(mut pkt) => {
-                            if let Some(ip) = pkt.dst.as_ip()
-                                && let Some(dom) = state.dns.lookup_fake_ip(ip)
-                            {
-                                pkt.dst = TargetAddr::from_domain(dom, pkt.dst.port);
-                            }
-                            let n = pkt.payload.len() as u64;
-                            if remote.send_packet(pkt).await.is_err() {
-                                break;
-                            }
-                            tracked.upload_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-                            stats.add_upload(n);
-                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
-                        }
-                        _ => break,
+                up = rx.recv() => {
+                    let Some(mut pkt) = up else { break };
+                    pkt.dst = target_for_up.clone();
+                    let n = pkt.payload.len() as u64;
+                    if remote.send_packet(pkt).await.is_err() {
+                        break;
                     }
+                    tracked.upload_bytes.fetch_add(n, Ordering::Relaxed);
+                    stats.add_upload(n);
+                    idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
                 }
-                res = remote.recv_packet() => {
-                    match res {
-                        Ok(pkt) => {
+                down = remote.recv_packet() => {
+                    match down {
+                        Ok(mut pkt) => {
+                            if let Some(fip) = orig_fake_ip {
+                                pkt.src = Some(TargetAddr {
+                                    host: nebula_core::Host::Ip(fip),
+                                    port: orig_client_dst.port,
+                                });
+                            }
                             let n = pkt.payload.len() as u64;
                             if client.send_packet(pkt).await.is_err() {
                                 break;
                             }
-                            tracked.download_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                            tracked.download_bytes.fetch_add(n, Ordering::Relaxed);
                             stats.add_download(n);
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
                         }
-                        _ => break,
+                        Err(_) => break,
                     }
                 }
             }
         }
-
         let _ = remote.close().await;
-        Ok(())
-    }
+    });
+
+    let tx = ready_rx
+        .await
+        .map_err(|_| NebulaError::Closed("UDP relay task exited unexpectedly".into()))??;
+    Ok((tx, handle))
 }
 
 #[async_trait]
@@ -950,25 +1428,363 @@ impl ControlPlane for NebulaKernel {
         serde_json::to_value(&self.state().config).unwrap_or(serde_json::Value::Null)
     }
 
+    fn clash_configs_json(&self) -> serde_json::Value {
+        let state = self.state();
+        let cfg = &state.config;
+        let mut port = 0u16;
+        let mut socks_port = 0u16;
+        let mut mixed_port = 0u16;
+        let mut redir_port = 0u16;
+        let mut tproxy_port = 0u16;
+        let mut tun_json = serde_json::json!({ "enable": false });
+
+        for ib in &cfg.inbounds {
+            match &ib.kind {
+                InboundKind::Http { listen, .. } => port = listen.port(),
+                InboundKind::Socks5 { listen, .. } => socks_port = listen.port(),
+                InboundKind::Mixed { listen, .. } => mixed_port = listen.port(),
+                InboundKind::Redirect { listen } => redir_port = listen.port(),
+                InboundKind::Tproxy { listen, .. } => tproxy_port = listen.port(),
+                InboundKind::Tun {
+                    interface_name,
+                    ipv4_cidr,
+                    ipv6_cidr,
+                    mtu,
+                    auto_route,
+                    strict_route,
+                    stack,
+                    dns_hijack,
+                    auto_detect_interface,
+                    route_exclude_address,
+                } => {
+                    tun_json = serde_json::json!({
+                        "enable": true,
+                        "device": interface_name,
+                        "stack": stack,
+                        "dns-hijack": dns_hijack,
+                        "auto-route": auto_route,
+                        "auto-detect-interface": auto_detect_interface,
+                        "strict-route": strict_route,
+                        "mtu": mtu,
+                        "inet4-address": [ipv4_cidr.to_string()],
+                        "inet6-address": ipv6_cidr.map(|v| vec![v.to_string()]).unwrap_or_default(),
+                        "route-exclude-address": route_exclude_address.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mode = match state.router.mode() {
+            KernelMode::Rule => "rule",
+            KernelMode::Global => "global",
+            KernelMode::Direct => "direct",
+        };
+        let find_proc = match cfg.kernel.find_process_mode {
+            nebula_config::FindProcessMode::Always => "always",
+            nebula_config::FindProcessMode::Strict => "strict",
+            nebula_config::FindProcessMode::Off => "off",
+        };
+        serde_json::json!({
+            "port": port,
+            "socks-port": socks_port,
+            "redir-port": redir_port,
+            "tproxy-port": tproxy_port,
+            "mixed-port": mixed_port,
+            "allow-lan": cfg.kernel.allow_lan,
+            "bind-address": cfg.kernel.bind_address,
+            "mode": mode,
+            "log-level": cfg.logging.level,
+            "ipv6": cfg.kernel.ipv6,
+            "tcp-concurrent": cfg.kernel.tcp_concurrent,
+            "unified-delay": cfg.kernel.unified_delay,
+            "find-process-mode": find_proc,
+            "geodata-mode": cfg.kernel.geodata_mode,
+            "interface-name": cfg.kernel.interface_name.clone().unwrap_or_default(),
+            "routing-mark": cfg.kernel.routing_mark.unwrap_or(0),
+            "tun": tun_json,
+            "sniffer": {
+                "enable": cfg.sniffer.enabled,
+                "parse-pure-ip": cfg.sniffer.parse_pure_ip,
+                "override-destination": cfg.sniffer.override_destination,
+            },
+        })
+    }
+
     fn validate_config(&self, raw: &str, format: ConfigFormat) -> Result<Vec<String>> {
-        let (_cfg, report) = load_from_str(raw, format, |k| std::env::var(k).ok())?;
+        let home = self.shared.home_dir.read().clone();
+        let (_cfg, report) =
+            load_from_str_with_home(raw, format, home.as_deref(), |k| std::env::var(k).ok())?;
         Ok(report.warnings)
     }
 
     async fn reload_config(&self, raw: &str, format: ConfigFormat) -> Result<Vec<String>> {
-        let (cfg, _report) = load_from_str(raw, format, |k| std::env::var(k).ok())?;
+        let home = self.shared.home_dir.read().clone();
+        let (cfg, _report) =
+            load_from_str_with_home(raw, format, home.as_deref(), |k| std::env::var(k).ok())?;
         self.reload(cfg)
+    }
+
+    async fn patch_config(&self, patch: PatchConfigRequest) -> Result<()> {
+        let mut cfg = self.state().config.clone();
+        let mut need_reconcile = false;
+        let mut bind_changed = false;
+
+        if let Some(m) = patch.mode {
+            let mode = match m.to_ascii_lowercase().as_str() {
+                "global" => KernelMode::Global,
+                "direct" => KernelMode::Direct,
+                "rule" => KernelMode::Rule,
+                other => return Err(NebulaError::Validation(format!("unknown mode: {other}"))),
+            };
+            cfg.kernel.mode = mode;
+            self.set_mode(mode);
+        }
+        if let Some(v) = patch.allow_lan {
+            cfg.kernel.allow_lan = v;
+            bind_changed = true;
+            need_reconcile = true;
+        }
+        if let Some(b) = patch.bind_address {
+            cfg.kernel.bind_address = b;
+            bind_changed = true;
+            need_reconcile = true;
+        }
+        if let Some(lvl) = patch.log_level {
+            cfg.logging.level = lvl;
+        }
+        if let Some(v) = patch.ipv6 {
+            cfg.kernel.ipv6 = v;
+        }
+        if let Some(v) = patch.tcp_concurrent {
+            cfg.kernel.tcp_concurrent = v;
+        }
+        if let Some(v) = patch.unified_delay {
+            cfg.kernel.unified_delay = v;
+        }
+        if let Some(fpm) = patch.find_process_mode {
+            cfg.kernel.find_process_mode = match fpm.to_ascii_lowercase().as_str() {
+                "always" => nebula_config::FindProcessMode::Always,
+                "off" => nebula_config::FindProcessMode::Off,
+                _ => nebula_config::FindProcessMode::Strict,
+            };
+        }
+        if let Some(iface) = patch.interface_name {
+            cfg.kernel.interface_name = (!iface.is_empty()).then_some(iface);
+        }
+        if let Some(mark) = patch.routing_mark {
+            cfg.kernel.routing_mark = (mark > 0).then_some(mark);
+        }
+
+        let bind_ip: std::net::IpAddr = if !cfg.kernel.allow_lan {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else if cfg.kernel.bind_address.trim() == "*" || cfg.kernel.bind_address.trim().is_empty()
+        {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        } else {
+            cfg.kernel
+                .bind_address
+                .trim()
+                .parse()
+                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        };
+
+        if bind_changed {
+            for ib in &mut cfg.inbounds {
+                match &mut ib.kind {
+                    InboundKind::Http { listen, .. }
+                    | InboundKind::Socks5 { listen, .. }
+                    | InboundKind::Mixed { listen, .. }
+                    | InboundKind::Redirect { listen }
+                    | InboundKind::Tproxy { listen, .. } => {
+                        listen.set_ip(bind_ip);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut upsert_port = |kind_tag: &str, new_port: Option<u16>| {
+            let Some(p) = new_port else { return };
+            need_reconcile = true;
+            cfg.inbounds.retain(|ib| {
+                !matches!(
+                    (kind_tag, &ib.kind),
+                    ("http", InboundKind::Http { .. })
+                        | ("socks5", InboundKind::Socks5 { .. })
+                        | ("mixed", InboundKind::Mixed { .. })
+                        | ("redir", InboundKind::Redirect { .. })
+                        | ("tproxy", InboundKind::Tproxy { .. })
+                )
+            });
+            if p == 0 {
+                return;
+            }
+            let addr = SocketAddr::new(bind_ip, p);
+            let users = cfg.kernel.authentication.clone();
+            let kind = match kind_tag {
+                "http" => InboundKind::Http { listen: addr, users },
+                "socks5" => InboundKind::Socks5 {
+                    listen: addr,
+                    users,
+                    udp: true,
+                },
+                "mixed" => InboundKind::Mixed {
+                    listen: addr,
+                    users,
+                    udp: true,
+                },
+                "redir" => InboundKind::Redirect { listen: addr },
+                _ => InboundKind::Tproxy {
+                    listen: addr,
+                    udp: true,
+                },
+            };
+            cfg.inbounds.push(nebula_config::InboundConfig {
+                tag: format!("{kind_tag}-in"),
+                kind,
+            });
+        };
+        upsert_port("http", patch.port);
+        upsert_port("socks5", patch.socks_port);
+        upsert_port("mixed", patch.mixed_port);
+        upsert_port("redir", patch.redir_port);
+        upsert_port("tproxy", patch.tproxy_port);
+
+        if let Some(tun_val) = patch.tun
+            && let Some(obj) = tun_val.as_object()
+        {
+            need_reconcile = true;
+            let enable = obj
+                .get("enable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    cfg.inbounds
+                        .iter()
+                        .any(|ib| matches!(ib.kind, InboundKind::Tun { .. }))
+                });
+            cfg.inbounds
+                .retain(|ib| !matches!(ib.kind, InboundKind::Tun { .. }));
+            if enable {
+                let device = obj
+                    .get("device")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Mihomo")
+                    .to_string();
+                let stack = obj
+                    .get("stack")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("system")
+                    .to_string();
+                let mtu = obj
+                    .get("mtu")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1500)
+                    .clamp(576, 65535) as u16;
+                let auto_route = obj
+                    .get("auto-route")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let strict_route = obj
+                    .get("strict-route")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                cfg.inbounds.push(nebula_config::InboundConfig {
+                    tag: "tun-in".into(),
+                    kind: InboundKind::Tun {
+                        interface_name: device,
+                        ipv4_cidr: "198.18.0.1/30".parse().unwrap(),
+                        ipv6_cidr: None,
+                        mtu,
+                        auto_route,
+                        strict_route,
+                        stack,
+                        dns_hijack: vec!["any:53".into()],
+                        auto_detect_interface: true,
+                        route_exclude_address: Vec::new(),
+                    },
+                });
+            }
+        }
+
+        if let Some(sn_val) = patch.sniffer
+            && let Some(obj) = sn_val.as_object()
+            && let Some(en) = obj.get("enable").and_then(|v| v.as_bool())
+        {
+            cfg.sniffer.enabled = en;
+        }
+
+        if need_reconcile {
+            self.reload_and_reconcile(cfg).await?;
+        } else {
+            self.reload(cfg)?;
+        }
+        Ok(())
+    }
+
+    async fn reload_from_path_or_payload(
+        &self,
+        path: Option<&str>,
+        payload: Option<&str>,
+        force: bool,
+    ) -> Result<Vec<String>> {
+        let home = self.shared.home_dir.read().clone();
+        let (mut cfg, report) = if let Some(raw) = payload {
+            if !raw.trim().is_empty() {
+                load_from_str_with_home(raw, ConfigFormat::Yaml, home.as_deref(), |k| {
+                    std::env::var(k).ok()
+                })?
+            } else if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+                let pb = std::path::PathBuf::from(p);
+                let res = load_from_file_with_home(&pb, home.as_deref())?;
+                *self.shared.config_path.write() = Some(pb);
+                res
+            } else {
+                return Err(NebulaError::Config(
+                    "PUT /configs requires either 'path' or 'payload'".into(),
+                ));
+            }
+        } else if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+            let pb = std::path::PathBuf::from(p);
+            let res = load_from_file_with_home(&pb, home.as_deref())?;
+            *self.shared.config_path.write() = Some(pb);
+            res
+        } else if let Some(cur_path) = self.shared.config_path.read().clone() {
+            load_from_file_with_home(&cur_path, home.as_deref())?
+        } else {
+            return Err(NebulaError::Config(
+                "PUT /configs requires either 'path' or 'payload'".into(),
+            ));
+        };
+
+        if !force {
+            // Preserve active API endpoint settings unless force=true.
+            let prev_api = self.state().config.api.clone();
+            cfg.api = prev_api;
+        }
+        self.reload_and_reconcile(cfg).await?;
+        Ok(report.warnings)
     }
 
     fn list_outbounds(&self) -> Vec<OutboundInfo> {
         let state = self.state();
+        let hist_map = self.shared.delay_history.read();
         let mut list: Vec<OutboundInfo> = state
             .outbounds
             .values()
-            .map(|o| OutboundInfo {
-                tag: o.tag().to_string(),
-                kind: o.kind().to_string(),
-                supports_udp: o.supports_udp(),
+            .map(|o| {
+                let hist = hist_map.get(o.tag()).cloned().unwrap_or_default();
+                let alive = hist.last().is_none_or(|(_, d)| *d > 0);
+                OutboundInfo {
+                    tag: o.tag().to_string(),
+                    kind: o.kind().to_string(),
+                    supports_udp: o.supports_udp(),
+                    history: hist,
+                    alive,
+                    tfo: false,
+                    xudp: false,
+                    mptcp: false,
+                    smux: false,
+                }
             })
             .collect();
         list.sort_by(|a, b| a.tag.cmp(&b.tag));
@@ -976,15 +1792,25 @@ impl ControlPlane for NebulaKernel {
     }
 
     fn list_groups(&self) -> Vec<GroupInfo> {
+        let hist_map = self.shared.delay_history.read();
         self.state()
             .groups
             .iter()
-            .map(|g| GroupInfo {
-                tag: g.tag().to_string(),
-                group_type: g.group_type().to_string(),
-                members: g.members(),
-                selected: g.selected(),
-                delays: g.last_delays(),
+            .map(|g| {
+                let meta = g.group_meta();
+                GroupInfo {
+                    tag: g.tag().to_string(),
+                    group_type: g.group_type().to_string(),
+                    members: g.members(),
+                    selected: g.selected(),
+                    delays: g.last_delays(),
+                    supports_udp: g.supports_udp(),
+                    hidden: meta.hidden,
+                    icon: meta.icon,
+                    test_url: meta.test_url,
+                    fixed: g.fixed(),
+                    history: hist_map.get(g.tag()).cloned().unwrap_or_default(),
+                }
             })
             .collect()
     }
@@ -996,7 +1822,13 @@ impl ControlPlane for NebulaKernel {
             .iter()
             .find(|g| g.tag() == name)
             .ok_or_else(|| NebulaError::Validation(format!("group '{name}' not found")))?;
-        group.select(member)?;
+        let resolved_member = match member.to_ascii_uppercase().as_str() {
+            "DIRECT" | "COMPATIBLE" | "PASS" => "direct",
+            "REJECT" => "reject",
+            "REJECT-DROP" | "REJECT_DROP" => "reject_drop",
+            _ => member,
+        };
+        group.select(resolved_member)?;
         if let Some(sel_path) = &state.config.kernel.store_selected {
             let map = collect_selections(&state.groups);
             let _ = save_selections(sel_path, &map);
@@ -1004,9 +1836,19 @@ impl ControlPlane for NebulaKernel {
         self.shared.log_bus.publish(
             "INFO",
             "group",
-            format!("group '{name}' selected '{member}'"),
+            format!("group '{name}' selected '{resolved_member}'"),
         );
         Ok(())
+    }
+
+    fn unfix_group(&self, name: &str) -> Result<()> {
+        let state = self.state();
+        let group = state
+            .groups
+            .iter()
+            .find(|g| g.tag() == name)
+            .ok_or_else(|| NebulaError::Validation(format!("group '{name}' not found")))?;
+        group.unfix()
     }
 
     async fn test_group(
@@ -1022,9 +1864,19 @@ impl ControlPlane for NebulaKernel {
             .find(|g| g.tag() == name)
             .cloned()
             .ok_or_else(|| NebulaError::Validation(format!("group '{name}' not found")))?;
-        Ok(group
+        let results = group
             .test_all(url, Duration::from_millis(timeout_ms.max(100)))
-            .await)
+            .await;
+        let now = chrono::Utc::now();
+        let mut hist = self.shared.delay_history.write();
+        for (tag, delay) in &results {
+            let entry = hist.entry(tag.clone()).or_default();
+            entry.push((now, delay.unwrap_or(0)));
+            if entry.len() > 10 {
+                entry.remove(0);
+            }
+        }
+        Ok(results)
     }
 
     fn list_connections(&self) -> Vec<ConnectionSnapshot> {
@@ -1040,16 +1892,36 @@ impl ControlPlane for NebulaKernel {
     }
 
     fn list_rules(&self) -> Vec<RuleSummary> {
+        let cached_rs = self.shared.cached_rule_sets.read();
         self.state()
             .config
             .rules
             .iter()
             .enumerate()
-            .map(|(index, r)| RuleSummary {
-                index,
-                matcher: r.matcher.to_string(),
-                action: r.action.to_string(),
-                no_resolve: r.no_resolve,
+            .map(|(index, r)| {
+                let (rt, rp) = r.matcher.clash_type_and_payload();
+                let size = match &r.matcher {
+                    nebula_config::RuleMatcher::RuleSet(tag) => cached_rs
+                        .get(tag)
+                        .map(|rs| rs.rule_count as i64)
+                        .unwrap_or(-1),
+                    _ => -1,
+                };
+                RuleSummary {
+                    index,
+                    matcher: r.matcher.to_string(),
+                    rule_type: rt.to_string(),
+                    payload: rp,
+                    action: match &r.action {
+                        RuleAction::Direct => "DIRECT".into(),
+                        RuleAction::Reject => "REJECT".into(),
+                        RuleAction::RejectDrop => "REJECT-DROP".into(),
+                        RuleAction::Pass => "PASS".into(),
+                        other => other.to_string(),
+                    },
+                    no_resolve: r.no_resolve,
+                    size,
+                }
             })
             .collect()
     }
@@ -1069,6 +1941,35 @@ impl ControlPlane for NebulaKernel {
         };
         let ips = state.dns.resolve_ips(name, strategy).await?;
         Ok(ips.into_iter().map(|ip| ip.to_string()).collect())
+    }
+
+    async fn clash_dns_query(&self, name: &str, rtype: &str) -> Result<serde_json::Value> {
+        let answers = self.dns_query(name, rtype).await?;
+        let rr_type = match rtype.to_ascii_uppercase().as_str() {
+            "AAAA" => 28u16,
+            _ => 1u16,
+        };
+        let ans_json: Vec<serde_json::Value> = answers
+            .into_iter()
+            .map(|ip| {
+                serde_json::json!({
+                    "name": format!("{}.", name.trim_end_matches('.')),
+                    "type": rr_type,
+                    "TTL": 60,
+                    "data": ip,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "Status": 0,
+            "TC": false,
+            "RD": true,
+            "RA": true,
+            "AD": false,
+            "CD": false,
+            "Question": [{ "name": name, "type": rr_type }],
+            "Answer": ans_json,
+        }))
     }
 
     fn dns_flush(&self) {
@@ -1097,40 +1998,76 @@ impl ControlPlane for NebulaKernel {
         timeout_ms: u64,
     ) -> Result<Option<u64>> {
         let state = self.state();
+        let lookup = match tag.to_ascii_uppercase().as_str() {
+            "DIRECT" | "COMPATIBLE" | "PASS" => "direct",
+            "REJECT" => "reject",
+            "REJECT-DROP" | "REJECT_DROP" => "reject_drop",
+            _ => tag,
+        };
         let ob = state
             .outbounds
-            .get(tag)
+            .get(lookup)
             .cloned()
             .ok_or_else(|| NebulaError::Validation(format!("outbound '{tag}' not found")))?;
         let target_url = url.unwrap_or("https://www.gstatic.com/generate_204");
-        Ok(
+        let res =
             probe_outbound_http_delay(&ob, target_url, Duration::from_millis(timeout_ms.max(100)))
-                .await,
-        )
+                .await;
+        let now = chrono::Utc::now();
+        let mut hist = self.shared.delay_history.write();
+        let entry = hist.entry(tag.to_string()).or_default();
+        entry.push((now, res.unwrap_or(0)));
+        if entry.len() > 10 {
+            entry.remove(0);
+        }
+        Ok(res)
     }
 
     fn list_providers(&self) -> Vec<ProviderInfo> {
         let cfg = &self.state().config;
         let stats = self.shared.provider_stats.read();
+        let p_proxies = self.shared.provider_proxies.read();
         let mut out = Vec::new();
         for p in &cfg.providers.proxies {
             let (count, ts) = stats.get(&p.tag).copied().unwrap_or((0, 0));
+            let (proxies, sub_info) = p_proxies
+                .get(&p.tag)
+                .cloned()
+                .unwrap_or_else(|| (Vec::new(), None));
             out.push(ProviderInfo {
                 tag: p.tag.clone(),
                 kind: "proxy".into(),
                 source: p.source.clone(),
                 count,
                 last_updated_unix: (ts > 0).then_some(ts),
+                behavior: None,
+                format: Some("yaml".into()),
+                proxies,
+                subscription_info: sub_info,
             });
         }
         for p in &cfg.providers.rules {
             let (count, ts) = stats.get(&p.tag).copied().unwrap_or((0, 0));
+            let behavior = match p.behavior {
+                RuleSetBehavior::Domain => "domain",
+                RuleSetBehavior::IpCidr => "ipcidr",
+                RuleSetBehavior::Mixed => "classical",
+            };
+            let format = match p.format {
+                RuleSetFormat::Nrs => "nrs",
+                RuleSetFormat::Text => "text",
+                RuleSetFormat::Yaml => "yaml",
+            };
             out.push(ProviderInfo {
                 tag: p.tag.clone(),
                 kind: "rule".into(),
                 source: p.source.clone(),
                 count,
                 last_updated_unix: (ts > 0).then_some(ts),
+                behavior: Some(behavior.into()),
+                format: Some(format.into()),
+                proxies: Vec::new(),
+                subscription_info: None,
             });
         }
         out
@@ -1157,17 +2094,48 @@ impl ControlPlane for NebulaKernel {
         let mut provider_members: HashMap<String, Vec<String>> = HashMap::new();
         let mut proxy_loaded = 0usize;
         for prov in &cur_cfg.providers.proxies {
-            match load_proxy_provider(prov).await {
-                Ok(list) => {
-                    let tags: Vec<String> = list.iter().map(|o| o.tag.clone()).collect();
+            match load_proxy_provider_with_meta(prov).await {
+                Ok((list, sub_info)) => {
+                    let filter_re = prov.filter.as_deref().and_then(|p| Regex::new(p).ok());
+                    let excl_re = prov.exclude_filter.as_deref().and_then(|p| Regex::new(p).ok());
+                    let filtered: Vec<OutboundConfig> = list
+                        .into_iter()
+                        .filter(|o| {
+                            filter_re.as_ref().is_none_or(|re| re.is_match(&o.tag))
+                                && excl_re.as_ref().is_none_or(|re| !re.is_match(&o.tag))
+                        })
+                        .collect();
+                    let tags: Vec<String> = filtered.iter().map(|o| o.tag.clone()).collect();
+                    let infos: Vec<OutboundInfo> = filtered
+                        .iter()
+                        .map(|o| OutboundInfo {
+                            tag: o.tag.clone(),
+                            kind: outbound_kind_str(&o.kind).to_string(),
+                            supports_udp: o.common.udp,
+                            history: Vec::new(),
+                            alive: true,
+                            tfo: false,
+                            xudp: false,
+                            mptcp: false,
+                            smux: o.common.mux.as_ref().is_some_and(|m| m.enabled),
+                        })
+                        .collect();
                     let cnt = tags.len();
                     proxy_loaded += cnt;
                     self.shared
                         .provider_stats
                         .write()
                         .insert(prov.tag.clone(), (cnt, now_unix));
+                    self.shared
+                        .provider_proxies
+                        .write()
+                        .insert(prov.tag.clone(), (infos, sub_info));
+                    self.shared
+                        .cached_provider_outbounds
+                        .write()
+                        .insert(prov.tag.clone(), filtered.clone());
                     provider_members.insert(prov.tag.clone(), tags);
-                    extra_outbounds.extend(list);
+                    extra_outbounds.extend(filtered);
                 }
                 Err(e) => {
                     self.shared.log_bus.publish(
@@ -1182,10 +2150,12 @@ impl ControlPlane for NebulaKernel {
         let mut groups_cfg = cur_cfg.groups.clone();
         for g in &mut groups_cfg {
             let filter = g.filter_regex.as_deref().and_then(|p| Regex::new(p).ok());
+            let excl = g.exclude_filter.as_deref().and_then(|p| Regex::new(p).ok());
             for ptag in &g.providers {
                 if let Some(names) = provider_members.get(ptag) {
                     for name in names {
-                        let keep = filter.as_ref().is_none_or(|re| re.is_match(name));
+                        let keep = filter.as_ref().is_none_or(|re| re.is_match(name))
+                            && excl.as_ref().is_none_or(|re| !re.is_match(name));
                         if keep && !g.members.contains(name) {
                             g.members.push(name.clone());
                         }
@@ -1199,11 +2169,17 @@ impl ControlPlane for NebulaKernel {
         for prov in &cur_cfg.providers.rules {
             match load_rule_provider(prov).await {
                 Ok(compiled) => {
-                    rule_sets.insert(prov.tag.clone(), Arc::new(compiled));
+                    let count = compiled.rule_count;
+                    let arc_rs = Arc::new(compiled);
+                    rule_sets.insert(prov.tag.clone(), Arc::clone(&arc_rs));
+                    self.shared
+                        .cached_rule_sets
+                        .write()
+                        .insert(prov.tag.clone(), arc_rs);
                     self.shared
                         .provider_stats
                         .write()
-                        .insert(prov.tag.clone(), (1, now_unix));
+                        .insert(prov.tag.clone(), (count, now_unix));
                     rules_loaded += 1;
                 }
                 Err(e) => {
@@ -1286,6 +2262,125 @@ impl ControlPlane for NebulaKernel {
         }))
     }
 
+    async fn refresh_proxy_provider(&self, name: &str) -> Result<()> {
+        let cfg = self.state().config.clone();
+        let prov = cfg
+            .providers
+            .proxies
+            .iter()
+            .find(|p| p.tag == name)
+            .cloned()
+            .ok_or_else(|| NebulaError::Validation(format!("proxy provider '{name}' not found")))?;
+        let (list, sub_info) = load_proxy_provider_with_meta(&prov).await?;
+        let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
+        let filter_re = prov.filter.as_deref().and_then(|p| Regex::new(p).ok());
+        let excl_re = prov.exclude_filter.as_deref().and_then(|p| Regex::new(p).ok());
+        let filtered: Vec<OutboundConfig> = list
+            .into_iter()
+            .filter(|o| {
+                filter_re.as_ref().is_none_or(|re| re.is_match(&o.tag))
+                    && excl_re.as_ref().is_none_or(|re| !re.is_match(&o.tag))
+            })
+            .collect();
+        let infos: Vec<OutboundInfo> = filtered
+            .iter()
+            .map(|o| OutboundInfo {
+                tag: o.tag.clone(),
+                kind: outbound_kind_str(&o.kind).to_string(),
+                supports_udp: o.common.udp,
+                history: Vec::new(),
+                alive: true,
+                tfo: false,
+                xudp: false,
+                mptcp: false,
+                smux: o.common.mux.as_ref().is_some_and(|m| m.enabled),
+            })
+            .collect();
+        let cnt = infos.len();
+        self.shared
+            .provider_stats
+            .write()
+            .insert(prov.tag.clone(), (cnt, now_unix));
+        self.shared
+            .provider_proxies
+            .write()
+            .insert(prov.tag.clone(), (infos, sub_info));
+        self.shared
+            .cached_provider_outbounds
+            .write()
+            .insert(prov.tag.clone(), filtered);
+        let _ = self.reload(cfg)?;
+        Ok(())
+    }
+
+    async fn refresh_rule_provider(&self, name: &str) -> Result<()> {
+        let cfg = self.state().config.clone();
+        let prov = cfg
+            .providers
+            .rules
+            .iter()
+            .find(|p| p.tag == name)
+            .cloned()
+            .ok_or_else(|| NebulaError::Validation(format!("rule provider '{name}' not found")))?;
+        let compiled = load_rule_provider(&prov).await?;
+        let count = compiled.rule_count;
+        let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
+        self.shared
+            .cached_rule_sets
+            .write()
+            .insert(prov.tag.clone(), Arc::new(compiled));
+        self.shared
+            .provider_stats
+            .write()
+            .insert(prov.tag.clone(), (count, now_unix));
+        let _ = self.reload(cfg)?;
+        Ok(())
+    }
+
+    async fn healthcheck_proxy_provider(
+        &self,
+        name: &str,
+        url: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<()> {
+        let tags: Vec<String> = self
+            .shared
+            .provider_proxies
+            .read()
+            .get(name)
+            .map(|(list, _)| list.iter().map(|o| o.tag.clone()).collect())
+            .ok_or_else(|| NebulaError::Validation(format!("proxy provider '{name}' not found")))?;
+        let wait = Duration::from_millis(timeout_ms.max(100));
+        let target_url = url.unwrap_or("https://www.gstatic.com/generate_204");
+        let state = self.state();
+        let now = chrono::Utc::now();
+        for tag in tags {
+            if let Some(ob) = state.outbounds.get(&tag) {
+                let d = probe_outbound_http_delay(ob, target_url, wait).await;
+                let mut hist = self.shared.delay_history.write();
+                let entry = hist.entry(tag).or_default();
+                entry.push((now, d.unwrap_or(0)));
+                if entry.len() > 10 {
+                    entry.remove(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn restart(&self) -> Result<()> {
+        self.shared.tracker.close_all();
+        let cur_path = self.shared.config_path.read().clone();
+        let home = self.shared.home_dir.read().clone();
+        let cfg = if let Some(p) = cur_path {
+            load_from_file_with_home(&p, home.as_deref())?.0
+        } else {
+            self.state().config.clone()
+        };
+        self.reload_and_reconcile(cfg).await?;
+        Ok(())
+    }
+
     async fn update_geodata(&self) -> Result<serde_json::Value> {
         let start_gen = self.shared.generation.load(Ordering::Acquire);
         let prev = self.state();
@@ -1315,6 +2410,28 @@ impl ControlPlane for NebulaKernel {
 
     fn subscribe_logs(&self) -> broadcast::Receiver<LogEntry> {
         self.shared.log_bus.subscribe()
+    }
+}
+
+fn outbound_kind_str(kind: &nebula_config::OutboundKind) -> &'static str {
+    match kind {
+        nebula_config::OutboundKind::Direct => "direct",
+        nebula_config::OutboundKind::Reject => "reject",
+        nebula_config::OutboundKind::RejectDrop => "reject_drop",
+        nebula_config::OutboundKind::Dns => "dns",
+        nebula_config::OutboundKind::Socks5 { .. } => "socks5",
+        nebula_config::OutboundKind::Http { .. } => "http",
+        nebula_config::OutboundKind::Shadowsocks { .. } => "shadowsocks",
+        nebula_config::OutboundKind::Trojan { .. } => "trojan",
+        nebula_config::OutboundKind::Vmess { .. } => "vmess",
+        nebula_config::OutboundKind::Vless { .. } => "vless",
+        nebula_config::OutboundKind::Hysteria2 { .. } => "hysteria2",
+        nebula_config::OutboundKind::Tuic { .. } => "tuic",
+        nebula_config::OutboundKind::WireGuard { .. } => "wireguard",
+        nebula_config::OutboundKind::Ssh { .. } => "ssh",
+        nebula_config::OutboundKind::AnyTls { .. } => "anytls",
+        nebula_config::OutboundKind::Snell { .. } => "snell",
+        nebula_config::OutboundKind::Mieru { .. } => "mieru",
     }
 }
 
@@ -1439,7 +2556,7 @@ tag = "grp"
 type = "selector"
 members = ["direct"]
 "#;
-        let (cfg, _) = load_from_str(raw, ConfigFormat::Toml, |_| None).unwrap();
+        let (cfg, _) = load_from_str_with_home(raw, ConfigFormat::Toml, None, |_| None).unwrap();
         let mut refs = Vec::new();
         for _ in 0..10 {
             let s = Arc::new(RuntimeState::build(cfg.clone()).unwrap());
@@ -1583,6 +2700,9 @@ members = ["direct"]
                 "/nonexistent/nebula-missing-ruleset.txt",
             )),
             interval_secs: 3600,
+            filter: None,
+            exclude_filter: None,
+            insecure_tls: false,
         });
         cfg.rules.push(nebula_config::RuleConfig {
             matcher: nebula_config::RuleMatcher::DomainRegex("[broken".into()),

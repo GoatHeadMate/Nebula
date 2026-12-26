@@ -17,7 +17,22 @@ use nebula_core::{
 };
 use parking_lot::RwLock;
 
-pub use probe::probe_outbound_http_delay;
+pub use probe::{probe_outbound_http_delay, probe_outbound_http_delay_with_status};
+
+/// Optional dashboard/probing metadata attached to every proxy group.
+#[derive(Debug, Clone, Default)]
+pub struct GroupMeta {
+    /// Hide group in Clash UI dashboards.
+    pub hidden: bool,
+    /// Optional icon URL.
+    pub icon: Option<String>,
+    /// Optional health-check test URL.
+    pub test_url: Option<String>,
+    /// Optional Clash `expected-status` expression (e.g. `"204"`).
+    pub expected_status: Option<String>,
+    /// Disable UDP relay through this group.
+    pub disable_udp: bool,
+}
 
 /// Extended outbound trait implemented by all proxy groups.
 #[async_trait]
@@ -28,8 +43,20 @@ pub trait ProxyGroup: Outbound + Send + Sync {
     fn members(&self) -> Vec<String>;
     /// Currently selected active member tag, if any.
     fn selected(&self) -> Option<String>;
-    /// Manually selects a member (supported by `SelectorGroup`).
+    /// Manually selects a member (selector) or pins a `fixed` override (url_test / fallback).
     fn select(&self, member: &str) -> Result<()>;
+    /// Clears any manual `fixed` override on automatic groups (`DELETE /proxies/{name}`).
+    fn unfix(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Returns the currently pinned `fixed` member, if any.
+    fn fixed(&self) -> Option<String> {
+        None
+    }
+    /// Returns optional Clash UI / probing metadata.
+    fn group_meta(&self) -> GroupMeta {
+        GroupMeta::default()
+    }
     /// Concurrently health-checks all members and updates cached latency state.
     async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>>;
     /// Returns the most recently observed per-member latency measurements.
@@ -55,6 +82,7 @@ pub struct SelectorGroup {
     members: Vec<MemberEntry>,
     selected: RwLock<String>,
     delays: RwLock<HashMap<String, Option<u64>>>,
+    meta: RwLock<GroupMeta>,
 }
 
 impl SelectorGroup {
@@ -77,7 +105,13 @@ impl SelectorGroup {
             members: entries,
             selected: RwLock::new(initial),
             delays: RwLock::new(HashMap::new()),
+            meta: RwLock::new(GroupMeta::default()),
         }
+    }
+
+    /// Sets dashboard/probing metadata for this group.
+    pub fn set_meta(&self, meta: GroupMeta) {
+        *self.meta.write() = meta;
     }
 
     fn current_outbound(&self) -> Result<Arc<dyn Outbound>> {
@@ -104,7 +138,7 @@ impl Outbound for SelectorGroup {
     }
 
     fn supports_udp(&self) -> bool {
-        self.current_outbound().is_ok_and(|o| o.supports_udp())
+        !self.meta.read().disable_udp && self.current_outbound().is_ok_and(|o| o.supports_udp())
     }
 
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
@@ -146,9 +180,22 @@ impl ProxyGroup for SelectorGroup {
         Ok(())
     }
 
+    fn group_meta(&self) -> GroupMeta {
+        self.meta.read().clone()
+    }
+
     async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>> {
-        let target_url = url.unwrap_or("https://www.gstatic.com/generate_204");
-        let results = run_member_probes(&self.members, target_url, timeout).await;
+        let meta = self.meta.read().clone();
+        let target_url = url
+            .or(meta.test_url.as_deref())
+            .unwrap_or("https://www.gstatic.com/generate_204");
+        let results = run_member_probes(
+            &self.members,
+            target_url,
+            timeout,
+            meta.expected_status.as_deref(),
+        )
+        .await;
         *self.delays.write() = results.clone();
         results
     }
@@ -175,7 +222,9 @@ pub struct UrlTestGroup {
     interval_secs: u64,
     tolerance_ms: u64,
     selected: RwLock<String>,
+    fixed: RwLock<Option<String>>,
     delays: RwLock<HashMap<String, Option<u64>>>,
+    meta: RwLock<GroupMeta>,
 }
 
 impl UrlTestGroup {
@@ -209,12 +258,23 @@ impl UrlTestGroup {
             interval_secs,
             tolerance_ms,
             selected: RwLock::new(initial),
+            fixed: RwLock::new(None),
             delays: RwLock::new(HashMap::new()),
+            meta: RwLock::new(GroupMeta::default()),
         }
     }
 
+    /// Sets dashboard/probing metadata for this group.
+    pub fn set_meta(&self, meta: GroupMeta) {
+        *self.meta.write() = meta;
+    }
+
     fn current_outbound(&self) -> Result<Arc<dyn Outbound>> {
-        let active = self.selected.read().clone();
+        let active = self
+            .fixed
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.selected.read().clone());
         self.members
             .iter()
             .find(|m| m.tag == active)
@@ -263,7 +323,7 @@ impl Outbound for UrlTestGroup {
     }
 
     fn supports_udp(&self) -> bool {
-        self.current_outbound().is_ok_and(|o| o.supports_udp())
+        !self.meta.read().disable_udp && self.current_outbound().is_ok_and(|o| o.supports_udp())
     }
 
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
@@ -290,18 +350,50 @@ impl ProxyGroup for UrlTestGroup {
     }
 
     fn selected(&self) -> Option<String> {
+        if let Some(f) = self.fixed.read().clone() {
+            return Some(f);
+        }
         let s = self.selected.read().clone();
         (!s.is_empty()).then_some(s)
     }
 
-    fn select(&self, _member: &str) -> Result<()> {
-        Err(NebulaError::Unsupported(
-            "url_test group is managed automatically".into(),
-        ))
+    fn select(&self, member: &str) -> Result<()> {
+        if !self.members.iter().any(|m| m.tag == member) {
+            return Err(NebulaError::Validation(format!(
+                "group '{}' does not contain member '{member}'",
+                self.tag
+            )));
+        }
+        *self.fixed.write() = Some(member.to_string());
+        Ok(())
+    }
+
+    fn unfix(&self) -> Result<()> {
+        *self.fixed.write() = None;
+        Ok(())
+    }
+
+    fn fixed(&self) -> Option<String> {
+        self.fixed.read().clone()
+    }
+
+    fn group_meta(&self) -> GroupMeta {
+        let mut m = self.meta.read().clone();
+        if m.test_url.is_none() {
+            m.test_url = Some(self.url.clone());
+        }
+        m
     }
 
     async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>> {
-        let results = run_member_probes(&self.members, url.unwrap_or(&self.url), timeout).await;
+        let meta = self.meta.read().clone();
+        let results = run_member_probes(
+            &self.members,
+            url.unwrap_or(&self.url),
+            timeout,
+            meta.expected_status.as_deref(),
+        )
+        .await;
         self.apply_delays(results.clone());
         results
     }
@@ -331,7 +423,9 @@ pub struct FallbackGroup {
     url: String,
     interval_secs: u64,
     selected: RwLock<String>,
+    fixed: RwLock<Option<String>>,
     delays: RwLock<HashMap<String, Option<u64>>>,
+    meta: RwLock<GroupMeta>,
 }
 
 impl FallbackGroup {
@@ -358,8 +452,15 @@ impl FallbackGroup {
             url,
             interval_secs,
             selected: RwLock::new(initial),
+            fixed: RwLock::new(None),
             delays: RwLock::new(HashMap::new()),
+            meta: RwLock::new(GroupMeta::default()),
         }
+    }
+
+    /// Sets dashboard/probing metadata for this group.
+    pub fn set_meta(&self, meta: GroupMeta) {
+        *self.meta.write() = meta;
     }
 
     /// Updates health state and picks the first healthy member.
@@ -374,7 +475,11 @@ impl FallbackGroup {
     }
 
     fn current_outbound(&self) -> Result<Arc<dyn Outbound>> {
-        let active = self.selected.read().clone();
+        let active = self
+            .fixed
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.selected.read().clone());
         self.members
             .iter()
             .find(|m| m.tag == active)
@@ -397,7 +502,7 @@ impl Outbound for FallbackGroup {
     }
 
     fn supports_udp(&self) -> bool {
-        self.current_outbound().is_ok_and(|o| o.supports_udp())
+        !self.meta.read().disable_udp && self.current_outbound().is_ok_and(|o| o.supports_udp())
     }
 
     async fn dial_tcp(&self, dst: &TargetAddr, meta: &SessionMetadata) -> Result<ProxyStream> {
@@ -424,18 +529,50 @@ impl ProxyGroup for FallbackGroup {
     }
 
     fn selected(&self) -> Option<String> {
+        if let Some(f) = self.fixed.read().clone() {
+            return Some(f);
+        }
         let s = self.selected.read().clone();
         (!s.is_empty()).then_some(s)
     }
 
-    fn select(&self, _member: &str) -> Result<()> {
-        Err(NebulaError::Unsupported(
-            "fallback group is managed automatically".into(),
-        ))
+    fn select(&self, member: &str) -> Result<()> {
+        if !self.members.iter().any(|m| m.tag == member) {
+            return Err(NebulaError::Validation(format!(
+                "group '{}' does not contain member '{member}'",
+                self.tag
+            )));
+        }
+        *self.fixed.write() = Some(member.to_string());
+        Ok(())
+    }
+
+    fn unfix(&self) -> Result<()> {
+        *self.fixed.write() = None;
+        Ok(())
+    }
+
+    fn fixed(&self) -> Option<String> {
+        self.fixed.read().clone()
+    }
+
+    fn group_meta(&self) -> GroupMeta {
+        let mut m = self.meta.read().clone();
+        if m.test_url.is_none() {
+            m.test_url = Some(self.url.clone());
+        }
+        m
     }
 
     async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>> {
-        let results = run_member_probes(&self.members, url.unwrap_or(&self.url), timeout).await;
+        let meta = self.meta.read().clone();
+        let results = run_member_probes(
+            &self.members,
+            url.unwrap_or(&self.url),
+            timeout,
+            meta.expected_status.as_deref(),
+        )
+        .await;
         self.apply_delays(results.clone());
         results
     }
@@ -591,7 +728,7 @@ impl ProxyGroup for LoadBalanceGroup {
     }
 
     async fn test_all(&self, url: Option<&str>, timeout: Duration) -> HashMap<String, Option<u64>> {
-        let results = run_member_probes(&self.members, url.unwrap_or(&self.url), timeout).await;
+        let results = run_member_probes(&self.members, url.unwrap_or(&self.url), timeout, None).await;
         *self.delays.write() = results.clone();
         results
     }
@@ -635,13 +772,21 @@ async fn run_member_probes(
     members: &[MemberEntry],
     url: &str,
     timeout: Duration,
+    expected_status: Option<&str>,
 ) -> HashMap<String, Option<u64>> {
     let futs = members.iter().map(|m| {
         let tag = m.tag.clone();
         let ob = Arc::clone(&m.outbound);
         let url_owned = url.to_string();
+        let exp_owned = expected_status.map(ToString::to_string);
         async move {
-            let delay = probe_outbound_http_delay(&ob, &url_owned, timeout).await;
+            let delay = probe::probe_outbound_http_delay_with_status(
+                &ob,
+                &url_owned,
+                timeout,
+                exp_owned.as_deref(),
+            )
+            .await;
             (tag, delay)
         }
     });
@@ -707,29 +852,44 @@ fn build_group_one(
         members.push((member_tag.clone(), member_ob));
     }
 
+    let meta = GroupMeta {
+        hidden: cfg.hidden,
+        icon: cfg.icon.clone(),
+        test_url: None,
+        expected_status: cfg.expected_status.clone(),
+        disable_udp: cfg.disable_udp,
+    };
     let group: Arc<dyn ProxyGroup> = match &cfg.kind {
-        GroupKind::Selector { default } => Arc::new(SelectorGroup::new(
-            cfg.tag.clone(),
-            members,
-            default.clone(),
-        )),
+        GroupKind::Selector { default } => {
+            let g = SelectorGroup::new(cfg.tag.clone(), members, default.clone());
+            g.set_meta(meta);
+            Arc::new(g)
+        }
         GroupKind::UrlTest {
             url,
             interval_secs,
             tolerance_ms,
-        } => Arc::new(UrlTestGroup::with_interval(
-            cfg.tag.clone(),
-            members,
-            url.clone(),
-            *interval_secs,
-            *tolerance_ms,
-        )),
-        GroupKind::Fallback { url, interval_secs } => Arc::new(FallbackGroup::with_interval(
-            cfg.tag.clone(),
-            members,
-            url.clone(),
-            *interval_secs,
-        )),
+        } => {
+            let g = UrlTestGroup::with_interval(
+                cfg.tag.clone(),
+                members,
+                url.clone(),
+                *interval_secs,
+                *tolerance_ms,
+            );
+            g.set_meta(meta);
+            Arc::new(g)
+        }
+        GroupKind::Fallback { url, interval_secs } => {
+            let g = FallbackGroup::with_interval(
+                cfg.tag.clone(),
+                members,
+                url.clone(),
+                *interval_secs,
+            );
+            g.set_meta(meta);
+            Arc::new(g)
+        }
         GroupKind::LoadBalance {
             strategy,
             url,

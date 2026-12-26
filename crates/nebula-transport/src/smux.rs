@@ -220,6 +220,7 @@ impl SmuxSession {
                                         let mut p = [0u8; 8];
                                         p[0..4].copy_from_slice(&entry.consumed.to_le_bytes());
                                         p[4..8].copy_from_slice(&DEFAULT_RECV_WINDOW.to_le_bytes());
+                                        entry.consumed = 0;
                                         send_upd = Some(p);
                                     }
                                 }
@@ -435,19 +436,39 @@ impl AsyncWrite for SmuxStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.closed {
-            self.closed = true;
-            // Keep `self.sid` registered in `self.streams` for half-close semantics
-            // so the read half can finish draining incoming data until remote CMD_FIN or Drop.
-            let _ = self.write_tx.try_send(SmuxFrame {
-                ver: self.ver,
-                cmd: CMD_FIN,
-                sid: self.sid,
-                payload: Bytes::new(),
-            });
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.closed {
+            return Poll::Ready(Ok(()));
         }
-        Poll::Ready(Ok(()))
+        let fin = SmuxFrame {
+            ver: this.ver,
+            cmd: CMD_FIN,
+            sid: this.sid,
+            payload: Bytes::new(),
+        };
+        if let Ok(permit) = this.write_tx.clone().try_reserve_owned() {
+            this.closed = true;
+            permit.send(fin);
+            return Poll::Ready(Ok(()));
+        }
+        let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
+        let tx_clone = this.write_tx.clone();
+        let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                *guard = None;
+                this.closed = true;
+                permit.send(fin);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_)) => {
+                *guard = None;
+                this.closed = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

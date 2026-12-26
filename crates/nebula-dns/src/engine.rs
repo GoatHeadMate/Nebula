@@ -589,10 +589,13 @@ impl NebulaDnsResolver {
 #[async_trait]
 impl DnsResolver for NebulaDnsResolver {
     async fn resolve_ips(&self, host: &str, strategy: ResolveStrategy) -> Result<Vec<IpAddr>> {
-        let effective = match strategy {
+        let mut effective = match strategy {
             ResolveStrategy::PreferIpv4 => self.strategy,
             other => other,
         };
+        if !self.ipv6_enabled {
+            effective = ResolveStrategy::Ipv4Only;
+        }
         let norm = normalize_domain_cow(host);
         let norm_ref = norm.as_ref();
         if let Ok(ip) = norm_ref.parse::<IpAddr>() {
@@ -662,6 +665,9 @@ impl DnsResolver for NebulaDnsResolver {
     }
 
     async fn resolve_v6(&self, host: &str) -> Result<Vec<Ipv6Addr>> {
+        if !self.ipv6_enabled {
+            return Ok(Vec::new());
+        }
         let (ips, _) = self.resolve_with_ttl_inner(host, RecordType::AAAA).await?;
         Ok(ips
             .iter()

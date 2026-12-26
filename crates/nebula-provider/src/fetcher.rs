@@ -28,6 +28,8 @@ pub struct FetchedContent {
     pub bytes: Vec<u8>,
     /// ETag returned by remote server, if any.
     pub etag: Option<String>,
+    /// Parsed `subscription-userinfo` HTTP header, if present.
+    pub subscription_info: Option<serde_json::Value>,
     /// Whether bytes came from cache due to `304 Not Modified`.
     pub not_modified: bool,
 }
@@ -46,19 +48,29 @@ pub async fn fetch_source(
         return Ok(FetchedContent {
             bytes,
             etag: None,
+            subscription_info: None,
             not_modified: false,
         });
     }
 
-    match timeout(wait, http_get(source, etag, insecure_tls)).await {
-        Ok(Ok((StatusCode::NOT_MODIFIED, _, _))) => {
+    let sidecar_etag = etag.map(String::from).or_else(|| {
+        cache_path
+            .map(etag_sidecar_path)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    match timeout(wait, http_get_with_meta(source, sidecar_etag.as_deref(), insecure_tls)).await {
+        Ok(Ok((StatusCode::NOT_MODIFIED, _, _, sub_info))) => {
             if let Some(cp) = cache_path
                 && cp.exists()
             {
                 let bytes = std::fs::read(cp)?;
                 return Ok(FetchedContent {
                     bytes,
-                    etag: etag.map(String::from),
+                    etag: sidecar_etag,
+                    subscription_info: sub_info,
                     not_modified: true,
                 });
             }
@@ -66,17 +78,21 @@ pub async fn fetch_source(
                 "304 Not Modified for '{source}' without cache"
             )))
         }
-        Ok(Ok((status, new_etag, body))) if status.is_success() => {
+        Ok(Ok((status, new_etag, body, sub_info))) if status.is_success() => {
             if let Some(cp) = cache_path {
                 atomic_write(cp, &body)?;
+                if let Some(ref tag) = new_etag {
+                    let _ = atomic_write(&etag_sidecar_path(cp), tag.as_bytes());
+                }
             }
             Ok(FetchedContent {
                 bytes: body,
                 etag: new_etag,
+                subscription_info: sub_info,
                 not_modified: false,
             })
         }
-        Ok(Ok((status, _, _))) => fallback_from_cache(
+        Ok(Ok((status, _, _, _))) => fallback_from_cache(
             cache_path,
             NebulaError::Config(format!("provider HTTP {status} for '{source}'")),
         ),
@@ -88,6 +104,32 @@ pub async fn fetch_source(
     }
 }
 
+fn etag_sidecar_path(cache_path: &Path) -> std::path::PathBuf {
+    let mut os = cache_path.as_os_str().to_os_string();
+    os.push(".etag");
+    std::path::PathBuf::from(os)
+}
+
+fn parse_subscription_userinfo(raw: &str) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for pair in raw.split(';') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let key = k.trim();
+            if let Ok(num) = v.trim().parse::<u64>() {
+                let camel = match key {
+                    "upload" => "Upload",
+                    "download" => "Download",
+                    "total" => "Total",
+                    "expire" => "Expire",
+                    other => other,
+                };
+                map.insert(camel.to_string(), serde_json::json!(num));
+            }
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
 fn fallback_from_cache(cache_path: Option<&Path>, err: NebulaError) -> Result<FetchedContent> {
     if let Some(cp) = cache_path
         && cp.exists()
@@ -96,6 +138,7 @@ fn fallback_from_cache(cache_path: Option<&Path>, err: NebulaError) -> Result<Fe
         return Ok(FetchedContent {
             bytes,
             etag: None,
+            subscription_info: None,
             not_modified: true,
         });
     }
@@ -155,6 +198,15 @@ async fn http_get(
     etag: Option<&str>,
     insecure_tls: bool,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
+    let (status, etag, body, _) = http_get_with_meta(url, etag, insecure_tls).await?;
+    Ok((status, etag, body))
+}
+
+async fn http_get_with_meta(
+    url: &str,
+    etag: Option<&str>,
+    insecure_tls: bool,
+) -> Result<(StatusCode, Option<String>, Vec<u8>, Option<serde_json::Value>)> {
     let mut current_url = url.to_string();
     for _ in 0..6 {
         let uri: Uri = current_url.parse().map_err(|e| {
@@ -251,6 +303,11 @@ async fn http_get(
             .get(header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(String::from);
+        let sub_info = resp
+            .headers()
+            .get("subscription-userinfo")
+            .and_then(|v| v.to_str().ok())
+            .map(parse_subscription_userinfo);
         let body = resp
             .into_body()
             .collect()
@@ -258,25 +315,33 @@ async fn http_get(
             .map_err(|e| NebulaError::Config(format!("provider body read: {e}")))?
             .to_bytes()
             .to_vec();
-        return Ok((status, new_etag, body));
+        return Ok((status, new_etag, body, sub_info));
     }
     Err(NebulaError::Config(format!(
         "too many redirects fetching '{url}'"
     )))
 }
 
-/// Loads and parses a configured proxy provider.
-pub async fn load_proxy_provider(cfg: &ProxyProviderConfig) -> Result<Vec<OutboundConfig>> {
+/// Loads and parses a configured proxy provider, returning proxies and optional subscription info.
+pub async fn load_proxy_provider_with_meta(
+    cfg: &ProxyProviderConfig,
+) -> Result<(Vec<OutboundConfig>, Option<serde_json::Value>)> {
     let fetched = fetch_source(
         &cfg.source,
         cfg.path.as_deref(),
         None,
-        false,
+        cfg.insecure_tls,
         Duration::from_secs(15),
     )
     .await?;
     let text = String::from_utf8_lossy(&fetched.bytes);
-    parse_proxy_subscription(&text)
+    let proxies = parse_proxy_subscription(&text)?;
+    Ok((proxies, fetched.subscription_info))
+}
+
+/// Loads and parses a configured proxy provider.
+pub async fn load_proxy_provider(cfg: &ProxyProviderConfig) -> Result<Vec<OutboundConfig>> {
+    Ok(load_proxy_provider_with_meta(cfg).await?.0)
 }
 
 /// Loads and compiles a configured rule-set provider.
@@ -285,13 +350,13 @@ pub async fn load_rule_provider(cfg: &RuleProviderConfig) -> Result<CompiledRule
         &cfg.source,
         cfg.path.as_deref(),
         None,
-        false,
+        cfg.insecure_tls,
         Duration::from_secs(15),
     )
     .await?;
     match cfg.format {
         RuleSetFormat::Nrs => decode_nrs(&fetched.bytes),
-        RuleSetFormat::Text => {
+        RuleSetFormat::Text | RuleSetFormat::Yaml => {
             let kind = match cfg.behavior {
                 RuleSetBehavior::Domain => RuleSetKind::Domain,
                 RuleSetBehavior::IpCidr => RuleSetKind::IpCidr,

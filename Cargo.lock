@@ -1590,12 +1590,17 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures",
+ "http",
+ "hyper",
+ "hyper-util",
  "nebula-config",
  "nebula-core",
  "nebula-router",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tower-http",
 ]
 

@@ -1,4 +1,5 @@
-//! Axum 0.8 REST and WebSocket control API for Nebula.
+//! Axum 0.8 REST and WebSocket control API for Nebula, plus full Mihomo / Clash Verge
+//! compatibility layer over TCP, Unix domain sockets, and Windows named pipes.
 
 #![forbid(unsafe_code)]
 
@@ -7,26 +8,30 @@ pub mod routes;
 pub mod state;
 pub mod ws;
 
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::State;
+use axum::http::{StatusCode, header};
 use axum::middleware;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
 
 pub use state::{
     ApiState, ControlPlane, GroupInfo, KernelInfo, LogEntry, MemoryInfo, OutboundInfo,
-    ProviderInfo, RuleSummary,
+    PatchConfigRequest, ProviderInfo, RuleSummary,
 };
 
-/// Builds the Axum router serving Nebula `/v1` REST/WS endpoints and (optionally)
-/// Mihomo/Clash-compatible adapter routes for dashboards like MetaCubeXD / Yacd / Zashboard.
+/// Builds the Axum router serving Nebula `/v1` REST/WS endpoints and Mihomo/Clash adapter routes.
 pub fn build_router(
     control: Arc<dyn ControlPlane>,
     secret: Option<String>,
     enable_ws: bool,
 ) -> Router {
-    build_router_with_compat(control, secret, enable_ws, true)
+    build_router_with_options(control, secret, enable_ws, true, None)
 }
 
 /// Builds the Axum router with explicit control over Mihomo/Clash compatibility routes.
@@ -36,7 +41,22 @@ pub fn build_router_with_compat(
     enable_ws: bool,
     clash_compat: bool,
 ) -> Router {
-    let state = ApiState { control, secret };
+    build_router_with_options(control, secret, enable_ws, clash_compat, None)
+}
+
+/// Builds the Axum router with full control over compat routes and optional static `external-ui`.
+pub fn build_router_with_options(
+    control: Arc<dyn ControlPlane>,
+    secret: Option<String>,
+    enable_ws: bool,
+    clash_compat: bool,
+    external_ui: Option<PathBuf>,
+) -> Router {
+    let state = ApiState {
+        control,
+        secret,
+        external_ui: external_ui.clone(),
+    };
 
     let mut authed = Router::new()
         .route("/v1/info", get(routes::get_info))
@@ -73,34 +93,43 @@ pub fn build_router_with_compat(
         authed = authed
             .route("/version", get(clash::version))
             .route("/configs", get(clash::get_configs))
+            .route("/configs", put(clash::put_configs))
             .route("/configs", patch(clash::patch_configs))
             .route("/configs/geo", post(clash::update_geo))
+            .route("/restart", post(clash::restart))
             .route("/proxies", get(clash::get_proxies))
             .route("/proxies/{name}", get(clash::get_proxy))
             .route("/proxies/{name}", put(clash::put_proxy))
+            .route("/proxies/{name}", delete(clash::delete_proxy))
             .route("/proxies/{name}/delay", get(clash::get_proxy_delay))
+            .route("/group", get(clash::get_groups))
+            .route("/group/{name}", get(clash::get_group))
             .route("/group/{name}/delay", get(clash::get_group_delay))
-            .route("/connections", get(clash::get_connections))
+            .route("/connections", get(ws::clash_connections))
             .route("/connections", delete(clash::delete_all_connections))
             .route("/connections/{id}", delete(clash::delete_connection))
             .route("/rules", get(clash::get_rules))
             .route("/providers/proxies", get(clash::get_proxy_providers))
+            .route("/providers/proxies/{name}", get(clash::get_proxy_provider))
             .route(
                 "/providers/proxies/{name}",
-                put(clash::refresh_provider_by_name),
+                put(clash::refresh_proxy_provider),
+            )
+            .route(
+                "/providers/proxies/{name}/healthcheck",
+                get(clash::healthcheck_proxy_provider),
             )
             .route("/providers/rules", get(clash::get_rule_providers))
             .route(
                 "/providers/rules/{name}",
-                put(clash::refresh_provider_by_name),
+                put(clash::refresh_rule_provider),
             )
             .route("/cache/fakeip/flush", post(clash::flush_fakeip))
-            .route("/memory", get(clash::get_memory));
-        if enable_ws {
-            authed = authed
-                .route("/traffic", get(ws::ws_traffic))
-                .route("/logs", get(ws::ws_logs));
-        }
+            .route("/cache/dns/flush", post(clash::flush_dns))
+            .route("/dns/query", get(clash::clash_dns_query))
+            .route("/memory", get(ws::clash_memory))
+            .route("/traffic", get(ws::clash_traffic))
+            .route("/logs", get(ws::clash_logs));
     }
 
     let authed = authed.layer(middleware::from_fn_with_state(
@@ -113,9 +142,132 @@ pub fn build_router_with_compat(
         .allow_methods(Any)
         .allow_headers(Any);
 
-    Router::new()
+    let mut router = Router::new()
         .route("/v1/health", get(routes::health))
-        .merge(authed)
-        .layer(cors)
-        .with_state(state)
+        .route("/", get(clash::root))
+        .merge(authed);
+
+    if external_ui.is_some() {
+        router = router
+            .route("/ui", get(serve_ui_index))
+            .route("/ui/", get(serve_ui_index))
+            .route("/ui/{*path}", get(serve_ui_asset));
+    }
+
+    router.layer(cors).with_state(state)
+}
+
+async fn serve_ui_index(State(state): State<ApiState>) -> Response {
+    serve_ui_file(state.external_ui.as_deref(), "index.html").await
+}
+
+async fn serve_ui_asset(
+    State(state): State<ApiState>,
+    axum::extract::Path(path): axum::extract::Path<String>,
+) -> Response {
+    serve_ui_file(state.external_ui.as_deref(), &path).await
+}
+
+async fn serve_ui_file(base: Option<&Path>, rel: &str) -> Response {
+    let Some(base) = base else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let clean = Path::new(rel);
+    if clean
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let full = base.join(clean);
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => {
+            let mime = guess_mime(&full);
+            (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn guess_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serves the Axum router over a Unix domain socket (`external-controller-unix`).
+///
+/// Per Mihomo IPC security semantics, callers should pass a router built with `secret = None`.
+#[cfg(unix)]
+pub async fn serve_ipc_unix(
+    path: PathBuf,
+    app: Router,
+    cancel: CancellationToken,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            cancel.cancelled().await;
+        })
+        .await;
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+/// Serves the Axum router over a Windows named pipe (`external-controller-pipe`).
+///
+/// Per Mihomo IPC security semantics, callers should pass a router built with `secret = None`.
+#[cfg(windows)]
+pub async fn serve_ipc_named_pipe(
+    pipe_name: String,
+    app: Router,
+    cancel: CancellationToken,
+) -> std::io::Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)?;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            res = server.connect() => {
+                res?;
+                let next_server = ServerOptions::new().create(&pipe_name)?;
+                let connected = std::mem::replace(&mut server, next_server);
+                let app_c = app.clone();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(connected);
+                    let svc = hyper_util::service::TowerToHyperService::new(app_c);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        }
+    }
 }

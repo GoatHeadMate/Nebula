@@ -27,7 +27,9 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, Runtime, TokioRuntime, UdpPoller};
 use quinn::{RecvStream, SendStream};
 use rand::RngCore;
+use rustls_pki_types::pem::PemObject;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
 
 type Blake2b256 = Blake2b<U32>;
 
@@ -272,6 +274,8 @@ impl Controller for BrutalController {
     }
 }
 
+type UdpDemuxMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>>;
+
 /// Hysteria2 outbound client over `quinn` QUIC.
 pub struct Hysteria2Outbound {
     tag: String,
@@ -283,7 +287,7 @@ pub struct Hysteria2Outbound {
     tls: TlsConfig,
     udp: bool,
     dialer: DirectDialer,
-    conn: tokio::sync::Mutex<Option<Connection>>,
+    conn: tokio::sync::Mutex<Option<(Connection, UdpDemuxMap)>>,
     next_session_id: AtomicU32,
 }
 
@@ -316,12 +320,14 @@ impl Hysteria2Outbound {
         }
     }
 
-    async fn get_connection(&self) -> Result<Connection> {
+    async fn get_connection(
+        &self,
+    ) -> Result<(Connection, UdpDemuxMap)> {
         let mut guard = self.conn.lock().await;
-        if let Some(existing) = guard.as_ref()
+        if let Some((existing, demux)) = guard.as_ref()
             && existing.close_reason().is_none()
         {
-            return Ok(existing.clone());
+            return Ok((existing.clone(), Arc::clone(demux)));
         }
 
         let server_addr = self
@@ -346,7 +352,16 @@ impl Hysteria2Outbound {
                 .map(|s| s.as_bytes().to_vec())
                 .collect()
         };
-        let tls_cfg = build_tls_client_config(self.tls.insecure, None, alpn)?;
+        let custom_roots = self.tls.ca_cert_path.as_deref().and_then(|p| {
+            let mut store = rustls::RootCertStore::empty();
+            let data = std::fs::read(p).ok()?;
+            let mut cursor = std::io::Cursor::new(data);
+            for cert in rustls_pki_types::CertificateDer::pem_reader_iter(&mut cursor).flatten() {
+                let _ = store.add(cert);
+            }
+            (!store.is_empty()).then_some(store)
+        });
+        let tls_cfg = build_tls_client_config(self.tls.insecure, custom_roots, alpn)?;
         let quic_tls = QuicClientConfig::try_from(tls_cfg)
             .map_err(|e| NebulaError::Tls(format!("invalid Hysteria2 TLS config: {e}")))?;
         let mut client_cfg = ClientConfig::new(Arc::new(quic_tls));
@@ -386,8 +401,28 @@ impl Hysteria2Outbound {
         // Perform HTTP/3 control stream + POST /auth handshake expecting status 233.
         self.perform_h3_auth(&conn).await?;
 
-        *guard = Some(conn.clone());
-        Ok(conn)
+        // Spawn a single per-connection UDP datagram demux loop so concurrent sessions
+        // never consume or drop each other's packets.
+        let demux: UdpDemuxMap =
+            Arc::new(Mutex::new(HashMap::new()));
+        let demux_task = Arc::clone(&demux);
+        let conn_task = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(dgram) = conn_task.read_datagram().await {
+                if dgram.len() < 8 {
+                    continue;
+                }
+                let sid = u32::from_be_bytes(dgram[0..4].try_into().unwrap());
+                let maybe_tx = demux_task.lock().get(&sid).cloned();
+                if let Some(tx) = maybe_tx {
+                    let _ = tx.try_send(dgram);
+                }
+            }
+            demux_task.lock().clear();
+        });
+
+        *guard = Some((conn.clone(), Arc::clone(&demux)));
+        Ok((conn, demux))
     }
 
     async fn perform_h3_auth(&self, conn: &Connection) -> Result<()> {
@@ -450,7 +485,7 @@ impl Outbound for Hysteria2Outbound {
     }
 
     async fn dial_tcp(&self, dst: &TargetAddr, _meta: &SessionMetadata) -> Result<ProxyStream> {
-        let conn = self.get_connection().await?;
+        let (conn, _) = self.get_connection().await?;
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -505,11 +540,15 @@ impl Outbound for Hysteria2Outbound {
                 "UDP disabled on Hysteria2 outbound".into(),
             ));
         }
-        let conn = self.get_connection().await?;
+        let (conn, demux) = self.get_connection().await?;
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let (rx_tx, rx) = mpsc::channel(256);
+        demux.lock().insert(session_id, rx_tx);
         Ok(Box::new(Hy2UdpPacketConn {
             conn,
             session_id,
+            demux,
+            rx: tokio::sync::Mutex::new(rx),
             next_pkt_id: AtomicU32::new(1),
             reassembly: Mutex::new(HashMap::new()),
         }))
@@ -525,24 +564,28 @@ struct FragmentBuffer {
 struct Hy2UdpPacketConn {
     conn: Connection,
     session_id: u32,
+    demux: UdpDemuxMap,
+    rx: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
     next_pkt_id: AtomicU32,
     reassembly: Mutex<HashMap<u16, FragmentBuffer>>,
+}
+
+impl Drop for Hy2UdpPacketConn {
+    fn drop(&mut self) {
+        self.demux.lock().remove(&self.session_id);
+    }
 }
 
 #[async_trait]
 impl PacketConn for Hy2UdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
+        let mut rx = self.rx.lock().await;
         loop {
-            let dgram = self
-                .conn
-                .read_datagram()
+            let dgram = rx
+                .recv()
                 .await
-                .map_err(|e| NebulaError::Closed(format!("Hy2 read datagram: {e}")))?;
+                .ok_or_else(|| NebulaError::Closed("Hy2 UDP session closed".into()))?;
             if dgram.len() < 8 {
-                continue;
-            }
-            let sid = u32::from_be_bytes(dgram[0..4].try_into().unwrap());
-            if sid != self.session_id {
                 continue;
             }
             let pkt_id = u16::from_be_bytes(dgram[4..6].try_into().unwrap());
@@ -572,6 +615,9 @@ impl PacketConn for Hy2UdpPacketConn {
 
             let assembled = {
                 let mut map = self.reassembly.lock();
+                if map.len() >= 256 && !map.contains_key(&pkt_id) {
+                    map.clear();
+                }
                 let entry = map.entry(pkt_id).or_insert_with(|| FragmentBuffer {
                     total: frag_count,
                     addr: addr_str.clone(),
@@ -643,6 +689,7 @@ impl PacketConn for Hy2UdpPacketConn {
     }
 
     async fn close(&self) -> Result<()> {
+        self.demux.lock().remove(&self.session_id);
         Ok(())
     }
 }
@@ -683,21 +730,163 @@ impl AsyncWrite for QuinnBiStream {
     }
 }
 
+fn qpack_encode_int(mut value: usize, prefix_bits: u8, first_mask: u8, out: &mut Vec<u8>) {
+    let max_prefix = (1usize << prefix_bits) - 1;
+    if value < max_prefix {
+        out.push(first_mask | (value as u8));
+        return;
+    }
+    out.push(first_mask | (max_prefix as u8));
+    value -= max_prefix;
+    while value >= 128 {
+        out.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn qpack_encode_literal_name_value(name: &str, value: &str, out: &mut Vec<u8>) {
+    // Literal Field Line with Literal Name (RFC 9204 §4.5.6): 001N H(0) + 3-bit name len
+    qpack_encode_int(name.len(), 3, 0x20, out);
+    out.extend_from_slice(name.as_bytes());
+    // Value: H(0) + 7-bit len
+    qpack_encode_int(value.len(), 7, 0x00, out);
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn qpack_encode_static_ref_literal_val(static_idx: usize, value: &str, out: &mut Vec<u8>) {
+    // Literal Field Line with Name Reference (RFC 9204 §4.5.4): 01NT(1=static) + 4-bit index
+    qpack_encode_int(static_idx, 4, 0x50, out);
+    qpack_encode_int(value.len(), 7, 0x00, out);
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn qpack_decode_int(data: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize> {
+    let first = *data.get(*pos)?;
+    *pos += 1;
+    let max_prefix = (1usize << prefix_bits) - 1;
+    let mut val = (first as usize) & max_prefix;
+    if val < max_prefix {
+        return Some(val);
+    }
+    let mut shift = 0u32;
+    loop {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        val = val.checked_add(((b & 0x7f) as usize) << shift)?;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+fn qpack_decode_str_raw(data: &[u8], pos: &mut usize) -> Option<(bool, Vec<u8>)> {
+    let first = *data.get(*pos)?;
+    let huffman = (first & 0x80) != 0;
+    let len = qpack_decode_int(data, pos, 7)?;
+    let end = (*pos).checked_add(len)?;
+    let slice = data.get(*pos..end)?;
+    *pos = end;
+    Some((huffman, slice.to_vec()))
+}
+
+fn is_qpack_status_233(huffman: bool, val: &[u8]) -> bool {
+    if huffman {
+        // RFC 7541 Appendix B Huffman encoding of "233": '2'=00010, '3'=00011, '3'=00011, pad=1 -> 0x10 0xC7
+        val == [0x10, 0xC7]
+    } else {
+        val == b"233"
+    }
+}
+
+/// Encodes Hysteria2 HTTP/3 `POST /auth` request headers using RFC 9204 QPACK.
 fn encode_hy2_auth_headers(password: &str, rx_bps: u64) -> Vec<u8> {
-    // Simple deterministic header block using literal UTF-8 key=value lines carried in H3 HEADERS frame.
-    let body = format!(
-        ":method=POST\n:path=/auth\n:authority=hysteria\nhysteria-auth={password}\nhysteria-cc-rx={rx_bps}\nhysteria-padding=0000\n"
-    );
-    let mut out = Vec::with_capacity(2 + body.len());
-    out.push(0x00); // QPACK Required Insert Count
-    out.push(0x00); // QPACK Delta Base
-    out.extend_from_slice(body.as_bytes());
+    let mut out = Vec::with_capacity(96 + password.len());
+    out.push(0x00); // QPACK Required Insert Count = 0
+    out.push(0x00); // QPACK Delta Base = 0
+    // Static Table index 20: `:method: POST` (0xD4)
+    qpack_encode_int(20, 6, 0xC0, &mut out);
+    // Static Table index 23: `:scheme: https` (0xD7) — required by RFC 9114 §4.3.1
+    qpack_encode_int(23, 6, 0xC0, &mut out);
+    // Static Table index 1: `:path: /` -> name ref `:path`, value `/auth`
+    qpack_encode_static_ref_literal_val(1, "/auth", &mut out);
+    // Static Table index 0: `:authority` -> value `hysteria`
+    qpack_encode_static_ref_literal_val(0, "hysteria", &mut out);
+    // Hysteria2 auth headers
+    qpack_encode_literal_name_value("hysteria-auth", password, &mut out);
+    let rx_str = rx_bps.to_string();
+    qpack_encode_literal_name_value("hysteria-cc-rx", &rx_str, &mut out);
+    qpack_encode_literal_name_value("hysteria-padding", "0000", &mut out);
     out
 }
 
+/// Decodes an HTTP/3 HEADERS frame payload (QPACK) and verifies `:status == 233`
+/// (supporting both plain and RFC 7541 Huffman-encoded values).
 fn check_hy2_auth_status_233(frame: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(frame);
-    text.contains("233")
+    if frame.len() < 3 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let payload = if frame[0] == 0x01 {
+        if let Ok((flen, used)) = decode_quic_varint(&frame[1..]) {
+            let start = 1 + used;
+            let end = start.saturating_add(flen as usize).min(frame.len());
+            &frame[start..end]
+        } else {
+            frame
+        }
+    } else {
+        frame
+    };
+    if payload.len() < 3 {
+        return false;
+    }
+    let _ = qpack_decode_int(payload, &mut pos, 8);
+    let _ = qpack_decode_int(payload, &mut pos, 7);
+    while pos < payload.len() {
+        let b = payload[pos];
+        if (b & 0x80) != 0 {
+            let Some(_) = qpack_decode_int(payload, &mut pos, 6) else {
+                break;
+            };
+        } else if (b & 0xC0) == 0x40 {
+            let is_static = (b & 0x10) != 0;
+            let Some(idx) = qpack_decode_int(payload, &mut pos, 4) else {
+                break;
+            };
+            let Some((huff, val)) = qpack_decode_str_raw(payload, &mut pos) else {
+                break;
+            };
+            if is_static && matches!(idx, 24..=28 | 63..=71) {
+                return is_qpack_status_233(huff, &val);
+            }
+        } else if (b & 0xE0) == 0x20 {
+            let huff_name = (b & 0x08) != 0;
+            let Some(nlen) = qpack_decode_int(payload, &mut pos, 3) else {
+                break;
+            };
+            let Some(nend) = pos.checked_add(nlen) else {
+                break;
+            };
+            let Some(name) = payload.get(pos..nend) else {
+                break;
+            };
+            pos = nend;
+            let Some((huff_val, val)) = qpack_decode_str_raw(payload, &mut pos) else {
+                break;
+            };
+            if !huff_name && name.eq_ignore_ascii_case(b":status") {
+                return is_qpack_status_233(huff_val, &val);
+            }
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 pub(crate) fn encode_quic_varint(val: u64, out: &mut Vec<u8>) {
@@ -810,6 +999,29 @@ mod tests {
         assert!(ctrl.window() >= 4800);
     }
 
+    #[test]
+    fn hy2_qpack_auth_headers_and_status_233() {
+        let req = encode_hy2_auth_headers("my-secret", 1_000_000);
+        // Must contain QPACK prefix [0,0], :method POST (0xD4), :scheme https (0xD7)
+        assert_eq!(&req[..4], &[0x00, 0x00, 0xD4, 0xD7]);
+        assert!(req.windows(b"hysteria-auth".len()).any(|w| w == b"hysteria-auth"));
+        assert!(req.windows(b"my-secret".len()).any(|w| w == b"my-secret"));
+
+        // Plain QPACK :status=233 (static index 25)
+        let mut plain_233 = vec![0x00u8, 0x00u8];
+        qpack_encode_static_ref_literal_val(25, "233", &mut plain_233);
+        assert!(check_hy2_auth_status_233(&plain_233));
+
+        // Huffman QPACK :status=233 (RFC 7541 Appendix B: "233" -> [0x10, 0xC7], H=1 -> len byte 0x82)
+        let huff_233 = [0x00u8, 0x00u8, 0x5F, 0x0A, 0x82, 0x10, 0xC7];
+        assert!(check_hy2_auth_status_233(&huff_233));
+
+        // Plain :status=404 must be rejected
+        let mut plain_404 = vec![0x00u8, 0x00u8];
+        qpack_encode_static_ref_literal_val(25, "404", &mut plain_404);
+        assert!(!check_hy2_auth_status_233(&plain_404));
+    }
+
     #[tokio::test]
     async fn hysteria2_salamander_auth_tcp_and_udp_fragmented() {
         let (ep, addr) = make_quic_server(b"h3", Some("obfs-pw"));
@@ -820,13 +1032,11 @@ mod tests {
             // Accept auth bi-stream
             let (mut auth_send, mut auth_recv) = conn.accept_bi().await.unwrap();
             let req = auth_recv.read_to_end(4096).await.unwrap();
-            let ok = String::from_utf8_lossy(&req).contains("hysteria-auth=hy2-pass");
-            let status = if ok {
-                b":status=233\n".as_slice()
-            } else {
-                b":status=404\n".as_slice()
-            };
-            auth_send.write_all(status).await.unwrap();
+            let ok = req.windows(b"hy2-pass".len()).any(|w| w == b"hy2-pass");
+            let status_val = if ok { "233" } else { "404" };
+            let mut resp_hdr = vec![0x00u8, 0x00u8];
+            qpack_encode_static_ref_literal_val(25, status_val, &mut resp_hdr);
+            auth_send.write_all(&resp_hdr).await.unwrap();
             auth_send.finish().unwrap();
 
             // Handle TCP 0x401 bi-stream

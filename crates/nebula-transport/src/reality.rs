@@ -132,15 +132,20 @@ impl<S> RealityStream<S> {
     fn decrypt_available(&mut self) -> io::Result<()> {
         while self.raw_in.len() >= 5 {
             let rec_type = self.raw_in[0];
+            let rec_len = u16::from_be_bytes([self.raw_in[3], self.raw_in[4]]) as usize;
+            if self.raw_in.len() < 5 + rec_len {
+                break;
+            }
+            // Skip TLS 1.3 ChangeCipherSpec compatibility records (0x14).
+            if rec_type == 0x14 {
+                self.raw_in.advance(5 + rec_len);
+                continue;
+            }
             if rec_type != 0x17 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected REALITY record type {rec_type:#x}"),
                 ));
-            }
-            let rec_len = u16::from_be_bytes([self.raw_in[3], self.raw_in[4]]) as usize;
-            if self.raw_in.len() < 5 + rec_len {
-                break;
             }
             let header = [
                 self.raw_in[0],

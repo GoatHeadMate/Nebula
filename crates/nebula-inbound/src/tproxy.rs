@@ -322,10 +322,12 @@ async fn run_tproxy_udp_loop(
     handler: Arc<dyn SessionHandler>,
     cancel: CancellationToken,
 ) {
-    let mut sessions: HashMap<SocketAddr, mpsc::Sender<Packet>> = HashMap::new();
+    let mut sessions: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Packet>> = HashMap::new();
+    let reply_cache: Arc<std::sync::Mutex<HashMap<SocketAddr, Arc<Socket>>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
     let mut buf = vec![0u8; 65535];
-    let reply_fn: TproxyUdpReplyFn = Arc::new(|orig_dst, client, payload| {
-        send_transparent_udp_reply(orig_dst, client, &payload)
+    let reply_fn: TproxyUdpReplyFn = Arc::new(move |orig_dst, client, payload| {
+        send_transparent_udp_reply_cached(&reply_cache, orig_dst, client, &payload)
     });
 
     loop {
@@ -335,7 +337,7 @@ async fn run_tproxy_udp_loop(
                 let Ok((n, peer, orig_dst)) = res else { continue };
                 let payload = Bytes::copy_from_slice(&buf[..n]);
                 sessions.retain(|_, tx| !tx.is_closed());
-                let tx = sessions.entry(peer).or_insert_with(|| {
+                let tx = sessions.entry((peer, orig_dst)).or_insert_with(|| {
                     let (in_tx, in_rx) = mpsc::channel(64);
                     let pc = Box::new(TproxyUdpPacketConn::new(peer, in_rx, Arc::clone(&reply_fn)));
                     let meta = SessionMetadata::new(
@@ -494,11 +496,32 @@ fn sockaddr_storage_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<S
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn send_transparent_udp_reply(
+fn send_transparent_udp_reply_cached(
+    cache: &std::sync::Mutex<HashMap<SocketAddr, Arc<Socket>>>,
     orig_dst: SocketAddr,
     client: SocketAddr,
     payload: &[u8],
 ) -> std::io::Result<()> {
+    let sock = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.get(&orig_dst) {
+            Arc::clone(s)
+        } else {
+            let s = Arc::new(bind_transparent_reply_socket(orig_dst)?);
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(orig_dst, Arc::clone(&s));
+            s
+        }
+    };
+    sock.send_to(payload, &client.into())?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn bind_transparent_reply_socket(orig_dst: SocketAddr) -> std::io::Result<Socket> {
     use std::os::unix::io::AsRawFd;
 
     const IP_TRANSPARENT: libc::c_int = 19;
@@ -533,8 +556,7 @@ fn send_transparent_udp_reply(
         return Err(std::io::Error::last_os_error());
     }
     sock.bind(&orig_dst.into())?;
-    sock.send_to(payload, &client.into())?;
-    Ok(())
+    Ok(sock)
 }
 
 #[cfg(target_os = "linux")]

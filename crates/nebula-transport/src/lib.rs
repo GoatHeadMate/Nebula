@@ -41,12 +41,18 @@ pub async fn connect_stream(
 
     match transport_cfg {
         TransportConfig::Tcp => Ok(secured),
-        TransportConfig::Ws { path, headers } => {
+        TransportConfig::Ws {
+            path,
+            headers,
+            max_early_data,
+            early_data_header_name,
+        } => {
             let ws_host = headers
                 .get("Host")
                 .or_else(|| headers.get("host"))
                 .map(String::as_str)
                 .unwrap_or(sni);
+            let _ = (max_early_data, early_data_header_name);
             connect_ws(secured, ws_host, path, headers).await
         }
         TransportConfig::HttpUpgrade { path, host: h } => {
@@ -105,6 +111,8 @@ mod tests {
             &TransportConfig::Ws {
                 path: "/ws".into(),
                 headers: HashMap::new(),
+                max_early_data: 0,
+                early_data_header_name: None,
             },
         )
         .await

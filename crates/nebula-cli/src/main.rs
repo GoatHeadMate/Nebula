@@ -1,4 +1,6 @@
-//! Nebula CLI binary: `run`, `check`, `explain`, `ruleset`, and `keygen`.
+//! Nebula CLI binary: drop-in Mihomo/Clash Verge CLI (`-v`, `-t`, `-d`, `-f`, `-m`,
+//! `-ext-ctl`, `-ext-ctl-unix`, `-ext-ctl-pipe`, `-ext-ui`, `-secret`) plus Nebula
+//! subcommands (`run`, `check`, `explain`, `ruleset`, `keygen`, `tproxy`, `bench`, `geodata`).
 
 #![forbid(unsafe_code)]
 
@@ -7,14 +9,15 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use base64::Engine;
 use clap::{Parser, Subcommand, ValueEnum};
-use nebula_config::load_from_file;
+use nebula_config::{load_from_file, load_from_file_with_home};
 use nebula_core::{Network, TargetAddr};
 use nebula_inbound::generate_tproxy_nftables;
 use nebula_provider::update_geodata;
@@ -22,22 +25,65 @@ use nebula_router::{
     CompiledRouter, DomainMatcher, ExplainQuery, IpCidrTrie, RuleSetKind, compile_nrs, decode_nrs,
     parse_text_ruleset,
 };
-use nebula_runtime::NebulaKernel;
+use nebula_runtime::{LogBus, NebulaKernel};
 use nebula_sniffer::parse_tls_client_hello;
 use nebula_transport::{RealityClientConfig, RealityServerConfig, accept_reality, connect_reality};
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 #[derive(Parser)]
 #[command(
     name = "nebula",
     version,
-    about = "Pure-Rust Mihomo-class proxy kernel"
+    about = "Pure-Rust Mihomo / Clash Verge compatible proxy kernel",
+    disable_version_flag = true
 )]
 struct Cli {
+    /// Print Mihomo-compatible version string and exit (`-v`).
+    #[arg(short = 'v', long = "version")]
+    show_version: bool,
+
+    /// Test configuration file and exit (`-t`).
+    #[arg(short = 't', long = "test")]
+    test_config: bool,
+
+    /// Home/working directory containing config, caches, and geodata (`-d`).
+    #[arg(short = 'd', long = "dir")]
+    home_dir: Option<PathBuf>,
+
+    /// Path to configuration file (`-f`).
+    #[arg(short = 'f', long = "file")]
+    config_file: Option<PathBuf>,
+
+    /// Set GeoData `.dat` mode (`-m`).
+    #[arg(short = 'm', long = "geodata-mode")]
+    geodata_mode: bool,
+
+    /// Override external-controller TCP address (`-ext-ctl`).
+    #[arg(long = "ext-ctl")]
+    ext_ctl: Option<String>,
+
+    /// Override external-controller Unix domain socket (`-ext-ctl-unix`).
+    #[arg(long = "ext-ctl-unix")]
+    ext_ctl_unix: Option<PathBuf>,
+
+    /// Override external-controller Windows named pipe (`-ext-ctl-pipe`).
+    #[arg(long = "ext-ctl-pipe")]
+    ext_ctl_pipe: Option<String>,
+
+    /// Override external-ui static assets directory (`-ext-ui`).
+    #[arg(long = "ext-ui")]
+    ext_ui: Option<PathBuf>,
+
+    /// Override API secret (`-secret`).
+    #[arg(long = "secret")]
+    secret: Option<String>,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -149,58 +195,143 @@ enum KeygenKind {
     Uuid,
 }
 
+/// Converts Go `flag`-style single-dash long options (`-ext-ctl`, `-ext-ctl-unix`, etc.)
+/// into GNU `--long` flags before clap parses them.
+fn normalize_mihomo_args(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    raw.into_iter()
+        .map(|arg| match arg.as_str() {
+            "-ext-ctl" => "--ext-ctl".into(),
+            "-ext-ctl-unix" => "--ext-ctl-unix".into(),
+            "-ext-ctl-pipe" => "--ext-ctl-pipe".into(),
+            "-ext-ui" => "--ext-ui".into(),
+            "-secret" => "--secret".into(),
+            s if s.starts_with("-ext-ctl=")
+                || s.starts_with("-ext-ctl-unix=")
+                || s.starts_with("-ext-ctl-pipe=")
+                || s.starts_with("-ext-ui=")
+                || s.starts_with("-secret=") =>
+            {
+                format!("-{s}")
+            }
+            _ => arg,
+        })
+        .collect()
+}
+
+fn print_mihomo_version() {
+    println!(
+        "Mihomo Meta v1.19.33-nebula {} {} with rustc {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let args = normalize_mihomo_args(std::env::args());
+    let cli = Cli::parse_from(args);
 
-    match cli.command {
+    if cli.show_version {
+        print_mihomo_version();
+        return Ok(());
+    }
+
+    let Some(command) = cli.command else {
+        // Mihomo / Clash Verge drop-in mode!
+        let home_dir = cli.home_dir.clone();
+        let config_path = cli
+            .config_file
+            .clone()
+            .or_else(|| home_dir.as_ref().map(|d| d.join("config.yaml")))
+            .unwrap_or_else(|| PathBuf::from("config.yaml"));
+
+        let (mut cfg, report) = load_from_file_with_home(&config_path, home_dir.as_deref())
+            .with_context(|| format!("failed to load config {}", config_path.display()))?;
+
+        if cli.geodata_mode {
+            cfg.kernel.geodata_mode = true;
+        }
+        if let Some(ctl) = &cli.ext_ctl {
+            let trimmed = ctl.trim();
+            if !trimmed.is_empty() {
+                let addr_s = if trimmed.starts_with(':') {
+                    format!("0.0.0.0{trimmed}")
+                } else {
+                    trimmed.to_string()
+                };
+                if let Ok(addr) = addr_s.parse::<SocketAddr>() {
+                    cfg.api.enabled = true;
+                    cfg.api.listen = addr;
+                }
+            }
+        }
+        if let Some(unix) = &cli.ext_ctl_unix {
+            cfg.api.unix_socket = Some(unix.clone());
+        }
+        if let Some(pipe) = &cli.ext_ctl_pipe {
+            cfg.api.named_pipe = Some(pipe.clone());
+        }
+        if let Some(ui) = &cli.ext_ui {
+            cfg.api.external_ui = Some(ui.clone());
+        }
+        if let Some(secret) = &cli.secret {
+            cfg.api.secret = (!secret.is_empty()).then(|| secret.clone());
+        }
+
+        if cli.test_config {
+            for w in report.warnings {
+                eprintln!("WARN: {w}");
+            }
+            println!(
+                "configuration file {} test is successful",
+                config_path.display()
+            );
+            return Ok(());
+        }
+
+        let log_bus = Arc::new(LogBus::new_with_enabled(
+            cfg.logging.ring_buffer_size,
+            cfg.api.enabled || cfg.api.unix_socket.is_some() || cfg.api.named_pipe.is_some(),
+        ));
+        init_tracing(&cfg.logging.level, cfg.logging.format, Some(Arc::clone(&log_bus)));
+        for w in report.warnings {
+            tracing::warn!(warning = %w, "config warning");
+        }
+        let kernel = NebulaKernel::start_with_log_bus(
+            cfg,
+            Some(config_path.clone()),
+            home_dir.clone(),
+            Some(log_bus),
+        )
+        .await?;
+        tracing::info!(bound = ?kernel.bound_addresses(), "Nebula (Mihomo-compat) started");
+        run_signal_loop(kernel, config_path, home_dir).await?;
+        return Ok(());
+    };
+
+    match command {
         Commands::Run { config } => {
-            init_tracing();
             let (cfg, report) = load_from_file(&config)
                 .with_context(|| format!("failed to load config {}", config.display()))?;
+            let log_bus = Arc::new(LogBus::new_with_enabled(
+                cfg.logging.ring_buffer_size,
+                cfg.api.enabled || cfg.api.unix_socket.is_some() || cfg.api.named_pipe.is_some(),
+            ));
+            init_tracing(&cfg.logging.level, cfg.logging.format, Some(Arc::clone(&log_bus)));
             for w in report.warnings {
                 tracing::warn!(warning = %w, "config warning");
             }
-            let kernel = NebulaKernel::start(cfg).await?;
+            let home_dir = config.parent().map(PathBuf::from);
+            let kernel = NebulaKernel::start_with_log_bus(
+                cfg,
+                Some(config.clone()),
+                home_dir.clone(),
+                Some(log_bus),
+            )
+            .await?;
             println!("Nebula started: {:?}", kernel.bound_addresses());
-
-            #[cfg(unix)]
-            {
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut hup = signal(SignalKind::hangup())?;
-                let mut term = signal(SignalKind::terminate())?;
-                loop {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {
-                            println!("Shutting down Nebula...");
-                            kernel.shutdown();
-                            break;
-                        }
-                        _ = term.recv() => {
-                            println!("Shutting down Nebula (SIGTERM)...");
-                            kernel.shutdown();
-                            break;
-                        }
-                        _ = hup.recv() => {
-                            match load_from_file(&config) {
-                                Ok((new_cfg, _)) => {
-                                    if let Err(e) = kernel.reload(new_cfg) {
-                                        tracing::error!(error = %e, "SIGHUP reload rejected");
-                                    } else {
-                                        tracing::info!("SIGHUP reload succeeded");
-                                    }
-                                }
-                                Err(e) => tracing::error!(error = %e, "SIGHUP config parse failed"),
-                            }
-                        }
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                tokio::signal::ctrl_c().await?;
-                kernel.shutdown();
-            }
+            run_signal_loop(kernel, config, home_dir).await?;
         }
         Commands::Check { config } => {
             let (cfg, report) = load_from_file(&config)?;
@@ -367,6 +498,116 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn run_signal_loop(
+    kernel: Arc<NebulaKernel>,
+    config: PathBuf,
+    home_dir: Option<PathBuf>,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut hup = signal(SignalKind::hangup())?;
+        let mut term = signal(SignalKind::terminate())?;
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!("Shutting down Nebula...");
+                    kernel.shutdown();
+                    break;
+                }
+                _ = term.recv() => {
+                    tracing::info!("Shutting down Nebula (SIGTERM)...");
+                    kernel.shutdown();
+                    break;
+                }
+                _ = hup.recv() => {
+                    match load_from_file_with_home(&config, home_dir.as_deref()) {
+                        Ok((new_cfg, _)) => {
+                            if let Err(e) = kernel.reload_and_reconcile(new_cfg).await {
+                                tracing::error!(error = %e, "SIGHUP reload rejected");
+                            } else {
+                                tracing::info!("SIGHUP reload succeeded");
+                            }
+                        }
+                        Err(e) => tracing::error!(error = %e, "SIGHUP config parse failed"),
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, home_dir);
+        tokio::signal::ctrl_c().await?;
+        kernel.shutdown();
+    }
+    Ok(())
+}
+
+/// Bridges `tracing` events into Nebula's `LogBus` so Clash Verge `/logs` displays live logs.
+struct LogBusLayer(Arc<LogBus>);
+
+#[derive(Default)]
+struct MessageVisitor {
+    message: String,
+    extras: Vec<String>,
+}
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_string();
+        } else {
+            self.extras.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            self.extras.push(format!("{}={value:?}", field.name()));
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogBusLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut vis = MessageVisitor::default();
+        event.record(&mut vis);
+        let msg = if vis.extras.is_empty() {
+            vis.message
+        } else if vis.message.is_empty() {
+            vis.extras.join(" ")
+        } else {
+            format!("{} {}", vis.message, vis.extras.join(" "))
+        };
+        let level = event.metadata().level().as_str();
+        let target = event.metadata().target();
+        self.0.publish(level, target, msg);
+    }
+}
+
+fn init_tracing(level: &str, format: nebula_config::LogFormat, log_bus: Option<Arc<LogBus>>) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
+    let reg = tracing_subscriber::registry()
+        .with(filter)
+        .with(log_bus.map(LogBusLayer));
+    match format {
+        nebula_config::LogFormat::Json => {
+            let _ = reg.with(tracing_subscriber::fmt::layer().json()).try_init();
+        }
+        nebula_config::LogFormat::Pretty => {
+            let _ = reg.with(tracing_subscriber::fmt::layer()).try_init();
+        }
+    }
+}
+
 async fn run_benchmarks(iterations: usize, payload_kb: usize) -> Result<()> {
     // 1. Router 10,000-domain SuffixTrie lookup
     let mut dm_builder = DomainMatcher::builder();
@@ -517,13 +758,4 @@ fn sample_tls_client_hello(sni: &str) -> Vec<u8> {
     ];
     rec.extend_from_slice(&hs);
     rec
-}
-
-fn init_tracing() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
 }

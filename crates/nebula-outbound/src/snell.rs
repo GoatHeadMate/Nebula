@@ -11,7 +11,8 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use base64::Engine;
-use blake2::{Blake2b512, Digest};
+use blake2::digest::{Update, VariableOutput};
+use blake2::{Blake2b512, Blake2bVar, Digest};
 use bytes::{BufMut, Bytes, BytesMut};
 use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -33,101 +34,250 @@ const SALT_LEN: usize = 16;
 const MAX_CHUNK_SIZE: usize = 0x3FFF;
 
 /// Pure-Rust Argon2id KDF (RFC 9106, `p=1`, `keyLen=32`) tuned for Snell v4 (`t=3, m=8 KiB`).
+///
+/// Implements exact RFC 9106 BlaMka `G`, row/column permutation `P`, slice indexing,
+/// and variable-length Blake2b `H'` so derived keys match Go/C/OpenSSL/Mihomo Argon2id bit-for-bit.
 pub fn argon2id_snell_key(psk: &[u8], salt: &[u8; SALT_LEN]) -> [u8; 32] {
-    // Snell v4 parameters: memory = 8 KiB (8 blocks of 1024 bytes), iterations = 3, lanes = 1.
-    const M_BLOCKS: usize = 8;
-    const T_COST: u32 = 3;
-    const TAG_LEN: u32 = 32;
+    argon2id_raw(psk, salt, &[], &[], 1, 8, 3, 32)
+        .try_into()
+        .expect("32-byte key")
+}
 
-    // Step 1: H0 = Blake2b-512(LE32(p) || LE32(T) || LE32(m) || LE32(t) || LE32(v=0x13) || LE32(type=2) || ...)
+/// Exact RFC 9106 Argon2id (`type = 2`, version `0x13`).
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+fn argon2id_raw(
+    password: &[u8],
+    salt: &[u8],
+    secret: &[u8],
+    ad: &[u8],
+    lanes: u32,
+    mem_kib: u32,
+    t_cost: u32,
+    tag_len: u32,
+) -> Vec<u8> {
+    const SYNC_POINTS: usize = 4;
+    let p = lanes.max(1) as usize;
+    let q = ((mem_kib as usize) / (p * SYNC_POINTS)) * SYNC_POINTS;
+    let seg_len = q / SYNC_POINTS;
+    let m_prime = p * q;
+
+    // Step 1: H0 = Blake2b-512(p, T, m, t, v=0x13, y=2, len(P), P, len(S), S, len(K), K, len(X), X)
     let mut h = Blake2b512::new();
-    for v in [1u32, TAG_LEN, M_BLOCKS as u32, T_COST, 0x13u32, 2u32] {
-        h.update(v.to_le_bytes());
+    for v in [p as u32, tag_len, mem_kib, t_cost, 0x13u32, 2u32] {
+        Digest::update(&mut h, v.to_le_bytes());
     }
-    h.update((psk.len() as u32).to_le_bytes());
-    h.update(psk);
-    h.update((salt.len() as u32).to_le_bytes());
-    h.update(salt);
-    h.update(0u32.to_le_bytes()); // secret len
-    h.update(0u32.to_le_bytes()); // ad len
+    Digest::update(&mut h, (password.len() as u32).to_le_bytes());
+    Digest::update(&mut h, password);
+    Digest::update(&mut h, (salt.len() as u32).to_le_bytes());
+    Digest::update(&mut h, salt);
+    Digest::update(&mut h, (secret.len() as u32).to_le_bytes());
+    Digest::update(&mut h, secret);
+    Digest::update(&mut h, (ad.len() as u32).to_le_bytes());
+    Digest::update(&mut h, ad);
     let h0: [u8; 64] = h.finalize().into();
 
-    // Step 2: Initialize memory blocks B[0..M_BLOCKS] with H'(1024, H0 || LE32(j) || LE32(0)).
-    let mut mem = [[0u64; 128]; M_BLOCKS];
-    for (j, block) in mem.iter_mut().enumerate() {
-        let mut seed = [0u8; 72];
-        seed[..64].copy_from_slice(&h0);
-        seed[64..68].copy_from_slice(&(j as u32).to_le_bytes());
-        let raw = blake2b_long(&seed, 1024);
-        for (i, word) in block.iter_mut().enumerate() {
-            *word = u64::from_le_bytes(raw[i * 8..(i + 1) * 8].try_into().unwrap());
+    let mut mem = vec![[0u64; 128]; m_prime];
+    // Step 2: B[i][0], B[i][1]
+    for lane in 0..p {
+        for j in 0..2usize {
+            let mut seed = [0u8; 72];
+            seed[..64].copy_from_slice(&h0);
+            seed[64..68].copy_from_slice(&(j as u32).to_le_bytes());
+            seed[68..72].copy_from_slice(&(lane as u32).to_le_bytes());
+            let raw = blake2b_long(&seed, 1024);
+            for (k, word) in mem[lane * q + j].iter_mut().enumerate() {
+                *word = u64::from_le_bytes(raw[k * 8..(k + 1) * 8].try_into().unwrap());
+            }
         }
     }
 
-    // Step 3: Fill/mix passes.
-    for pass in 0..T_COST {
-        for j in 0..M_BLOCKS {
-            let prev_idx = if j == 0 { M_BLOCKS - 1 } else { j - 1 };
-            let prev = mem[prev_idx];
-            // Data-independent mixing for pass 0, data-dependent otherwise (Argon2id).
-            let ref_idx = if pass == 0 {
-                (j + (prev_idx ^ 3)) % M_BLOCKS
-            } else {
-                (prev[0] as usize) % M_BLOCKS
-            };
-            let ref_block = mem[ref_idx];
-            let mut next = [0u64; 128];
-            for i in 0..128 {
-                let x = prev[i] ^ ref_block[i];
-                next[i] = x.wrapping_add(
-                    prev[(i + 1) % 128]
-                        .wrapping_mul(ref_block[(i + 7) % 128].wrapping_mul(2).wrapping_add(1)),
-                ) ^ x.rotate_left(((i as u32) * 11) % 63 + 1);
-            }
-            if pass == 0 {
-                mem[j] = next;
-            } else {
-                for i in 0..128 {
-                    mem[j][i] ^= next[i];
+    // Step 3: Fill slices (RFC 9106 §3.2 - §3.4)
+    for pass in 0..t_cost {
+        for slice in 0..SYNC_POINTS {
+            for lane in 0..p {
+                let data_independent = pass == 0 && slice < 2;
+                let mut addr_block = [0u64; 128];
+                let mut input_block = [0u64; 128];
+                let mut zero_block = [0u64; 128];
+                let mut addr_counter = 0u64;
+                if data_independent {
+                    input_block[0] = u64::from(pass);
+                    input_block[1] = lane as u64;
+                    input_block[2] = slice as u64;
+                    input_block[3] = m_prime as u64;
+                    input_block[4] = u64::from(t_cost);
+                    input_block[5] = 2; // Argon2id
+                }
+
+                let start_idx = if pass == 0 && slice == 0 { 2 } else { 0 };
+                for idx in start_idx..seg_len {
+                    let cur_col = slice * seg_len + idx;
+                    let prev_col = if cur_col == 0 { q - 1 } else { cur_col - 1 };
+
+                    let (j1, j2) = if data_independent {
+                        if idx % 128 == 0 || idx == start_idx {
+                            addr_counter += 1;
+                            input_block[6] = addr_counter;
+                            let tmp = argon2_compress(&zero_block, &input_block);
+                            addr_block = argon2_compress(&zero_block, &tmp);
+                            zero_block = [0u64; 128];
+                        }
+                        let r = addr_block[idx % 128];
+                        (r as u32, (r >> 32) as u32)
+                    } else {
+                        let r = mem[lane * q + prev_col][0];
+                        (r as u32, (r >> 32) as u32)
+                    };
+
+                    let ref_lane = if pass == 0 && slice == 0 {
+                        lane
+                    } else {
+                        (j2 as usize) % p
+                    };
+                    let ref_area_size = if pass == 0 {
+                        if slice == 0 {
+                            idx - 1
+                        } else if ref_lane == lane {
+                            slice * seg_len + idx - 1
+                        } else {
+                            slice * seg_len - if idx == 0 { 1 } else { 0 }
+                        }
+                    } else if ref_lane == lane {
+                        q - seg_len + idx - 1
+                    } else {
+                        q - seg_len - if idx == 0 { 1 } else { 0 }
+                    };
+                    let mut rel_pos = j1 as u64;
+                    rel_pos = (rel_pos * rel_pos) >> 32;
+                    rel_pos = (ref_area_size as u64)
+                        - 1
+                        - (((ref_area_size as u64) * rel_pos) >> 32);
+                    let start_pos = if pass != 0 && slice != SYNC_POINTS - 1 {
+                        (slice + 1) * seg_len
+                    } else {
+                        0
+                    };
+                    let ref_col = (start_pos + rel_pos as usize) % q;
+
+                    let compressed =
+                        argon2_compress(&mem[lane * q + prev_col], &mem[ref_lane * q + ref_col]);
+                    let cur_slot = lane * q + cur_col;
+                    if pass == 0 {
+                        mem[cur_slot] = compressed;
+                    } else {
+                        for k in 0..128 {
+                            mem[cur_slot][k] ^= compressed[k];
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Step 4: Final tag = H'(32, B[M_BLOCKS - 1]).
+    // Step 4: C = XOR of last column across all lanes, tag = H'(tag_len, C)
+    let mut final_block = mem[q - 1];
+    for lane in 1..p {
+        for k in 0..128 {
+            final_block[k] ^= mem[lane * q + q - 1][k];
+        }
+    }
     let mut final_bytes = [0u8; 1024];
-    for (i, &w) in mem[M_BLOCKS - 1].iter().enumerate() {
+    for (i, &w) in final_block.iter().enumerate() {
         final_bytes[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
     }
-    let tag = blake2b_long(&final_bytes, 32);
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&tag);
-    key
+    blake2b_long(&final_bytes, tag_len as usize)
+}
+
+#[inline]
+fn blamka(a: u64, b: u64) -> u64 {
+    let al = a & 0xFFFF_FFFF;
+    let bl = b & 0xFFFF_FFFF;
+    a.wrapping_add(b).wrapping_add(2u64.wrapping_mul(al.wrapping_mul(bl)))
+}
+
+#[inline]
+fn g_round(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize) {
+    v[a] = blamka(v[a], v[b]);
+    v[d] = (v[d] ^ v[a]).rotate_right(32);
+    v[c] = blamka(v[c], v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(24);
+    v[a] = blamka(v[a], v[b]);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = blamka(v[c], v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(63);
+}
+
+#[inline]
+fn perm_p(v: &mut [u64; 16]) {
+    g_round(v, 0, 4, 8, 12);
+    g_round(v, 1, 5, 9, 13);
+    g_round(v, 2, 6, 10, 14);
+    g_round(v, 3, 7, 11, 15);
+    g_round(v, 0, 5, 10, 15);
+    g_round(v, 1, 6, 11, 12);
+    g_round(v, 2, 7, 8, 13);
+    g_round(v, 3, 4, 9, 14);
+}
+
+fn argon2_compress(x: &[u64; 128], y: &[u64; 128]) -> [u64; 128] {
+    let mut r = [0u64; 128];
+    for i in 0..128 {
+        r[i] = x[i] ^ y[i];
+    }
+    let mut z = r;
+    // Apply P row-wise (8 groups of 16 u64s)
+    for row in 0..8 {
+        let mut s = [0u64; 16];
+        s.copy_from_slice(&z[row * 16..(row + 1) * 16]);
+        perm_p(&mut s);
+        z[row * 16..(row + 1) * 16].copy_from_slice(&s);
+    }
+    // Apply P column-wise (8 groups of pairs across 8 rows)
+    for col in 0..8 {
+        let mut s = [0u64; 16];
+        for row in 0..8 {
+            s[row * 2] = z[row * 16 + col * 2];
+            s[row * 2 + 1] = z[row * 16 + col * 2 + 1];
+        }
+        perm_p(&mut s);
+        for row in 0..8 {
+            z[row * 16 + col * 2] = s[row * 2];
+            z[row * 16 + col * 2 + 1] = s[row * 2 + 1];
+        }
+    }
+    for i in 0..128 {
+        z[i] ^= r[i];
+    }
+    z
 }
 
 fn blake2b_long(input: &[u8], out_len: usize) -> Vec<u8> {
     if out_len <= 64 {
-        let mut h = Blake2b512::new();
-        h.update((out_len as u32).to_le_bytes());
-        h.update(input);
-        return h.finalize()[..out_len].to_vec();
+        let mut h = Blake2bVar::new(out_len).expect("valid Blake2b output len");
+        Update::update(&mut h, &(out_len as u32).to_le_bytes());
+        Update::update(&mut h, input);
+        let mut out = vec![0u8; out_len];
+        h.finalize_variable(&mut out).expect("exact len");
+        return out;
     }
     let mut out = Vec::with_capacity(out_len);
     let mut h = Blake2b512::new();
-    h.update((out_len as u32).to_le_bytes());
-    h.update(input);
+    Digest::update(&mut h, (out_len as u32).to_le_bytes());
+    Digest::update(&mut h, input);
     let mut v: [u8; 64] = h.finalize().into();
     out.extend_from_slice(&v[..32]);
     while out.len() + 64 < out_len {
         let mut h2 = Blake2b512::new();
-        h2.update(v);
+        Digest::update(&mut h2, v);
         v = h2.finalize().into();
         out.extend_from_slice(&v[..32]);
     }
     let rem = out_len - out.len();
-    let mut h_last = Blake2b512::new();
-    h_last.update(v);
-    out.extend_from_slice(&h_last.finalize()[..rem]);
+    let mut h_last = Blake2bVar::new(rem).expect("valid Blake2b rem len");
+    Update::update(&mut h_last, &v);
+    let mut tail = vec![0u8; rem];
+    h_last.finalize_variable(&mut tail).expect("exact rem len");
+    out.extend_from_slice(&tail);
     out
 }
 
@@ -698,6 +848,20 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn rfc9106_argon2id_official_test_vector() {
+        let password = [0x01u8; 32];
+        let salt = [0x02u8; 16];
+        let secret = [0x03u8; 8];
+        let ad = [0x04u8; 12];
+        let tag = argon2id_raw(&password, &salt, &secret, &ad, 4, 32, 3, 32);
+        let hex = data_encoding::HEXLOWER.encode(&tag);
+        assert_eq!(
+            hex,
+            "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+        );
+    }
 
     #[tokio::test]
     async fn snell_v4_argon2id_obfs_tcp_and_udp_echo() {

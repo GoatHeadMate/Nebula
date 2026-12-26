@@ -662,6 +662,7 @@ impl Outbound for WireGuardOutbound {
             tx: to_stack,
             rx: from_stack,
             read_buf: BytesMut::new(),
+            reserve_fut: std::sync::Mutex::new(None),
         }))
     }
 
@@ -729,6 +730,11 @@ async fn run_smoltcp_pump(
     let _ = iface
         .routes_mut()
         .add_default_ipv4_route(Ipv4Addr::new(0, 0, 0, 1));
+    if addrs.iter().any(|n| matches!(n, IpNet::V6(_))) {
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv6_route(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
+    }
 
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_bridges: Vec<TcpBridge> = Vec::new();
@@ -841,13 +847,49 @@ async fn run_smoltcp_pump(
                 let _ = sock.send(&wg_frame).await;
             }
         }
+
+        // Reap closed TCP & UDP sockets to prevent SocketSet and bridge leaks.
+        tcp_bridges.retain(|tb| {
+            let dead = tb.to_app.is_closed() && tb.from_app.is_closed();
+            let sock_tcp = sockets.get_mut::<smol_tcp::Socket>(tb.handle);
+            let done = sock_tcp.state() == smol_tcp::State::Closed;
+            if dead && !done {
+                sock_tcp.close();
+            }
+            if dead && done {
+                sockets.remove(tb.handle);
+                false
+            } else {
+                true
+            }
+        });
+        udp_bridges.retain(|ub| {
+            if ub.to_app.is_closed() && ub.from_app.is_closed() {
+                sockets.remove(ub.handle);
+                false
+            } else {
+                true
+            }
+        });
     }
 }
+
+type WgPermitFuture = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = std::result::Result<
+                    mpsc::OwnedPermit<Vec<u8>>,
+                    mpsc::error::SendError<()>,
+                >,
+            > + Send,
+    >,
+>;
 
 struct ChannelStream {
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Vec<u8>>,
     read_buf: BytesMut,
+    reserve_fut: std::sync::Mutex<Option<WgPermitFuture>>,
 }
 
 impl AsyncRead for ChannelStream {
@@ -880,14 +922,39 @@ impl AsyncRead for ChannelStream {
 impl AsyncWrite for ChannelStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.tx
-            .try_send(buf.to_vec())
-            .map(|()| buf.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "WG tx channel full"))
-            .into()
+        let this = self.get_mut();
+        if this.tx.is_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "WireGuard stream closed",
+            )));
+        }
+        let len = buf.len();
+        if let Ok(permit) = this.tx.clone().try_reserve_owned() {
+            permit.send(buf.to_vec());
+            return Poll::Ready(Ok(len));
+        }
+        let mut guard = this.reserve_fut.lock().unwrap_or_else(|e| e.into_inner());
+        let tx_clone = this.tx.clone();
+        let fut = guard.get_or_insert_with(|| Box::pin(tx_clone.reserve_owned()));
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                *guard = None;
+                permit.send(buf.to_vec());
+                Poll::Ready(Ok(len))
+            }
+            Poll::Ready(Err(_)) => {
+                *guard = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "WireGuard stream closed",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

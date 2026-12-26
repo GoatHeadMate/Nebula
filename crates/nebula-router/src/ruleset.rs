@@ -114,11 +114,18 @@ impl RuleSetSource {
         }
 
         let has_ips = !ips.is_empty();
+        let rule_count = self.exact_domains.len()
+            + self.suffix_domains.len()
+            + self.keywords.len()
+            + self.regexes.len()
+            + self.ipv4_cidrs.len()
+            + self.ipv6_cidrs.len();
         Ok(CompiledRuleSet {
             kind: self.kind,
             domains,
             ips,
             has_ips,
+            rule_count,
         })
     }
 }
@@ -134,6 +141,8 @@ pub struct CompiledRuleSet {
     pub ips: IpCidrTrie,
     /// Cached flag indicating whether IP evaluation is needed.
     pub has_ips: bool,
+    /// Total number of compiled entries in this rule-set.
+    pub rule_count: usize,
 }
 
 impl CompiledRuleSet {
@@ -298,10 +307,9 @@ pub fn parse_text_ruleset(text: &str, kind: RuleSetKind) -> Result<RuleSetSource
         {
             line = line[1..line.len() - 1].trim();
         }
-        if let Some(stripped) = line.strip_suffix(",no-resolve") {
-            line = stripped.trim();
-        } else if let Some(stripped) = line.strip_suffix(",no_resolve") {
-            line = stripped.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.ends_with(",no-resolve") || lower.ends_with(",no_resolve") {
+            line = line[..line.len() - 11].trim();
         }
         if line.is_empty() {
             continue;
@@ -324,6 +332,10 @@ pub fn parse_text_ruleset(text: &str, kind: RuleSetKind) -> Result<RuleSetSource
             let rest = &line[9..];
             let cidr_str = rest.split(',').next().unwrap_or(rest).trim();
             push_ipnet(&mut src, cidr_str)?;
+        } else if line.contains(',') {
+            // Skip unsupported classical rules (e.g., PROCESS-NAME, DST-PORT, GEOIP)
+            // instead of silently treating them as exact domain entries.
+            continue;
         } else if let Ok(net) = line.parse::<IpNet>() {
             push_parsed_ipnet(&mut src, net);
         } else if let Ok(ip) = line.parse::<std::net::IpAddr>() {

@@ -240,6 +240,23 @@ members = ["direct", "reject"]
     );
     assert_eq!(fake_ip.octets()[0], 198);
     assert_eq!(fake_ip.octets()[1], 18);
+    // Actually connect to the Fake-IP via mixed port and verify blocked.test rule rejects it.
+    let mut c_fake = TcpStream::connect(mixed_addr).await.unwrap();
+    c_fake
+        .write_all(format!("CONNECT {fake_ip}:443 HTTP/1.1\r\nHost: {fake_ip}:443\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut fake_resp = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        c_fake.read_to_end(&mut fake_resp),
+    )
+    .await;
+    // Either rejected before 200 or immediately closed after 200 with zero forwarded payload.
+    let fake_txt = String::from_utf8_lossy(&fake_resp);
+    if let Some((_, body)) = fake_txt.split_once("\r\n\r\n") {
+        assert!(body.is_empty(), "Fake-IP blocked.test unexpectedly forwarded body: {body:?}");
+    }
 
     // 7. Control API auth check (401 without token, 200 with Bearer token)
     let (unauth_status, _) = http_request(api_addr, Method::GET, "/v1/info", None, None).await;
@@ -345,7 +362,8 @@ members = ["direct", "reject"]
     let (v_status, v_body) =
         http_request(api_addr, Method::GET, "/version", Some("e2e-secret"), None).await;
     assert_eq!(v_status, 200);
-    assert!(v_body.contains("Nebula"));
+    assert!(v_body.to_ascii_lowercase().contains("nebula"));
+    assert!(v_body.contains("v1.19.33"));
     assert!(v_body.contains("\"meta\":true"));
 
     let (px_status, px_body) =
@@ -463,6 +481,13 @@ type = "direct"
         .unwrap();
     // Connection should have been dropped without forwarding data.
     assert!(kernel.bound_addresses().inbounds.contains_key("mixed"));
+    let txt2 = String::from_utf8_lossy(&buf2);
+    if let Some((_, body)) = txt2.split_once("\r\n\r\n") {
+        assert!(
+            body.is_empty(),
+            "2nd connection should not forward data when max_connections=1, got {body:?}"
+        );
+    }
 
     drop(c1);
     kernel.shutdown();

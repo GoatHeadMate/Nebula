@@ -440,4 +440,94 @@ type = "direct"
         router.set_mode(KernelMode::Direct);
         assert!(!router.needs_process(FindProcessMode::Strict));
     }
+
+    #[tokio::test]
+    async fn pass_wildcard_geoip_lan_and_lazy_and_short_circuit() {
+        let yaml = r#"
+mode: rule
+proxies: []
+rules:
+  - DOMAIN-SUFFIX,pass.test,PASS
+  - DOMAIN-SUFFIX,pass.test,REJECT
+  - DOMAIN-WILDCARD,*.wild.test,DIRECT
+  - GEOIP,LAN,DIRECT,no-resolve
+  - AND,((NETWORK,UDP),(IP-CIDR,198.51.100.0/24)),REJECT
+  - MATCH,DIRECT
+"#;
+        let (cfg, _) = load_from_str(yaml, ConfigFormat::Yaml, |_| None).unwrap();
+        let router = CompiledRouter::compile(&cfg, HashMap::new(), None, None).unwrap();
+
+        let mk = |host: &str, net: Network| ExplainQuery {
+            host: TargetAddr::from_domain(host, 443),
+            network: net,
+            src_ip: None,
+            src_port: None,
+            inbound: None,
+            process_name: None,
+            process_path: None,
+            uid: None,
+            sniffed_protocol: None,
+        };
+
+        // 1. PASS skips the first rule and falls through to REJECT.
+        let d_pass = router.explain(&mk("a.pass.test", Network::Tcp), None).await.unwrap();
+        assert_eq!(d_pass.action, RuleAction::Reject);
+
+        // 2. DOMAIN-WILDCARD `*.wild.test` matches single-label subdomain only.
+        let d_wild_hit = router
+            .explain(&mk("a.wild.test", Network::Tcp), None)
+            .await
+            .unwrap();
+        assert_eq!(d_wild_hit.matched_rule_index, Some(2));
+        assert_eq!(d_wild_hit.action, RuleAction::Direct);
+        let d_wild_miss = router
+            .explain(&mk("a.b.wild.test", Network::Tcp), None)
+            .await
+            .unwrap();
+        assert_eq!(d_wild_miss.matched_rule_index, Some(5));
+
+        // 3. Built-in GEOIP,LAN matches private IP without an external GeoIP DB.
+        let d_lan = router
+            .explain(
+                &ExplainQuery {
+                    host: TargetAddr::from_socket_addr("192.168.1.5:80".parse().unwrap()),
+                    ..mk("unused", Network::Tcp)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(d_lan.matched_rule_index, Some(3));
+        assert_eq!(d_lan.action, RuleAction::Direct);
+        let d_pub = router
+            .explain(
+                &ExplainQuery {
+                    host: TargetAddr::from_socket_addr("8.8.8.8:80".parse().unwrap()),
+                    ..mk("unused", Network::Tcp)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(d_pub.matched_rule_index, Some(5));
+
+        // 4. AND short-circuits on TCP before invoking DNS for IP-CIDR, resolves once for UDP.
+        let resolver = CountingMockResolver {
+            calls: AtomicUsize::new(0),
+            ip: "198.51.100.42".parse().unwrap(),
+        };
+        let d_tcp = router
+            .explain(&mk("lazy.example", Network::Tcp), Some(&resolver))
+            .await
+            .unwrap();
+        assert_eq!(d_tcp.action, RuleAction::Direct);
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 0);
+
+        let d_udp = router
+            .explain(&mk("lazy.example", Network::Udp), Some(&resolver))
+            .await
+            .unwrap();
+        assert_eq!(d_udp.action, RuleAction::Reject);
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+    }
 }

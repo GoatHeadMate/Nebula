@@ -1,16 +1,21 @@
-//! Fixed-target tunnel (port-forwarding) inbound for TCP and optional UDP.
+//! Fixed-target tunnel (port-forwarding) inbound for TCP and UDP with client-keyed NAT sessions.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use nebula_core::{Inbound, Network, Packet, PacketConn, Result, SessionMetadata, TargetAddr};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::handler::SessionHandler;
+
+const TUNNEL_UDP_QUEUE_CAP: usize = 64;
+const TUNNEL_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Forwards every accepted connection/datagram to a fixed destination [`TargetAddr`].
 pub struct TunnelInbound {
@@ -57,20 +62,29 @@ impl TunnelInbound {
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65535];
+                let mut sessions: HashMap<SocketAddr, mpsc::Sender<Packet>> = HashMap::new();
                 loop {
                     tokio::select! {
                         _ = c_udp.cancelled() => break,
                         res = sock.recv_from(&mut buf) => {
                             let Ok((n, peer)) = res else { continue };
-                            let first = Packet {
+                            sessions.retain(|_, tx| !tx.is_closed());
+                            let pkt = Packet {
                                 src: Some(TargetAddr::from_socket_addr(peer)),
                                 dst: target.clone(),
                                 payload: Bytes::copy_from_slice(&buf[..n]),
                             };
-                            let pc = Box::new(SingleShotTunnelPacketConn {
+                            if let Some(tx) = sessions.get(&peer) {
+                                let _ = tx.try_send(pkt);
+                                continue;
+                            }
+                            let (tx, rx) = mpsc::channel(TUNNEL_UDP_QUEUE_CAP);
+                            let _ = tx.try_send(pkt);
+                            sessions.insert(peer, tx);
+                            let pc = Box::new(TunnelUdpPacketConn {
                                 socket: Arc::clone(&sock),
                                 peer,
-                                initial: Mutex::new(Some(first)),
+                                rx: Mutex::new(rx),
                             });
                             let meta = SessionMetadata::new(&tag, "tunnel", Network::Udp, peer, target.clone());
                             let h = Arc::clone(&handler);
@@ -103,20 +117,25 @@ impl TunnelInbound {
     }
 }
 
-struct SingleShotTunnelPacketConn {
+struct TunnelUdpPacketConn {
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
-    initial: Mutex<Option<Packet>>,
+    rx: Mutex<mpsc::Receiver<Packet>>,
 }
 
 #[async_trait]
-impl PacketConn for SingleShotTunnelPacketConn {
+impl PacketConn for TunnelUdpPacketConn {
     async fn recv_packet(&self) -> Result<Packet> {
-        if let Some(pkt) = self.initial.lock().await.take() {
-            return Ok(pkt);
+        let mut rx = self.rx.lock().await;
+        match tokio::time::timeout(TUNNEL_UDP_IDLE_TIMEOUT, rx.recv()).await {
+            Ok(Some(pkt)) => Ok(pkt),
+            Ok(None) => Err(nebula_core::NebulaError::Closed(
+                "tunnel UDP session closed".into(),
+            )),
+            Err(_) => Err(nebula_core::NebulaError::Timeout(
+                "tunnel UDP session idle timeout".into(),
+            )),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-        Err(nebula_core::NebulaError::Closed("tunnel UDP idle".into()))
     }
 
     async fn send_packet(&self, packet: Packet) -> Result<()> {

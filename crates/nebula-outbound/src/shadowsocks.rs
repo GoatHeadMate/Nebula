@@ -692,7 +692,13 @@ impl PacketConn for SsUdpPacketConn {
                     ));
                 }
                 let pad_len = u16::from_be_bytes([pt[hdr_off], pt[hdr_off + 1]]) as usize;
-                pt[hdr_off + 2 + pad_len..].to_vec()
+                let body_off = hdr_off + 2 + pad_len;
+                if body_off > pt.len() {
+                    return Err(NebulaError::Protocol(
+                        "SS-2022 XChaCha UDP padding exceeds packet length".into(),
+                    ));
+                }
+                pt[body_off..].to_vec()
             } else if self.cipher.is_2022() {
                 if data.len() < 16 + TAG_LEN {
                     return Err(NebulaError::Protocol(
@@ -723,7 +729,13 @@ impl PacketConn for SsUdpPacketConn {
                     return Err(NebulaError::Protocol("truncated SS-2022 AES body".into()));
                 }
                 let pad_len = u16::from_be_bytes([pt[hdr_off], pt[hdr_off + 1]]) as usize;
-                pt[hdr_off + 2 + pad_len..].to_vec()
+                let body_off = hdr_off + 2 + pad_len;
+                if body_off > pt.len() {
+                    return Err(NebulaError::Protocol(
+                        "SS-2022 AES UDP padding exceeds packet length".into(),
+                    ));
+                }
+                pt[body_off..].to_vec()
             } else {
                 let salt_len = self.cipher.key_len();
                 if data.len() < salt_len + TAG_LEN {
